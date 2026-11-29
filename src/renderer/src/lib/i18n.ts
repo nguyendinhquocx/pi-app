@@ -12,6 +12,7 @@ import zhExtension from '../locales/zh/extension.json'
 import zhFiles from '../locales/zh/files.json'
 import zhUpdate from '../locales/zh/update.json'
 import zhBrowser from '../locales/zh/browser.json'
+import zhSsh from '../locales/zh/ssh.json'
 import enCommon from '../locales/en/common.json'
 import enTimeline from '../locales/en/timeline.json'
 import enReview from '../locales/en/review.json'
@@ -79,6 +80,7 @@ const i18nInitialization = i18n.use(initReactI18next).init({
       files: zhFiles,
       update: zhUpdate,
       browser: zhBrowser,
+      ssh: zhSsh,
     },
     en: {
       common: enCommon,
@@ -93,6 +95,7 @@ const i18nInitialization = i18n.use(initReactI18next).init({
       files: enFiles,
       update: enUpdate,
       browser: enBrowser,
+      ssh: enSsh,
     },
     vi: {
       common: viCommon,

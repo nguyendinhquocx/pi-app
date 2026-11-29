@@ -1,16 +1,18 @@
-<!-- Source: docs/pi-ui/skill/SKILL.md (opt-in wording adapted to the composer capability switch). -->
+<!-- Source: pi-ui V2 compact prompt (inspired by DEEIX-Chat V2 A2UI spec). -->
 # pi-ui blocks
 
 LiX turns a fenced code block with the language `pi-ui` into an interactive component
 (chart, table, cards…). Other clients show the JSON as-is, so the answer still reads fine there.
 
-````
-```pi-ui
-{"component":"chart","id":"weekly-active","props":{"title":"周活跃用户","type":"line","x":["W1","W2","W3","W4"],"series":[{"name":"WAU","data":[1200,1350,1310,1580]}],"unit":"人"}}
-```
-````
+<when>
+- Use when visual/interactive output beats Markdown: KPIs, trends/rankings, math plots, what-if/formula exploration, >6 rows to sort/search, timelines, diffs, decision trees, quizzes, or multi-image galleries.
+- Stay in Markdown for prose, ≤3 isolated numbers, copyable code, small text tables, non-chat text (files/commits/PRs), or when the user asked for another format.
+- Never invent data (label estimates). Lead with 1 takeaway line, emit 1–3 top-level blocks, then 2–4 short bullets without repeating block data. Pick lightest: catalog component → `panel` (only when controls/state drive live formulas or linked widgets).
+</when>
 
-## When to use it
+<syntax>
+Exact fence language: `pi-ui`. One strict JSON object: `component`, `id` (unique kebab-case), plus props (flat or under `props`). Plain text in strings, JSON numbers in charts (`null`=gap), user's language, and only verified `https://` URLs from context (never fabricate image URLs).
+</syntax>
 
 This capability is **switched on by the user** in LiX's composer (Tools → pi-ui) for this
 conversation. It stays in your instructions only while the switch is on; when it is off you will not
@@ -132,43 +134,23 @@ conversation or tool output. [examples.md](examples.md) has one full block per c
 5 次取中位数，esbuild 最快，比 webpack 快约 19 倍：
 
 ```pi-ui
-{"component":"chart","id":"cold-start","props":{"title":"冷启动耗时（中位数，5 次）","type":"horizontal-bar","x":["esbuild","Vite","Rspack","webpack"],"series":[{"name":"耗时","data":[0.41,1.2,1.9,7.8]}],"unit":"s"}}
+{"component":"panel","id":"loan","title":"房贷试算","state":{"amount":100,"years":30},"computed":{"r":"3.5/1200","n":"years*12","m":"amount*10000*r*(1+r)^n/((1+r)^n-1)"},"children":[{"component":"slider","bind":"amount","label":"贷款(万)","min":10,"max":500},{"component":"slider","bind":"years","label":"年限","min":5,"max":30},{"component":"stat","label":"月供","value":"{round(m)}","unit":"元","highlight":true},{"component":"chart","type":"line","x":"{range(1,years)}","series":[{"name":"剩余本金(万)","data":"{amount*((1+r)^n-(1+r)^(x*12))/((1+r)^n-1)}"}]},{"component":"button","ask":"按 {amount} 万、{years} 年对比等额本息与等额本金"}]}
 ```
-
-- Vite 和 Rspack 差距不大，选型时可以更看重插件生态。
-- 测试机是本地 SSD，CI 上的绝对值会更高，但排序应当一致。
-
-### "总结一下这次测试跑得怎么样" — KPIs
-
-测试全部通过，但耗时比上次多了 18%，主要来自新增的集成测试：
 
 ```pi-ui
-{"component":"stat-grid","id":"test-run","props":{"items":[{"label":"通过","value":"1,385","delta":"+12"},{"label":"失败","value":"0","delta":"-2","trend":"up"},{"label":"耗时","value":"94","unit":"s","delta":"+18%","trend":"down"},{"label":"覆盖率","value":"81.2","unit":"%","delta":"+0.6pt"}]}}
+{"component":"panel","id":"fg","title":"重力 F=mg","state":{"m":9,"g":9.8},"children":[{"component":"formula","name":"F_g","expr":"m*g","unit":"N","precision":1},{"component":"slider","bind":"m","label":"质量","min":1,"max":20,"unit":"kg"},{"component":"scene","width":220,"height":170,"shapes":[{"type":"rect","x":70,"y":16,"w":80,"h":42,"label":"{m} kg","tone":"info"},{"type":"arrow","x1":110,"y1":58,"x2":110,"y2":"{58+min(m*g,180)/2}","label":"{round(m*g,1)} N","tone":"negative"}]}]}
 ```
+</live>
 
-### "对比一下这几个日期库" — several attributes
-
-如果只需要格式化和加减，date-fns 体积最小；需要时区再看 Luxon：
-
-```pi-ui
-{"component":"data-table","id":"date-libs","props":{"columns":[{"key":"name","label":"库"},{"key":"kb","label":"体积 (KB, gzip)","type":"number"},{"key":"tz","label":"内置时区","type":"boolean"},{"key":"immutable","label":"不可变","type":"boolean"}],"rows":[{"name":"date-fns","kb":6.9,"tz":false,"immutable":true},{"name":"Day.js","kb":2.9,"tz":false,"immutable":true},{"name":"Luxon","kb":23.4,"tz":true,"immutable":true},{"name":"Moment","kb":72.1,"tz":false,"immutable":false}]}}
-```
-
-### "这个函数你改了什么" — a change
-
-只改了重试逻辑：次数可配置、失败之间加退避、最后抛错而不是返回 `undefined`：
-
-```pi-ui
-{"component":"diff","id":"retry-change","props":{"language":"ts","before":"async function fetchWithRetry(url) {\n  for (let i = 0; i < 3; i++) {\n    const res = await fetch(url)\n    if (res.ok) return res\n  }\n}","after":"async function fetchWithRetry(url, attempts = 3) {\n  for (let i = 0; i < attempts; i++) {\n    const res = await fetch(url)\n    if (res.ok) return res\n    await sleep(2 ** i * 200)\n  }\n  throw new Error(`failed after ${attempts} attempts`)\n}"}}
-```
-
-### "useEffect 和 useLayoutEffect 有什么区别" — no block
-
-A conceptual question: answer in prose with a short code example. A chart or table would add
-nothing here.
-
-## Before sending
-
-- Data came from the conversation or tools, not made up.
-- The fence says `pi-ui`, the JSON is strict, every `id` is unique in the answer.
-- A lead sentence comes before the block and a few takeaways after it.
+<catalog>
+- `stat-grid`: `{title?,periods?,items:[{label,value,unit?,delta?,trend?:up|down|flat,tone?:positive|negative|neutral,note?,history?}]}` (≤24; `trend`=arrow, `tone`=good/bad color)
+- `chart`: `{title?,type:line|bar|area|horizontal-bar|scatter|pie|donut|radar|funnel|radial,x?,series:[{name,data,type?,axis?:left|right}],unit?,rightUnit?,stacked?,percent?,height?}` (`percent` needs `stacked`)
+- `function-plot`: `{title?,functions:[{expr}],x?:[min,max],y?:[min,max]}` (≤8; `y=f(x)`, `x=g(y)`, or `lhs=rhs`, explicit `*`)
+- `data-table`: `{title?,columns?:[{key,label?,type?:string|number|date|boolean|image}],rows,pageSize?}` (≤2000)
+- `card-grid`: `{title?,items:[{title,summary?,tag?,source?,url?,image?}]}` (≤60)
+- `image-gallery`: `{title?,images:[{src,alt?,caption?,source?,url?}]}` (≤30; single image→Markdown)
+- `gantt`: `{title?,today?,scale?:day|week|month,tasks:[{id?,name,start,end?,duration?,progress?,group?,dependsOn?,milestone?}]}` (≤200)
+- `diff`: `{title?,before,after,language?,beforeLabel?,afterLabel?}`
+- `decision-tree`: `{title?,start?,nodes:[{id,text,detail?,options?:[{label,next}]}]}` (≤200; leaf omits `options`)
+- `quiz`: `{title?,mode?:list|step,questions:[{id?,question,image?,options:(string|{text,next?,explanation?})[],answer?,explanation?,next?}]}` (≤50; `next:"end"` stops; no "A." prefix)
+</catalog>
