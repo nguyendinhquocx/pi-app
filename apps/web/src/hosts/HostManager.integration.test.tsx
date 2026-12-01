@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { base64UrlEncode, encodeWebPairLink } from '@shared/remote'
 import { generateKeyPair } from '@shared/remote/crypto'
 import { encodeKeyPair, MemoryDeviceKeyStore } from '../transport/device-keys'
 import { HostSim, testKeyPair } from '../test/host-sim'
 import { HostManager } from './HostManager'
+import * as endpoint from '../transport/endpoint'
 import { activeTimeline, useWorkbench } from '../workbench/workbench-store'
 
 const HOST_STATIC = testKeyPair('ee'.repeat(32))
@@ -23,7 +24,14 @@ function seedRecord(hostId: string, hostName: string, endpoints: string[]) {
   }
 }
 
-afterEach(cleanup)
+const originalPermissions = Object.getOwnPropertyDescriptor(navigator, 'permissions')
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  if (originalPermissions) Object.defineProperty(navigator, 'permissions', originalPermissions)
+  else Reflect.deleteProperty(navigator, 'permissions')
+})
 beforeEach(() => useWorkbench.setState({ slices: {}, activeHostId: null, notice: null }))
 
 describe('HostManager → mounted Workbench integration (T3/T4 seam)', () => {
@@ -77,6 +85,95 @@ describe('HostManager → mounted Workbench integration (T3/T4 seam)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Đóng tạm' }))
     await waitFor(() => expect(screen.getByText('Đã ngắt')).toBeTruthy())
     expect(await keyStore.get('host_laptop')).not.toBeNull()
+  })
+
+  it('waits for a user gesture when local-network permission is prompt, then connects from the host action', async () => {
+    const query = vi.fn().mockResolvedValue({ state: 'prompt' })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query } })
+    vi.spyOn(endpoint, 'pagePolicy').mockReturnValue({ secure: true })
+
+    const keyStore = new MemoryDeviceKeyStore([seedRecord('host_laptop', 'Laptop', ['wss://laptop.tail1234.ts.net/ws'])])
+    const sim = new HostSim({
+      hostStatic: HOST_STATIC,
+      hostId: 'host_laptop',
+      hostName: 'Laptop',
+      handlers: {
+        'host.hello': () => ({ hostId: 'host_laptop', hostName: 'Laptop', version: '0.7.13', epoch: 'e_1', deviceId: 'dev_web', role: 'operator', features: [], ownerProtocol: 1 }),
+        'project.list': () => ({ projects: [] }),
+        'session.watchList': () => ({ sessions: [] }),
+        'session.unwatchList': () => ({}),
+      },
+    })
+    const socketFactory = vi.fn(() => sim.newSocket() as unknown as WebSocket)
+    render(<HostManager keyStore={keyStore} socketFactory={socketFactory} />)
+
+    await waitFor(() => expect(screen.getByText(/Host cần quyền Mạng cục bộ/)).toBeTruthy())
+    expect(query).toHaveBeenCalledWith({ name: 'local-network' })
+    expect(socketFactory).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Quản lý host' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Kết nối' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Kết nối' }))
+    await waitFor(() => expect(socketFactory).toHaveBeenCalledTimes(1))
+    sim.socket.open()
+    await waitFor(() => expect(useWorkbench.getState().slices.host_laptop?.state).toBe('online'))
+  })
+
+  it('stops the automatic retry loop when a user-initiated socket fails while permission remains prompt', async () => {
+    const query = vi.fn().mockResolvedValue({ state: 'prompt' })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query } })
+    vi.spyOn(endpoint, 'pagePolicy').mockReturnValue({ secure: true })
+
+    const keyStore = new MemoryDeviceKeyStore([seedRecord('host_laptop', 'Laptop', ['wss://laptop.tail1234.ts.net/ws'])])
+    const sim = new HostSim({
+      hostStatic: HOST_STATIC,
+      hostId: 'host_laptop',
+      hostName: 'Laptop',
+      handlers: {
+        'host.hello': () => ({ hostId: 'host_laptop', hostName: 'Laptop', version: '0.7.13', epoch: 'e_1', deviceId: 'dev_web', role: 'operator', features: [], ownerProtocol: 1 }),
+        'project.list': () => ({ projects: [] }),
+        'session.watchList': () => ({ sessions: [] }),
+        'session.unwatchList': () => ({}),
+      },
+    })
+    const socketFactory = vi.fn(() => sim.newSocket() as unknown as WebSocket)
+    render(<HostManager keyStore={keyStore} socketFactory={socketFactory} />)
+
+    await waitFor(() => expect(screen.getByText(/Host cần quyền Mạng cục bộ/)).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Quản lý host' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Kết nối' }))
+    await waitFor(() => expect(socketFactory).toHaveBeenCalledTimes(1))
+    sim.socket.open()
+    await waitFor(() => expect(useWorkbench.getState().slices.host_laptop?.state).toBe('online'))
+
+    sim.close(1006)
+    await waitFor(() => expect(useWorkbench.getState().slices.host_laptop?.state).toBe('idle'))
+    await new Promise((resolve) => setTimeout(resolve, 800))
+    expect(query).toHaveBeenCalledTimes(2)
+    expect(socketFactory).toHaveBeenCalledTimes(1)
+
+    // Once the owner grants permission in Site Settings, a new click must wire a fresh
+    // HostConnection into Workbench rather than reuse the stopped connection's hostId.
+    query.mockResolvedValue({ state: 'granted' })
+    fireEvent.click(screen.getByRole('button', { name: 'Quản lý host' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Kết nối' }))
+    await waitFor(() => expect(socketFactory).toHaveBeenCalledTimes(2))
+    sim.socket.open()
+    await waitFor(() => expect(useWorkbench.getState().slices.host_laptop?.state).toBe('online'))
+  })
+
+  it('does not auto-connect when local-network permission is denied and shows site-settings recovery', async () => {
+    const query = vi.fn().mockResolvedValue({ state: 'denied' })
+    Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query } })
+    vi.spyOn(endpoint, 'pagePolicy').mockReturnValue({ secure: true })
+    const socketFactory = vi.fn(() => ({} as WebSocket))
+    const keyStore = new MemoryDeviceKeyStore([seedRecord('host_laptop', 'Laptop', ['wss://laptop.tail1234.ts.net/ws'])])
+
+    render(<HostManager keyStore={keyStore} socketFactory={socketFactory} />)
+
+    await waitFor(() => expect(screen.getByText(/Quyền Mạng cục bộ đang bị chặn/)).toBeTruthy())
+    expect(query).toHaveBeenCalledWith({ name: 'local-network' })
+    expect(socketFactory).not.toHaveBeenCalled()
   })
 
   it('keeps paired endpoint-error hosts visible and never shows the previous host timeline', async () => {

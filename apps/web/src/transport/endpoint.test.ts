@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { chooseEndpoint, pagePolicy, queryLocalNetworkAccessPermission } from './endpoint'
+import { chooseEndpoint, pagePolicy, queryLocalNetworkPermission } from './endpoint'
 
 describe('endpoint policy (spec T3)', () => {
   const WSS_SERVE = 'wss://pc.tail1234.ts.net/ws'
@@ -47,12 +47,13 @@ describe('endpoint policy (spec T3)', () => {
     expect(chooseEndpoint([WSS_PUBLIC], { secure: true })).toEqual({ ok: false, reason: 'mixed_content' })
   })
 
-  it('reads local-network access permission when supported and falls back safely', async () => {
+  it('reads the granular local-network permission and falls back safely', async () => {
     const deniedApi = { query: vi.fn().mockResolvedValue({ state: 'denied' }) }
-    await expect(queryLocalNetworkAccessPermission(deniedApi as unknown as Permissions)).resolves.toBe('denied')
+    await expect(queryLocalNetworkPermission(deniedApi as unknown as Permissions)).resolves.toBe('denied')
+    expect(deniedApi.query).toHaveBeenCalledWith({ name: 'local-network' })
 
     const unsupportedApi = { query: vi.fn().mockRejectedValue(new Error('unsupported permission name')) }
-    await expect(queryLocalNetworkAccessPermission(unsupportedApi as unknown as Permissions)).resolves.toBe('unsupported')
+    await expect(queryLocalNetworkPermission(unsupportedApi as unknown as Permissions)).resolves.toBe('unsupported')
   })
 
   it('pagePolicy follows the page protocol', () => {

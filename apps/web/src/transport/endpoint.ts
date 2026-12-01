@@ -27,15 +27,15 @@ export function pagePolicy(loc: Pick<Location, 'protocol'> = location): Endpoint
 
 export type LocalNetworkPermission = PermissionState | 'unsupported'
 
-/** Read Chrome's local-network-access permission without prompting or changing permission state. */
-export async function queryLocalNetworkAccessPermission(api?: Pick<Permissions, 'query'>): Promise<LocalNetworkPermission> {
+/** Read Chrome's granular local-network permission without prompting or changing permission state. */
+export async function queryLocalNetworkPermission(api?: Pick<Permissions, 'query'>): Promise<LocalNetworkPermission> {
   const permissions = api ?? (typeof navigator === 'undefined' ? undefined : navigator.permissions)
   if (!permissions?.query) return 'unsupported'
   try {
-    const status = await permissions.query({ name: 'local-network-access' } as unknown as PermissionDescriptor)
+    const status = await permissions.query({ name: 'local-network' } as unknown as PermissionDescriptor)
     return status.state
   } catch {
-    // Browsers that do not implement this permission name reject the query; keep generic recovery.
+    // Unsupported browsers must still get a user-gesture connection attempt.
     return 'unsupported'
   }
 }

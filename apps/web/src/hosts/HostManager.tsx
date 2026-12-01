@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import type { PairOffer } from '@shared/remote'
-import { chooseEndpoint, pagePolicy, queryLocalNetworkAccessPermission } from '../transport/endpoint'
+import { chooseEndpoint, pagePolicy, queryLocalNetworkPermission, type LocalNetworkPermission } from '../transport/endpoint'
 import { createDeviceKey, IdbDeviceKeyStore, type DeviceKeyStore } from '../transport/device-keys'
 import { HostConnection, type ConnState } from '../transport/host-connection'
 import type { HostConnectionOptions } from '../transport/host-connection'
@@ -18,7 +18,7 @@ import { Workbench, type WorkbenchConnection } from '../workbench/Workbench'
  */
 
 type HostView = { hostId: string; hostName: string }
-type HostStateView = { state: ConnState; detail: string | null; permissionDenied?: boolean }
+type HostStateView = { state: ConnState; detail: string | null; permissionRequired?: boolean; permissionDenied?: boolean }
 
 const FOCUSABLE = 'button:not([disabled]):not([tabindex="-1"]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
@@ -101,6 +101,7 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
   const hostMenuRef = useRef<HTMLDivElement | null>(null)
   const pairTextRef = useRef<HTMLTextAreaElement | null>(null)
   const connectionsByHost = useRef(new Map<string, HostConnection>())
+  const connectionStarts = useRef(new Set<string>())
   const permissionChecks = useRef(new Set<string>())
   const mounted = useRef(true)
 
@@ -115,57 +116,84 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     setConnections([...connectionsByHost.current].map(([hostId, conn]) => ({ hostId, conn })))
   }, [])
 
+  const showLocalNetworkPermission = useCallback((hostId: string, permission: LocalNetworkPermission) => {
+    const permissionDenied = permission === 'denied'
+    const detail = permissionDenied
+      ? 'Quyền “Mạng cục bộ” đang bị chặn. Mở Cài đặt trang cho li.quoc.app → Mạng cục bộ → Cho phép, rồi bấm Kết nối.'
+      : permission === 'prompt'
+        ? 'Chrome cần quyền “Mạng cục bộ” để li.quoc.app nối tới host. Bấm Kết nối và chọn Cho phép.'
+        : 'Trình duyệt chưa báo trạng thái quyền Mạng cục bộ. Bấm Kết nối để thử; nếu được hỏi thì chọn Cho phép.'
+    const state: ConnState = permissionDenied ? 'error' : 'idle'
+    setConnStates((s) => ({ ...s, [hostId]: { state, detail, permissionRequired: true, permissionDenied } }))
+    useWorkbench.getState().setConnState(hostId, state, detail)
+  }, [])
+
   const connectHost = useCallback(
     async (hostId: string, pairToken?: string): Promise<void> => {
+      if (connectionStarts.current.has(hostId)) return
       const existing = connectionsByHost.current.get(hostId)
-      if (existing) {
+      if (existing && existing.state !== 'closed') {
         existing.start()
         return
       }
-      const record = await store.record(hostId)
-      if (!record) return
-      const choice = chooseEndpoint(record.endpoints, pagePolicy())
-      if (!choice.ok) {
-        const detail = choice.reason === 'mixed_content'
-          ? 'Host chưa có wss:// — bật Tailscale Serve để kết nối từ HTTPS.'
-          : 'Không có endpoint riêng/tailnet hợp lệ trong pair link.'
-        setConnStates((s) => ({ ...s, [hostId]: { state: 'error', detail } }))
-        // Surface the selected host's real policy failure in its own slice; never leave the
-        // previous host's selected session visible while this host is unavailable.
-        useWorkbench.getState().setConnState(hostId, 'error', detail)
-        return
-      }
 
-      const connection = new HostConnection({
-        endpoint: choice.endpoint,
-        device: record,
-        ...(socketFactory ? { socketFactory } : {}),
-        ...(pairToken ? { pairToken } : {}),
-        events: {
-          onState: (state, detail) => {
-            setConnStates((s) => ({ ...s, [hostId]: { state, detail: detail ?? null } }))
-            if (state === 'online') permissionChecks.current.delete(hostId)
-            if (!pagePolicy().secure || (state !== 'reconnecting' && state !== 'error') || permissionChecks.current.has(hostId)) return
-            permissionChecks.current.add(hostId)
-            void queryLocalNetworkAccessPermission().then((permission) => {
-              if (!mounted.current || permission !== 'denied') return
-              const guidance = 'Trình duyệt đang chặn quyền mạng nội bộ. Cho phép quyền cho li.quoc.app trong cài đặt trang rồi thử kết nối lại.'
-              setConnStates((s) => ({ ...s, [hostId]: { state: 'error', detail: guidance, permissionDenied: true } }))
-              useWorkbench.getState().setConnState(hostId, 'error', guidance)
-            }).finally(() => permissionChecks.current.delete(hostId))
+      connectionStarts.current.add(hostId)
+      try {
+        if (existing) {
+          existing.dispose()
+          connectionsByHost.current.delete(hostId)
+        }
+
+        const record = await store.record(hostId)
+        if (!record) return
+        const choice = chooseEndpoint(record.endpoints, pagePolicy())
+        if (!choice.ok) {
+          const detail = choice.reason === 'mixed_content'
+            ? 'Host chưa có wss:// — bật Tailscale Serve để kết nối từ HTTPS.'
+            : 'Không có endpoint riêng/tailnet hợp lệ trong pair link.'
+          setConnStates((s) => ({ ...s, [hostId]: { state: 'error', detail } }))
+          // Surface the selected host's real policy failure in its own slice; never leave the
+          // previous host's selected session visible while this host is unavailable.
+          useWorkbench.getState().setConnState(hostId, 'error', detail)
+          return
+        }
+
+        const connection: HostConnection = new HostConnection({
+          endpoint: choice.endpoint,
+          device: record,
+          ...(socketFactory ? { socketFactory } : {}),
+          ...(pairToken ? { pairToken } : {}),
+          events: {
+            onState: (state, detail) => {
+              setConnStates((s) => ({ ...s, [hostId]: { state, detail: detail ?? null } }))
+              if (state === 'online') permissionChecks.current.delete(hostId)
+              if (!pagePolicy().secure || (state !== 'reconnecting' && state !== 'error') || permissionChecks.current.has(hostId)) return
+              permissionChecks.current.add(hostId)
+              void queryLocalNetworkPermission().then((permission) => {
+                if (!mounted.current || (permission !== 'prompt' && permission !== 'denied') || connection.online || (connection.state !== 'reconnecting' && connection.state !== 'error') || connectionsByHost.current.get(hostId) !== connection) return
+                // Chrome blocked the ungranted request. Stop retries and remove this object from
+                // Workbench so it unwires listeners before a later Connect creates a new connection.
+                connection.stop()
+                connectionsByHost.current.delete(hostId)
+                syncConnections()
+                showLocalNetworkPermission(hostId, permission)
+              }).finally(() => permissionChecks.current.delete(hostId))
+            },
+            onHello: (hello) => {
+              // HostConnection verifies the pinned hostId before this event; persist only the
+              // server-assigned device id + lastConnectedAt, never the pair token.
+              void store.markConnected(hostId, hello.deviceId)
+            },
           },
-          onHello: (hello) => {
-            // HostConnection verifies the pinned hostId before this event; persist only the
-            // server-assigned device id + lastConnectedAt, never the pair token.
-            void store.markConnected(hostId, hello.deviceId)
-          },
-        },
-      })
-      connectionsByHost.current.set(hostId, connection)
-      syncConnections()
-      connection.start()
+        })
+        connectionsByHost.current.set(hostId, connection)
+        syncConnections()
+        connection.start()
+      } finally {
+        connectionStarts.current.delete(hostId)
+      }
     },
-    [store, socketFactory, syncConnections],
+    [store, socketFactory, syncConnections, showLocalNetworkPermission],
   )
 
   const closeHost = useCallback((hostId: string) => {
@@ -177,10 +205,19 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
 
   useEffect(() => {
     mounted.current = true
-    void refreshHosts().then((list) => {
-      // Restore each paired host independently. An unreachable/off-tailnet host remains a
-      // per-host disconnected state; it never blocks other hosts or merges their session data.
-      for (const host of list) void connectHost(host.hostId)
+    void refreshHosts().then(async (list) => {
+      // Chrome requires a user gesture for the first public→local connection while permission
+      // is prompt. Never start restored host sockets on page load until that permission is granted.
+      const permission = pagePolicy().secure ? await queryLocalNetworkPermission() : 'granted'
+      if (!mounted.current) return
+      for (const host of list) {
+        if (permission === 'granted') {
+          // Restore each host independently; one unreachable host never blocks the others.
+          void connectHost(host.hostId)
+        } else {
+          showLocalNetworkPermission(host.hostId, permission)
+        }
+      }
     }).catch(() => undefined)
 
     // Pair offer pre-fill from the URL fragment; clear it immediately because the token is
@@ -198,7 +235,7 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
       for (const conn of connectionsByHost.current.values()) conn.dispose()
       connectionsByHost.current.clear()
     }
-  }, [connectHost, refreshHosts])
+  }, [connectHost, refreshHosts, showLocalNetworkPermission])
 
   const doPair = useCallback(
     async (text: string) => {
@@ -287,8 +324,8 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
 
   const hostStateView = useCallback((cs: HostStateView | undefined) => {
     const connecting = cs?.state === 'connecting' || cs?.state === 'handshaking' || cs?.state === 'reconnecting'
-    const dotClass = cs?.permissionDenied || cs?.state === 'error' || cs?.state === 'closed' ? 'error' : cs?.state === 'online' ? 'online' : connecting ? 'connecting' : ''
-    const label = cs?.permissionDenied ? 'Cần quyền mạng nội bộ'
+    const dotClass = cs?.permissionDenied || cs?.state === 'error' || cs?.state === 'closed' ? 'error' : cs?.state === 'online' ? 'online' : connecting || cs?.permissionRequired ? 'connecting' : ''
+    const label = cs?.permissionRequired ? 'Cần quyền mạng nội bộ'
       : cs?.state === 'online' ? 'Trực tuyến'
         : cs?.state === 'reconnecting' ? 'Đang kết nối lại…'
           : cs?.state === 'connecting' || cs?.state === 'handshaking' ? 'Đang kết nối…'
@@ -314,9 +351,9 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
               <div className="host-main">
                 <div className="host-name">{host.hostName}</div>
                 {/* Online hosts stay quiet: the green dot carries the state (owner UAT 2026-11-24). */}
-                {(cs?.permissionDenied || cs?.detail || (cs && cs.state !== 'online')) && (
+                {(cs?.permissionRequired || cs?.detail || (cs && cs.state !== 'online')) && (
                   <div className="host-meta" title={cs?.detail ?? undefined}>
-                    {cs?.permissionDenied ? cs.detail
+                    {cs?.permissionRequired ? cs.detail
                       : online ? (cs?.detail ?? null)
                         : cs?.detail ? `${label} · ${cs.detail}` : label}
                   </div>
@@ -421,8 +458,8 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
                 <span className={`host-dot ${dotClass}`} aria-hidden="true" />
                 <span className="host-option-copy">
                   <strong>{host.hostName}</strong>
-                  {!(state?.state === 'online' && !state?.detail && !state?.permissionDenied) && (
-                    <small>{state?.permissionDenied ? state.detail : state?.state === 'online' ? (state?.detail ?? null) : state?.detail ? `${label} · ${state.detail}` : label}</small>
+                  {!(state?.state === 'online' && !state?.detail && !state?.permissionRequired) && (
+                    <small>{state?.permissionRequired ? state.detail : state?.state === 'online' ? (state?.detail ?? null) : state?.detail ? `${label} · ${state.detail}` : label}</small>
                   )}
                 </span>
               </button>
@@ -440,6 +477,8 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
   )
 
   const connected = connections.length > 0
+  const localNetworkPermissionNeeded = hosts.some((host) => connStates[host.hostId]?.permissionRequired)
+  const localNetworkPermissionDenied = hosts.some((host) => connStates[host.hostId]?.permissionDenied)
   const dialogBody = dialogTab === 'hosts' ? hostsPanel : pairPanel
 
   return (
@@ -450,7 +489,7 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
         <main className="empty-state">
           <div className="empty-state-inner">
             <h2>{hosts.length === 0 ? 'Chưa có host được ghép nối' : 'Host chưa kết nối'}</h2>
-            <p>{hosts.length === 0 ? 'Thêm một host LiX để mở phiên và tiếp tục công việc.' : 'Một host đã ghép nối nhưng chưa kết nối được. Mở quản lý host để thử lại.'}</p>
+            <p>{hosts.length === 0 ? 'Thêm một host LiX để mở phiên và tiếp tục công việc.' : localNetworkPermissionDenied ? 'Quyền Mạng cục bộ đang bị chặn. Mở Cài đặt trang cho li.quoc.app → Mạng cục bộ → Cho phép, rồi mở Quản lý host và bấm Kết nối.' : localNetworkPermissionNeeded ? 'Host cần quyền Mạng cục bộ. Mở Quản lý host, bấm Kết nối và nếu trình duyệt hỏi thì chọn Cho phép.' : 'Một host đã ghép nối nhưng chưa kết nối được. Mở quản lý host để thử lại.'}</p>
             <button type="button" onClick={() => openDialog(hosts.length === 0 ? 'pair' : 'hosts')}>
               {hosts.length === 0 ? 'Thêm host' : 'Quản lý host'}
             </button>
