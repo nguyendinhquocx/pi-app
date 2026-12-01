@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { request, type IncomingMessage } from 'node:http'
 import { base64UrlDecode, decodePairLink } from '@shared/remote'
 import { generateKeyPair } from '@shared/remote/crypto'
-import { ADMIN_HOST_RE, RemoteGateway, isLoopbackAddress } from '../gateway'
+import { ADMIN_HOST_RE, RemoteGateway, isLoopbackAddress, refreshWithBudget, SERVE_PROBE_BUDGET_MS } from '../gateway'
 import { FakeHost } from '../testing/fake-host'
 import { NodeRemoteClient } from '../testing/node-client'
 
@@ -315,5 +315,146 @@ describe('admin api v1', () => {
     expect(r2.status).toBe(200)
     expect(JSON.parse(r2.text).ok).toBe(false) // idempotent: already revoked
     await expect(reconnect(c)).rejects.toMatchObject({ code: 'revoked' })
+  })
+
+  // ── Serve-route refresh on the admin plane (SPEC-2026-12-01) ──
+
+  const SERVE_HOST = 'ts-li-host.tail1234.ts.net'
+
+  it('admin_status_awaits_the_serve_refresh_hook_and_advertises_the_fresh_wss_endpoint', async () => {
+    gw.regeneratePairing() // status only carries webPairing while a pairing is live
+    let hookResolved = false
+    host.serveConfig = () => (hookResolved ? SERVE_HOST : null)
+    let resolveHook: () => void = () => {}
+    host.refreshServeConfig = () =>
+      new Promise<void>((resolve) => {
+        resolveHook = () => {
+          hookResolved = true
+          resolve()
+        }
+      })
+    const pending = adminOk('/admin/v1/status')
+    await settle(50)
+    expect(hookResolved).toBe(false) // the handler is holding the response open for the hook
+    resolveHook()
+    const r = await pending
+    expect(r.status).toBe(200)
+    const j = JSON.parse(r.text)
+    expect(j.serveHostname).toBe(SERVE_HOST)
+    expect(j.status.endpoints).toContain(`wss://${SERVE_HOST}/ws`)
+    // The pair link itself must carry the wss endpoint — not merely the status envelope.
+    const offer = decodePairLink(j.webPairing.link)
+    expect(offer?.endpoints).toContain(`wss://${SERVE_HOST}/ws`)
+  })
+
+  it('admin_regenerate_refreshes_serve_before_burning_the_token_and_returns_a_fresh_wss_link', async () => {
+    gw.regeneratePairing()
+    const oldToken = gw.auth.currentPairing!.token
+    let hookResolved = false
+    host.serveConfig = () => (hookResolved ? SERVE_HOST : null)
+    let resolveHook: () => void = () => {}
+    host.refreshServeConfig = () =>
+      new Promise<void>((resolve) => {
+        resolveHook = () => {
+          hookResolved = true
+          resolve()
+        }
+      })
+    const pending = adminOk('/admin/v1/regenerate', { method: 'POST' })
+    await settle(50)
+    resolveHook()
+    const r = await pending
+    expect(r.status).toBe(200)
+    expect(hookResolved).toBe(true)
+    const j = JSON.parse(r.text)
+    expect(j.serveHostname).toBe(SERVE_HOST)
+    const fresh = decodePairLink(j.webPairing.link)
+    expect(fresh?.endpoints).toContain(`wss://${SERVE_HOST}/ws`)
+    expect(fresh?.pairToken).not.toBe(oldToken) // refreshed first, then burned
+  })
+
+  it('admin_routes_survive_sync_throwing_and_rejecting_serve_hooks', async () => {
+    host.serveConfig = () => SERVE_HOST
+    host.refreshServeConfig = () => {
+      throw new Error('boom') // synchronous throw — .catch() alone would miss this
+    }
+    const s1 = await adminOk('/admin/v1/status')
+    expect(s1.status).toBe(200)
+    expect(JSON.parse(s1.text).serveHostname).toBe(SERVE_HOST)
+    expect((await adminOk('/admin/v1/regenerate', { method: 'POST' })).status).toBe(200)
+    host.refreshServeConfig = () => Promise.reject(new Error('boom'))
+    const s2 = await adminOk('/admin/v1/status')
+    expect(s2.status).toBe(200)
+    expect(JSON.parse(s2.text).serveHostname).toBe(SERVE_HOST)
+    expect(s2.text).not.toContain('boom') // the failure never leaks into the response
+    const g2 = await adminOk('/admin/v1/regenerate', { method: 'POST' })
+    expect(g2.status).toBe(200)
+    expect(g2.text).not.toContain('boom')
+  })
+
+  it('admin_status_without_a_refresh_hook_stays_backward_compatible_with_the_persisted_serve_hint', async () => {
+    // Adapter without the hook (older adapters / dev host): the legacy persisted serve hint
+    // (hostname + TLS-terminated TCP port) still yields the legacy wss endpoint. The hint is read
+    // at AuthStore construction, so restart the gateway with the hint already in the store.
+    delete host.serveConfig
+    const remote = host.store.get('remote') as Record<string, unknown>
+    host.store.set('remote', { ...remote, serve: { hostname: 'persisted.tail1234.ts.net', tcpPort: 8443 } })
+    await gw.stop()
+    gw = new RemoteGateway(host)
+    gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
+    await gw.start({ port: 0, host: '127.0.0.1' })
+    const r = await adminOk('/admin/v1/status')
+    expect(r.status).toBe(200)
+    expect(JSON.parse(r.text).status.endpoints).toContain('wss://persisted.tail1234.ts.net:8443')
+  })
+
+  it('admin_gates_run_before_the_serve_refresh_hook', async () => {
+    let hooks = 0
+    host.refreshServeConfig = async () => {
+      hooks += 1
+    }
+    expect((await admin({ path: '/admin/v1/status' })).status).toBe(403) // missing bearer
+    expect((await adminOk('/admin/v1/status', { bearer: 'short' })).status).toBe(403)
+    expect((await adminOk('/admin/v1/status', { hostHeader: 'evil.com' })).status).toBe(403)
+    expect((await adminOk('/admin/v1/status', { method: 'POST', body: '{}' })).status).toBe(405)
+    expect((await adminOk('/admin/v1/regenerate', { method: 'GET' })).status).toBe(405)
+    expect((await adminOk('/admin/v1/regenerate', { method: 'POST', body: '{not json' })).status).toBe(400)
+    expect(hooks).toBe(0) // no probe behind any failing gate — no unauthenticated trigger
+    expect((await adminOk('/admin/v1/status')).status).toBe(200)
+    expect(hooks).toBe(1)
+  })
+
+  it('refreshWithBudget_resolves_early_on_settle_at_the_budget_on_hang_and_never_throws', async () => {
+    // Fast thunk: no waiting.
+    await refreshWithBudget(() => Promise.resolve(), SERVE_PROBE_BUDGET_MS)
+    await refreshWithBudget(() => undefined, 0)
+    // Synchronous throw resolves instead of rejecting.
+    await expect(refreshWithBudget(() => { throw new Error('boom') }, 10)).resolves.toBeUndefined()
+    // Rejection resolves too.
+    await expect(refreshWithBudget(() => Promise.reject(new Error('boom')), 10)).resolves.toBeUndefined()
+    // Hanging thunk resolves at the budget — with fake timers so the suite stays fast.
+    vi.useFakeTimers()
+    try {
+      let resolveProbe: () => void = () => {}
+      const pending = refreshWithBudget(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveProbe = resolve
+          }),
+        SERVE_PROBE_BUDGET_MS,
+      )
+      let settled = false
+      void pending.then(() => {
+        settled = true
+      })
+      await vi.advanceTimersByTimeAsync(SERVE_PROBE_BUDGET_MS - 1)
+      expect(settled).toBe(false) // still waiting just before the budget
+      await vi.advanceTimersByTimeAsync(1)
+      expect(settled).toBe(true) // budget cut the wait
+      resolveProbe() // background probe must resolve without breaking anything
+      await Promise.resolve()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

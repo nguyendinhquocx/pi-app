@@ -15,6 +15,38 @@ import { UiRouter } from './ui-router'
 
 export const REMOTE_FEATURES = ['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps']
 const HANDSHAKE_FAILS_PER_MIN = 20
+/**
+ * Wall-clock budget for a Serve-route refresh inside an admin request (SPEC-2026-12-01). Pair-panel
+ * clients time out at 3s (2s over SSH), so the answer must never wait on a slow probe; the probe
+ * keeps running in the background (single-flight) and the next request picks up its result.
+ * Exported for the admin-suite budget tests.
+ */
+export const SERVE_PROBE_BUDGET_MS = 1_500
+
+/**
+ * Await `thunk` under a time budget, fail-soft: resolves when the thunk settles OR the budget
+ * expires, whichever first; synchronous throws and rejections resolve instead of failing the
+ * caller. Used for the optional `refreshServeConfig` hook on admin routes.
+ */
+export async function refreshWithBudget(thunk: () => Promise<void> | void, budgetMs: number): Promise<void> {
+  let probe: Promise<void>
+  try {
+    probe = Promise.resolve(thunk())
+  } catch {
+    return // synchronous throw — nothing to await
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, budgetMs)
+    probe.then(finish, finish)
+  })
+}
 
 const isLoopback = (ip: string): boolean => /^(::ffff:)?127\./.test(ip) || ip === '::1'
 const MAX_PAYLOAD = 16 * 1024 * 1024
@@ -423,6 +455,9 @@ export class RemoteGateway {
     }
     if (path === '/admin/v1/status') {
       if (req.method !== 'GET') return methodNotAllowed()
+      // Refresh the Serve route knowledge before building the payload (SPEC-2026-12-01): pair-panel
+      // clients poll this route — a stale `serveHostname` here is what shipped ws-only pair links.
+      await this.refreshServeConfigBounded()
       return this.respondJson(res, this.adminPayload())
     }
     if (path === '/admin/v1/regenerate') {
@@ -433,6 +468,9 @@ export class RemoteGateway {
         res.end(JSON.stringify({ error: 'unexpected_body' }))
         return
       }
+      // Refresh BEFORE burning the token: a client that times out mid-refresh must not lose the
+      // old token without ever receiving the new one (ordering is part of the admin contract).
+      await this.refreshServeConfigBounded()
       this.auth.newPairToken() // spends the previous token immediately
       return this.respondJson(res, this.adminPayload())
     }
@@ -507,6 +545,13 @@ export class RemoteGateway {
       webPairing: pairing && link ? { link, exp: pairing.exp } : null,
       serveHostname: this.adminServeHostname(),
     }
+  }
+
+  /** Best-effort Serve route refresh within the admin budget (SPEC-2026-12-01); never throws. */
+  private async refreshServeConfigBounded(): Promise<void> {
+    const hook = this.port.refreshServeConfig
+    if (!hook) return
+    await refreshWithBudget(hook, SERVE_PROBE_BUDGET_MS)
   }
 
   /** The Tailscale Serve hostname the phone actually connects to, parsed from the active `wss://<host>/ws` endpoint. */

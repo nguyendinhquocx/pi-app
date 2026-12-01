@@ -50,6 +50,8 @@ export class FakeHost implements RemoteHostPort {
   sink: RemoteTapSink | null = null
   /** Optional live Tailscale Serve hostname reported by the production host adapter. */
   serveConfig?: () => string | null
+  /** Optional Serve-route refresh hook (admin status/regenerate await it; see gateway.ts). */
+  refreshServeConfig?: () => Promise<void>
   /** Admin control-plane token (gateway `/admin/v1/*`) — generated once so tests know the exact Bearer value. */
   readonly adminSecret = base64UrlEncode(randomBytes(32))
   /** Recorded host log lines (the real adapter only prints; tests assert nothing secret is logged). */

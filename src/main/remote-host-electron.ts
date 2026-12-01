@@ -99,12 +99,17 @@ function sendToRenderer(channel: string, payload: unknown): void {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
 }
 
-export function createElectronRemoteHost(serveConfig: () => string | null = () => null): RemoteHostPort {
+export function createElectronRemoteHost(
+  serveConfig: () => string | null = () => null,
+  refreshServeConfig?: () => Promise<void>,
+): RemoteHostPort {
   return {
     hostName: () => hostname(),
     appVersion: () => app.getVersion(),
     trustedProjects,
     serveConfig,
+    // Optional hook: omitted entirely (not merely undefined) so exactOptionalPropertyTypes holds.
+    ...(refreshServeConfig ? { refreshServeConfig } : {}),
 
     async listSessions(projectId: string): Promise<HostSessionRow[]> {
       const r = await invokeHandler<{ sessions?: ListedSession[] }>('ipc:session.list', { workspaceId: projectId })

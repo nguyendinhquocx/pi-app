@@ -2,6 +2,7 @@ import QRCode from 'qrcode'
 import type { Role } from '@shared/remote'
 import { RemoteGateway, type GatewayStatus } from './remote/gateway'
 import { createElectronRemoteHost } from './remote-host-electron'
+import { createServeRouteRefresher } from './remote/serve-route-refresher'
 import { detectTailnetName, detectTailnetServeHostname } from './remote/tailnet'
 
 /**
@@ -13,31 +14,28 @@ let gateway: RemoteGateway | null = null
 let serveHostname: string | null = null
 
 function instance(): RemoteGateway {
-  if (!gateway) gateway = new RemoteGateway(createElectronRemoteHost(() => serveHostname))
+  if (!gateway) gateway = new RemoteGateway(createElectronRemoteHost(() => serveHostname, async () => { await refreshTailnet() }))
   return gateway
 }
 
-const TAILNET_TTL_MS = 60_000
-let tailnetCheckedAt = 0
-let tailnetRefresh: Promise<void> | null = null
-
-/** Refresh MagicDNS + the exact active Serve route at most once a minute; overlapping callers share the same probe. */
-async function refreshTailnet(gw: RemoteGateway): Promise<void> {
-  if (tailnetRefresh) return tailnetRefresh
-  if (Date.now() - tailnetCheckedAt < TAILNET_TTL_MS) return
-
-  const refresh = (async () => {
+/**
+ * Serve-route probe policy (SPEC-2026-12-01): null → re-probe after 5s (the route may have just
+ * been enabled), non-null → TTL 60s, detector errors keep the last known value. The refresher
+ * writes both `gw.tailnetName` and the module `serveHostname` the adapter closure reads.
+ */
+const serveRouteRefresher = createServeRouteRefresher({
+  detect: async () => {
+    const gw = instance()
     const tailnetName = await detectTailnetName().catch(() => null)
     gw.tailnetName = tailnetName
     serveHostname = await detectTailnetServeHostname(tailnetName, gw.boundPort).catch(() => null)
-    tailnetCheckedAt = Date.now()
-  })()
-  tailnetRefresh = refresh
-  try {
-    await refresh
-  } finally {
-    if (tailnetRefresh === refresh) tailnetRefresh = null
-  }
+    return serveHostname
+  },
+})
+
+/** Refresh MagicDNS + the exact active Serve route per the refresher policy; overlapping callers share the same probe. */
+function refreshTailnet(): Promise<string | null> {
+  return serveRouteRefresher.refresh()
 }
 
 export type RemoteStatus = GatewayStatus & { qrSvg?: string }
@@ -53,7 +51,7 @@ export async function startRemoteGatewayIfEnabled(): Promise<void> {
   if (!gw.auth.config.enabled) return
   try {
     await gw.start()
-    void refreshTailnet(gw)
+    void refreshTailnet()
   } catch (error) {
     console.warn('[remote] gateway failed to start:', error)
   }
@@ -65,7 +63,7 @@ export async function stopRemoteGateway(): Promise<void> {
 
 export async function remoteStatus(): Promise<RemoteStatus> {
   const gw = instance()
-  if (gw.listening) await refreshTailnet(gw)
+  if (gw.listening) await refreshTailnet()
   return withQr(gw.status(gw.auth.config.enabled))
 }
 
