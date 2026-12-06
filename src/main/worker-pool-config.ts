@@ -3,8 +3,10 @@ import { configStore } from './config-store'
 /** setTimeout-safe max delay (ms). */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647
 
-export const DEFAULT_MAX_SESSION_WORKERS = 4
-export const DEFAULT_SESSION_WORKER_IDLE_TIMEOUT_MINUTES = 15
+/** Pool defaults (SPEC-2026-12-06 T2): keep workers warm — TTL 0 = never idle-dispose, capacity 6.
+ *  Kept in sync with config-store defaults and the renderer settings fallbacks. */
+export const DEFAULT_MAX_SESSION_WORKERS = 6
+export const DEFAULT_SESSION_WORKER_IDLE_TIMEOUT_MINUTES = 0
 
 export function normalizeMaxSessionWorkers(raw: unknown): number {
   const n = typeof raw === 'number' ? raw : Number(raw)

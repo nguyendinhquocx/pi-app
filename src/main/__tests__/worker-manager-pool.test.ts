@@ -90,9 +90,9 @@ describe('worker-session-key', () => {
 
 describe('worker-pool-config', () => {
   it('should_clamp_invalid_max_workers_to_default', () => {
-    expect(normalizeMaxSessionWorkers(0)).toBe(4)
-    expect(normalizeMaxSessionWorkers(-1)).toBe(4)
-    expect(normalizeMaxSessionWorkers(3.5)).toBe(4)
+    expect(normalizeMaxSessionWorkers(0)).toBe(6)
+    expect(normalizeMaxSessionWorkers(-1)).toBe(6)
+    expect(normalizeMaxSessionWorkers(3.5)).toBe(6)
     expect(normalizeMaxSessionWorkers(8)).toBe(8)
   })
 
@@ -110,6 +110,44 @@ describe('worker-pool-config', () => {
 })
 
 describe('evictIdleWorkers', () => {
+  it('should_evict_least_recently_used_slot_over_capacity', async () => {
+    // LRU victim = oldest max(lastIdleAt, lastForegroundAt): '/s/stale' was touched longest
+    // ago on BOTH axes; '/s/focused' has a recent foreground touch even though its idle stamp
+    // is older than '/s/idle-recent' — the recent foreground use must keep it alive.
+    const now = Date.now()
+    const pool = new Map<string, WorkerSlot>()
+    const stale = fakeSlot('/s/stale', '/w', false, now - 10_000)
+    stale.lastIdleAt = now - 10_000
+    const focused = fakeSlot('/s/focused', '/w', false, now - 1_000)
+    focused.lastIdleAt = now - 5_000
+    const idleRecent = fakeSlot('/s/idle-recent', '/w', false, now - 8_000)
+    idleRecent.lastIdleAt = now - 2_000
+    pool.set('/s/stale', stale)
+    pool.set('/s/focused', focused)
+    pool.set('/s/idle-recent', idleRecent)
+    pool.set('/s/foreground', fakeSlot('/s/foreground', '/w', false, now))
+
+    evictIdleWorkers(pool, { foregroundKey: '/s/foreground', maxWorkers: 3 })
+    expect(pool.has('/s/stale')).toBe(false)
+    expect(pool.has('/s/focused')).toBe(true)
+    expect(pool.has('/s/idle-recent')).toBe(true)
+    expect(pool.has('/s/foreground')).toBe(true)
+  })
+
+  it('should_never_dispose_foreground_or_running_slots_even_when_all_idle_slots_exhausted', async () => {
+    const now = Date.now()
+    const pool = new Map<string, WorkerSlot>()
+    const running = fakeSlot('/s/running', '/w', true, now - 20_000)
+    running.lastIdleAt = now - 20_000
+    pool.set('/s/running', running)
+    pool.set('/s/foreground', fakeSlot('/s/foreground', '/w', false, now - 30_000))
+
+    // Capacity 1 with only running + foreground slots available: nothing may be disposed.
+    evictIdleWorkers(pool, { foregroundKey: '/s/foreground', maxWorkers: 1 })
+    expect(pool.has('/s/running')).toBe(true)
+    expect(pool.has('/s/foreground')).toBe(true)
+  })
+
   it('should_keep_idle_sessions_while_pool_is_within_capacity', async () => {
     vi.useFakeTimers()
     try {

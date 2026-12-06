@@ -449,15 +449,19 @@ export async function evictIdleWorkers(
   },
 ): Promise<void> {
   const maxWorkers = opts.maxWorkers ?? readMaxSessionWorkers()
-  // Hard capacity: dispose oldest-foreground idle first. UI focus changes alone
-  // never dispose idle workers; TTL cleanup is owned by pruneIdleWorkersByTimeout.
+  // Hard capacity: dispose the least-recently-USED idle slot first (SPEC T2 LRU):
+  // victim = oldest max(lastIdleAt, lastForegroundAt) — a slot touched for a turn or by
+  // UI focus recently survives over one untouched longer. agentTurnActive and the
+  // foreground slot are never victims; UI focus changes alone never dispose idle workers;
+  // TTL cleanup is owned by pruneIdleWorkersByTimeout.
   while (pool.size > maxWorkers) {
     let victimKey: string | null = null
-    let oldestFg = Number.POSITIVE_INFINITY
+    let oldestUsed = Number.POSITIVE_INFINITY
     for (const [key, slot] of pool) {
       if (key === opts.foregroundKey || slot.agentTurnActive) continue
-      if (slot.lastForegroundAt < oldestFg) {
-        oldestFg = slot.lastForegroundAt
+      const lastUsed = Math.max(slot.lastIdleAt, slot.lastForegroundAt)
+      if (lastUsed < oldestUsed) {
+        oldestUsed = lastUsed
         victimKey = key
       }
     }
