@@ -5,8 +5,13 @@
  * module graph loaded AFTER it runs, and the SDK is dynamically imported during init.
  * The cache directory comes from the fork env (`NODE_COMPILE_CACHE`) — the host passes
  * it per-fork and never mutates its own process.env. Kill-switch: LIX_DISABLE_COMPILE_CACHE=1.
+ *
+ * `enableCompileCache` is resolved through createRequire (stable export since Node 12) with
+ * an optional lookup: a static named import would hard-crash the ESM link on runtimes older
+ * than 22.8 (WSL mode runs this SAME bundle with the distro's node) before any code — even
+ * the kill-switch — could execute. Old nodes degrade to status 'off' instead.
  */
-import { enableCompileCache } from 'node:module'
+import { createRequire } from 'node:module'
 
 export type CompileCacheStatus = 'on' | 'already-on' | 'off' | 'failed'
 
@@ -14,23 +19,31 @@ let status: CompileCacheStatus = 'off'
 let directory: string | null = null
 
 const killSwitch = process.env.LIX_DISABLE_COMPILE_CACHE === '1'
-if (!killSwitch && typeof enableCompileCache === 'function') {
+// No NODE_COMPILE_CACHE env (host kill-switch, WSL mode, or very old host): enabling without
+// it is a no-op that would report FAILED — report 'off' honestly instead.
+const hasCacheEnv = !!process.env.NODE_COMPILE_CACHE
+
+if (!killSwitch && hasCacheEnv) {
   try {
-    const r = enableCompileCache()
-    if (r?.status === 0) {
-      status = 'on'
-      directory = r.directory ?? null
-    } else if (r?.status === 1) {
-      status = 'already-on'
-      directory = r.directory ?? null
-    } else {
-      status = 'failed'
+    const nodeModule = createRequire(import.meta.url)('node:module') as {
+      enableCompileCache?: () => { status: number; directory?: string }
+    }
+    const enable = nodeModule.enableCompileCache
+    if (typeof enable === 'function') {
+      const r = enable.call(nodeModule)
+      if (r?.status === 0) {
+        status = 'on'
+        directory = r.directory ?? null
+      } else if (r?.status === 1) {
+        status = 'already-on'
+        directory = r.directory ?? null
+      } else {
+        status = 'failed'
+      }
     }
   } catch {
     status = 'failed'
   }
-} else if (killSwitch) {
-  status = 'off'
 }
 
 /** Short status for the [perf] worker-init evidence line (T4 paired gate). */
