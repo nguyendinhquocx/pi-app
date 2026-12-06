@@ -46,6 +46,7 @@ import { readGitDiffVsHead } from './git-workspace'
 import { sessionUsage } from './usage-scan'
 import { getMainWindow } from './window'
 import { workerManager } from './worker-manager'
+import { perfLog } from './perf-trace'
 import { remoteTerminals } from './terminal/remote-terminal-bridge'
 import { getAgentRuntimeConfig } from './wsl/runtime-config'
 import { noteBrowserTarget } from './browser/targets'
@@ -172,12 +173,31 @@ export function createElectronRemoteHost(
       // to the desktop UI: bind this session's worker (no foreground change), apply capabilities, send.
       // A session created from the phone has a live worker but no file until its first reply:
       // re-loading it would read a missing header, so only cold sessions go through loadSession.
-      if (!workerManager.hasLiveSessionWorker(sessionFile)) await workerManager.loadSession(sessionFile, { cwd: projectId })
-      noteBrowserTarget(sessionFile, capabilities)
-      await workerManager.setCapabilities(capabilitySectionMap(capabilities), capabilityToolFamilies(capabilities), sessionFile)
-      if (mode === 'steer') await workerManager.steer(text, sessionFile)
-      else if (mode === 'followUp') await workerManager.followUp(text, sessionFile)
-      else await workerManager.sendPrompt(text, sessionFile)
+      // Perf (SPEC T1): one perfId per send correlates the host-side stage timings in main.log.
+      const perfId = `send-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      let stage = 'send'
+      try {
+        if (!workerManager.hasLiveSessionWorker(sessionFile)) {
+          stage = 't_load_session'
+          const started = Date.now()
+          await workerManager.loadSession(sessionFile, { cwd: projectId })
+          perfLog({ stage, perfId, sessionFile, durationMs: Date.now() - started })
+        }
+        noteBrowserTarget(sessionFile, capabilities)
+        stage = 't_set_capabilities'
+        const capsStarted = Date.now()
+        await workerManager.setCapabilities(capabilitySectionMap(capabilities), capabilityToolFamilies(capabilities), sessionFile)
+        perfLog({ stage, perfId, sessionFile, durationMs: Date.now() - capsStarted })
+        stage = 't_send_prompt'
+        const promptStarted = Date.now()
+        if (mode === 'steer') await workerManager.steer(text, sessionFile)
+        else if (mode === 'followUp') await workerManager.followUp(text, sessionFile)
+        else await workerManager.sendPrompt(text, sessionFile)
+        perfLog({ stage, perfId, sessionFile, durationMs: Date.now() - promptStarted, mode })
+      } catch (error) {
+        perfLog({ stage: `${stage || 'send'}-failed`, perfId, sessionFile, error: error instanceof Error ? error.message : String(error) })
+        throw error
+      }
     },
 
     abort: (sessionFile) => workerManager.abort(sessionFile),

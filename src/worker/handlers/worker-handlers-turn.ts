@@ -13,10 +13,13 @@ import {
   beginRunIdentity,
   emit,
   currentSessionModelKey,
+  workerPerfLog,
 } from '../worker-runtime.js'
 import { claimOwnerHandoffFromEnv, enableOwnerStrictMode, classifyOwnerError, resolveOwnerProtocol } from '../worker-owner-protocol.js'
 
 export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
+        const perfStarted = performance.now()
+        let tSdkLoaded = -1
         try {
           console.log('[Worker] Initializing st.session for:', msg.cwd)
           st.activeSdkPath = typeof msg.sdkPath === 'string' && msg.sdkPath ? msg.sdkPath : null
@@ -40,6 +43,7 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
             sdkFallback = true
           }
           if (!st.sdk) throw new Error('SDK load failed')
+          tSdkLoaded = performance.now() - perfStarted
           let resolvedEntry: string | null = null
           try {
             resolvedEntry = st.activeSdkPath ?? fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent'))
@@ -73,6 +77,16 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
             widenHttpConnectTimeout(resolvedEntry, globalCfg?.httpConnectTimeoutMs)
           }
           console.log('[Worker] Init done, sessionId:', st.currentSessionId)
+          workerPerfLog({
+            stage: 'worker-init',
+            t_sdk_loaded_ms: Math.round(tSdkLoaded * 100) / 100,
+            t_init_done_ms: Math.round((performance.now() - perfStarted) * 100) / 100,
+            runtime_count: st.runtimeCount,
+            compile_cache: 'off',
+            rss_bytes: process.memoryUsage.rss(),
+            pool_key: typeof msg.poolKey === 'string' ? msg.poolKey : null,
+            sdk_fallback: sdkFallback,
+          })
           const ownerProtocol = await resolveOwnerProtocol(resolvedEntry)
           const ownerEpoch = typeof st.session?.getOwnerStatus === 'function' ? (st.session.getOwnerStatus() as { ownerEpoch?: number }).ownerEpoch : undefined
           reply({ type: 'init-done', sessionId: st.currentSessionId, model: currentSessionModelKey(), thinkingLevel: st.session?.thinkingLevel, sdkFallback, ownerProtocol: ownerProtocol.version ?? undefined, ownerEpoch })

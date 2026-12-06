@@ -2,6 +2,7 @@ import { ATTACHMENT_MAX_BYTES, REMOTE_METHODS, encodeWebPairLink, isRemoteMethod
 import { normalizeSessionFileKey } from '@shared/session-file-key'
 import type { AssetInfo } from './assets'
 import { RpcFail } from './errors'
+import { perfDispatch } from '../perf-trace'
 import type { RemoteHostPort } from './host-port'
 import { WorkerOwnerConflictError } from '../worker-owner-conflict'
 import type { HubClient, SessionHub } from './session-hub'
@@ -335,7 +336,8 @@ export class RemoteRpc {
     if (!parsed.success) throw new RpcFail('bad_request', parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
     const handler = this.handlers[method] as Handler<typeof method>
     try {
-      return await handler(caller, parsed.data as never)
+      // Perf evidence (SPEC T1): landing methods + turn.send feed main.log timing lines.
+      return await perfDispatch(method, parsed.data, () => handler(caller, parsed.data as never))
     } catch (error) {
       // Owner-protocol failures surface as typed codes, not generic internal errors.
       if (error instanceof WorkerOwnerConflictError) {

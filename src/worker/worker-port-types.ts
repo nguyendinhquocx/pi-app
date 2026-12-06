@@ -4,6 +4,8 @@ export type WorkerIncomingMessage = {
   requestId?: string
   cwd?: string
   sdkPath?: string | null
+  /** Pool key the host assigned to this worker (perf instrumentation only). */
+  poolKey?: string
   text?: string
   options?: unknown
   sessionFile?: string

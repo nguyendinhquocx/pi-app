@@ -1,4 +1,5 @@
 import { utilityProcess, app, type BrowserWindow } from 'electron'
+import log from 'electron-log'
 import type { AppEvent } from '@shared/app-events'
 import { remoteTap } from './remote/tap'
 import type { WorkerResponsePayload } from '@shared/worker-rpc-types'
@@ -147,7 +148,17 @@ export function attachWorkerHandlers(
   }
   const onStdoutChunk = (chunk: string): void => {
     for (const line of chunk.split('\n')) {
-      if (line.trim()) safeWrite(`[Worker:stdout] ${line}`)
+      if (!line.trim()) continue
+      // Perf evidence (SPEC T1): worker stdout lines starting with `[perf] ` are routed into
+      // logs/main.log through the electron-log sink (still echoed to stderr below).
+      if (line.startsWith('[perf] ')) {
+        try {
+          log.info(`[perf] worker ${line.slice('[perf] '.length)}`)
+        } catch {
+          /* logging must never break the pool */
+        }
+      }
+      safeWrite(`[Worker:stdout] ${line}`)
     }
   }
   transport.onStderr(onStderrChunk)
@@ -410,7 +421,7 @@ export async function forkWorkerForCwd(
     }
   })
   slot.initPromise = initPromise
-  transport.postMessage({ type: 'init', cwd: workerCwd, sdkPath })
+  transport.postMessage({ type: 'init', cwd: workerCwd, sdkPath, poolKey })
   return { slot, init: initPromise }
 }
 

@@ -61,6 +61,8 @@ export type WorkerMutableState = {
   /** Session deletion holds the worker admission gate while releasing its runtime file handles. */
   sessionDeleteInProgress: boolean
   promptSent: boolean
+  /** How many AgentSessionRuntime instances this process has created (perf T1 + single-init test counter). */
+  runtimeCount: number
 }
 
 export const st: WorkerMutableState = {
@@ -84,6 +86,7 @@ export const st: WorkerMutableState = {
   abortAfterPreflight: false,
   sessionDeleteInProgress: false,
   promptSent: false,
+  runtimeCount: 0,
 }
 
 function nextSeq(): number {
@@ -101,6 +104,19 @@ export function emit(event: AppEvent): void {
 
 function now(): number {
   return Date.now()
+}
+
+/**
+ * Perf evidence line (SPEC T1): one JSON line via stdout; the host transport parses
+ * the `[perf] ` prefix and routes it into logs/main.log through electron-log.
+ * Never logs prompt content or session text.
+ */
+export function workerPerfLog(detail: Record<string, unknown>): void {
+  try {
+    console.log(`[perf] ${JSON.stringify({ t: Date.now(), pid: process.pid, ...detail })}`)
+  } catch {
+    /* logging must never break the worker */
+  }
 }
 
 export function currentSessionModelKey(): string | undefined {
@@ -312,6 +328,7 @@ export async function initSession(cwd: string): Promise<void> {
     agentDir,
     sessionManager: sdk.SessionManager.create(cwd),
   })
+  st.runtimeCount++
   st.runtime = runtime
   wireRuntimeCallbacks(runtime)
   await rebindAfterRuntimeReplace(runtime.session)
@@ -345,6 +362,8 @@ export async function switchOrLoadSession(
       agentDir,
       sessionManager: sm,
     })
+    st.runtimeCount++
+    workerPerfLog({ stage: 'worker-runtime-created', bindPath: 'loadSession', runtimeCount: st.runtimeCount })
     st.runtime = runtime
     wireRuntimeCallbacks(runtime)
     await rebindAfterRuntimeReplace(runtime.session)

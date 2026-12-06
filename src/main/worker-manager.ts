@@ -36,6 +36,7 @@ import { getAgentRuntimeConfig, isWslRuntimeActive } from './wsl/runtime-config'
 import { normalizeWorkspaceCwd } from './wsl/workspace-path'
 import { readMaxSessionWorkers } from './worker-pool-config'
 import { configStore } from './config-store'
+import { perfLog } from './perf-trace'
 import { unlink } from 'node:fs/promises'
 import { createNewSessionInPool, nextWorkspacePoolKey } from './worker-manager-new-session'
 import { readSessionMetaFromFile, sessionFilePathForFs } from './session-file-meta'
@@ -285,9 +286,22 @@ export class WorkerManager {
       onSlotExit: (s, code) => this.handleSlotExit(s, code),
     })
 
+    const coldStarted = Date.now()
     try {
       await init
+      perfLog({
+        stage: 'cold-init',
+        sessionFile: sk,
+        t_fork_to_init_done_ms: Date.now() - coldStarted,
+        pid: slot.worker.pid ?? null,
+      })
+      const loadStarted = Date.now()
       await this.requestOnSlot(slot, 'loadSession', { sessionFile: sk })
+      perfLog({
+        stage: 'cold-load-session',
+        sessionFile: sk,
+        t_load_session_ms: Date.now() - loadStarted,
+      })
     } catch (error) {
       if (this.pool.get(sk) === slot) this.pool.delete(sk)
       await disposeWorkerSlot(slot, this.mainWindow)
@@ -338,6 +352,15 @@ export class WorkerManager {
     }
     applySessionEventToSessionLeafOverride(enriched)
     observeAppEventForCompletion(enriched)
+    // Perf evidence (SPEC T1): first 'started' of a run marks t_run_started for the turn.
+    const ev = event as { type?: unknown; phase?: unknown }
+    if (ev?.type === 'run' && (ev.phase === 'started' || ev.phase === 'running')) {
+      perfLog({
+        stage: 'run-started',
+        sessionFile: sessionFile ?? null,
+        phase: ev.phase,
+      })
+    }
     remoteTap.appEvent(enriched)
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return
     this.mainWindow.webContents.send('ipc:events', enriched)
