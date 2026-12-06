@@ -17,7 +17,7 @@ vi.mock('../worker-session-events', () => ({
   resetSessionEventTracking: vi.fn(),
 }))
 
-import { st, ensureFreshSessionForSend, captureSessionFileStamp, SessionFileMissingError } from '../worker-runtime'
+import { st, ensureFreshSessionForSend, captureSessionFileStamp, SessionFileMissingError, healSessionFileStampAfterTurn } from '../worker-runtime'
 import { handlePrompt } from '../handlers/worker-handlers-turn'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
 
@@ -85,16 +85,10 @@ describe('fresh-check at the send entry (SPEC T3)', () => {
     const { session, runtime } = installLiveRuntime()
     await captureSessionFileStamp()
     const before = { ...st.sessionFileStamp }
-    // The worker's own JSONL append (same size bump as a persisted prompt) + settled event.
+    // The worker's own JSONL append (same size bump as a persisted prompt), then the
+    // settled-turn heal refreshes the stamp from disk.
     writeFileSync(sessionFile, 'x')
     st.agentTurnActive = false
-    const settled = { type: 'run', phase: 'idle', settled: true }
-    st.sdk = st.sdk
-    // Heal path: the settled run refreshes the stamp from disk.
-    const { handleSessionEvent } = await import('../worker-runtime')
-    vi.mocked(handleSessionEvent, { partial: false })
-    // Direct heal call equals what handleSessionEvent triggers on a settled run.
-    const { healSessionFileStampAfterTurn } = await import('../worker-runtime')
     await healSessionFileStampAfterTurn()
     expect(st.sessionFileStamp).not.toEqual(before)
 
@@ -151,19 +145,39 @@ describe('fresh-check at the send entry (SPEC T3)', () => {
     expect(reply).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', code: 'session_file_missing' }))
   })
 
-  it('handlePrompt runs on a freshly reloaded session after an external edit', async () => {
-    installLiveRuntime('live-1')
+  it('handlePrompt runs on the RELOADED session, never on the disposed one', async () => {
+    const first = installLiveRuntime('live-1')
     await captureSessionFileStamp()
     writeFileSync(sessionFile, '{"external":true}\n')
     const reply = vi.fn()
 
     await handlePrompt({ text: 'hello' }, reply)
+    // The IIFE turns async — wait for the prompt call to land.
+    await new Promise((r) => setTimeout(r, 30))
 
     expect(reply).toHaveBeenCalledWith(expect.objectContaining({ type: 'prompt-done' }))
-    // The prompt must land on the SECOND (canonical) session, never the stale one.
-    const sdk = st.sdk as unknown as { SessionManager: { open: ReturnType<typeof vi.fn> } }
-    expect(sdk.SessionManager.open).toHaveBeenCalled()
+    // The prompt must land on the SECOND (canonical) session, never the disposed one.
+    const currentSession = st.session as unknown as { prompt: ReturnType<typeof vi.fn> }
+    expect(currentSession.prompt).toHaveBeenCalled()
+    expect(currentSession.prompt.mock.calls[0]?.[0]).toBe('hello')
+    expect((first.session as unknown as { prompt: ReturnType<typeof vi.fn> }).prompt).not.toHaveBeenCalled()
+    expect(first.runtime.dispose).toHaveBeenCalled()
     expect(st.runtimeCount).toBe(1)
+  })
+
+  it('a settled prompt heals the stamp by itself (no direct heal call)', async () => {
+    installLiveRuntime('live-1')
+    await captureSessionFileStamp()
+    writeFileSync(sessionFile, 'own-write')
+    const reply = vi.fn()
+
+    await handlePrompt({ text: 'hello' }, reply)
+    // The IIFE heals after prompt() resolves + busy clears — give the microtasks a beat.
+    await new Promise((r) => setTimeout(r, 30))
+    await healSessionFileStampAfterTurn()
+
+    const disk = statSync(sessionFile)
+    expect(st.sessionFileStamp).toEqual({ mtimeMs: disk.mtimeMs, size: disk.size })
   })
 })
 

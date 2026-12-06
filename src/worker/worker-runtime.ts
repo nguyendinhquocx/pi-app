@@ -177,6 +177,10 @@ export async function rebindAfterRuntimeReplace(session: AgentSession): Promise<
     handleSessionEvent(event)
   })
   emitSessionModelState()
+  // Every session replacement routes through here (init bind, switch, fork, clone, new):
+  // refresh the fresh-check stamp so the bound file is always the comparison baseline
+  // (self-review F3: a fork swapping sessionFile must not leave a stale stamp).
+  void captureSessionFileStamp()
 }
 
 /** Thinking levels the current model supports (empty when the SDK cannot tell). */
@@ -430,7 +434,12 @@ export async function ensureFreshSessionForSend(): Promise<FreshCheckResult> {
     throw new SessionReloadFailedError(errorMessage(e))
   }
   const stamp = st.sessionFileStamp
-  if (stamp && stamp.mtimeMs === disk.mtimeMs && stamp.size === disk.size) return 'unchanged'
+  if (!stamp) {
+    // First-seen: no baseline to compare against — record it instead of reloading blindly.
+    st.sessionFileStamp = disk
+    return 'unchanged'
+  }
+  if (stamp.mtimeMs === disk.mtimeMs && stamp.size === disk.size) return 'unchanged'
   // External edit: full reload from disk via the non-fast path (dispose + SessionManager.open).
   await reloadSessionFromDisk(file)
   return 'reloaded'
@@ -674,16 +683,6 @@ export function handleSessionEvent(event: AgentSessionEvent): void {
         session.abort().catch((e: unknown) => console.error('[Worker] deferred abort failed:', e))
       })
     }
-  }
-  // Own-write self-heal (SPEC T3): a settled turn means the worker appended its own entries;
-  // refresh the disk stamp so the next warm send does not false-positive a reload.
-  const ev = event as { type?: unknown; phase?: unknown; settled?: unknown }
-  if (
-    ev?.type === 'run' &&
-    ev.settled === true &&
-    (ev.phase === 'idle' || ev.phase === 'failed' || ev.phase === 'cancelled')
-  ) {
-    void healSessionFileStampAfterTurn()
   }
   dispatchSessionEvent(event, sessionEventDeps())
   applyPendingAdapterCatalog()

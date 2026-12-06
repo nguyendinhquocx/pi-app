@@ -169,19 +169,35 @@ export function attachWorkerHandlers(
       if (line.trim()) safeWrite(`[Worker:stderr] ${line}`)
     }
   }
-  const onStdoutChunk = (chunk: string): void => {
-    for (const line of chunk.split('\n')) {
-      if (!line.trim()) continue
-      // Perf evidence (SPEC T1): worker stdout lines starting with `[perf] ` are routed into
-      // logs/main.log through the electron-log sink (still echoed to stderr below).
-      if (line.startsWith('[perf] ')) {
-        try {
-          log.info(`[perf] worker ${line.slice('[perf] '.length)}`)
-        } catch {
-          /* logging must never break the pool */
-        }
+  // Stdout chunks are not guaranteed line-aligned (perf evidence lines would split mid-JSON).
+  // Buffer until a newline, route complete lines, flush the remainder on exit.
+  let stdoutBuffer = ''
+  const handleStdoutLine = (line: string): void => {
+    if (!line.trim()) return
+    // Perf evidence (SPEC T1): worker stdout lines starting with `[perf] ` are routed into
+    // logs/main.log through the electron-log sink (still echoed to stderr below).
+    if (line.startsWith('[perf] ')) {
+      try {
+        log.info(`[perf] worker ${line.slice('[perf] '.length)}`)
+      } catch {
+        /* logging must never break the pool */
       }
-      safeWrite(`[Worker:stdout] ${line}`)
+    }
+    safeWrite(`[Worker:stdout] ${line}`)
+  }
+  const onStdoutChunk = (chunk: string): void => {
+    stdoutBuffer += chunk
+    let idx = stdoutBuffer.indexOf('\n')
+    while (idx >= 0) {
+      handleStdoutLine(stdoutBuffer.slice(0, idx))
+      stdoutBuffer = stdoutBuffer.slice(idx + 1)
+      idx = stdoutBuffer.indexOf('\n')
+    }
+  }
+  const flushStdoutBuffer = (): void => {
+    if (stdoutBuffer) {
+      handleStdoutLine(stdoutBuffer)
+      stdoutBuffer = ''
     }
   }
   transport.onStderr(onStderrChunk)
@@ -315,6 +331,7 @@ export function attachWorkerHandlers(
   })
 
   transport.onExit((code) => {
+    flushStdoutBuffer()
     if (slot.worker !== transport) {
       safeWrite(`[WorkerManager] Ignoring stale worker exit (code ${code})`)
       return

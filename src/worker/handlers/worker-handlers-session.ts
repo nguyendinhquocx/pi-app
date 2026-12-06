@@ -188,6 +188,10 @@ export async function handleLoadsession(msg: WorkerIncomingMessage, reply: Worke
             // turn is never interrupted; the next idle send heals via the fresh-check.
             if (forceReload && !isSessionBusy()) {
               await reloadSessionFromDisk(targetFile)
+              // An explicit caller leaf (host force path) still applies on top of the canonical
+              // reload; the epoch-changed host path never sends one, so cached stale tips cannot
+              // leak here. applyLeafOverrideToLiveSession keeps its own busy guard.
+              if (leafOverride !== undefined) applyLeafOverrideToLiveSession(leafOverride)
             } else {
               applyLeafOverrideToLiveSession(leafOverride)
             }

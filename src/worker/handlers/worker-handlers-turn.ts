@@ -16,6 +16,7 @@ import {
   currentSessionModelKey,
   workerPerfLog,
   ensureFreshSessionForSend,
+  healSessionFileStampAfterTurn,
   SessionFileMissingError,
   SessionReloadFailedError,
 } from '../worker-runtime.js'
@@ -110,10 +111,8 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
 
 
 export async function handlePrompt(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
-        const promptSession = st.session
-        if (!promptSession) { reply({ type: 'error', error: 'No session' }); return }
-        // Fresh-check at the send entry (SPEC T3): external disk edits reload before this turn;
-        // typed failures stop the turn instead of streaming from stale context.
+        // Self-heal review P1-F1: capture the LIVE session AFTER the fresh-check — a disk reload
+        // disposes the old runtime, so a pre-check reference would prompt on a disposed session.
         try {
           await ensureFreshSessionForSend()
         } catch (e) {
@@ -123,6 +122,8 @@ export async function handlePrompt(msg: WorkerIncomingMessage, reply: WorkerRepl
           }
           throw e
         }
+        const promptSession = st.session
+        if (!promptSession) { reply({ type: 'error', error: 'No session' }); return }
         const promptText = String(msg.text ?? '').trim()
         const slashMatch = promptText.match(/^(\/\S+)/)
         if (slashMatch) {
@@ -136,7 +137,7 @@ export async function handlePrompt(msg: WorkerIncomingMessage, reply: WorkerRepl
         }
         st.promptSent = true
         // 在首个 stream 事件前就标 busy，避免切会话/evict 误杀；streamingBehavior 须用标记前的状态
-        const alreadyStreaming = promptSession.isStreaming || st.agentTurnActive
+        const alreadyStreaming = st.session?.isStreaming === true || st.agentTurnActive
         if (!alreadyStreaming) {
           beginRunIdentity()
           st.agentTurnActive = true
@@ -168,6 +169,10 @@ export async function handlePrompt(msg: WorkerIncomingMessage, reply: WorkerRepl
                 text: '命令已执行（详见下方助手/工具输出）',
               })
             }
+            // Own-write self-heal (SPEC T3): the worker-side turn has settled (busy already
+            // cleared above) — refresh the disk stamp so the session's own JSONL append never
+            // triggers a reload false-positive on the next send.
+            void healSessionFileStampAfterTurn()
           } catch (e: unknown) {
             console.error('[Worker] prompt failed:', e)
             const errText = errorMessage(e)
@@ -193,6 +198,8 @@ export async function handlePrompt(msg: WorkerIncomingMessage, reply: WorkerRepl
                 text: `执行失败: ${errText}`,
               })
             }
+            // Failed turns also append their error entries — heal the stamp on this path too.
+            void healSessionFileStampAfterTurn()
           }
         })()
         return
@@ -224,8 +231,7 @@ export async function handleAbort(msg: WorkerIncomingMessage, reply: WorkerReply
 
 
 export async function handleSteer(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
-        const session = st.session
-        if (!session) {
+        if (!st.session) {
           // No ambiguous success: steering without an owned session is a typed failure.
           reply({ type: 'error', error: 'no owned session for steer', code: 'no_session' })
           return
@@ -238,6 +244,12 @@ export async function handleSteer(msg: WorkerIncomingMessage, reply: WorkerReply
             return
           }
           throw e
+        }
+        // Live reference AFTER the fresh-check: a reload disposed the old session.
+        const session = st.session
+        if (!session) {
+          reply({ type: 'error', error: 'no owned session for steer', code: 'no_session' })
+          return
         }
         try {
           const disposition = await session.steer(String(msg.text ?? ''))
@@ -255,8 +267,7 @@ export async function handleSteer(msg: WorkerIncomingMessage, reply: WorkerReply
 
 
 export async function handleFollowup(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
-        const session = st.session
-        if (!session) { reply({ type: 'error', error: 'No owned session for followUp', code: 'no_session' }); return }
+        if (!st.session) { reply({ type: 'error', error: 'No owned session for followUp', code: 'no_session' }); return }
         try {
           await ensureFreshSessionForSend()
         } catch (e) {
@@ -266,6 +277,9 @@ export async function handleFollowup(msg: WorkerIncomingMessage, reply: WorkerRe
           }
           throw e
         }
+        // Live reference AFTER the fresh-check: a reload disposed the old session.
+        const session = st.session
+        if (!session) { reply({ type: 'error', error: 'No owned session for followUp', code: 'no_session' }); return }
         try {
           const disposition = await session.followUp(String(msg.text ?? ''))
           reply({ type: 'followUp-done', disposition })
