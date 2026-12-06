@@ -32,10 +32,11 @@ describe('worker compile-cache bootstrap (SPEC T4)', () => {
     process.env.NODE_COMPILE_CACHE = cacheDir
     vi.resetModules()
     const mod = await import('../worker-compile-cache.js')
-    expect(['on', 'already-on', 'failed']).toContain(mod.compileCacheStatus())
+    expect(['on', 'failed']).toContain(mod.compileCacheStatus())
     if (mod.compileCacheStatus() === 'failed') expect(mod.compileCacheDirectory()).toBeNull()
-    else if (mod.compileCacheStatus() === 'on') expect(mod.compileCacheDirectory()).toBe(cacheDir)
-    // already-on: the Node runtime may have enabled its default dir before us — any non-null dir is fine.
+    else expect(typeof mod.compileCacheDirectory()).toBe('string')
+    // Directory may be the env dir OR a sticky default from an earlier enableCompileCache
+    // call in the same process (Node keeps the first enable per process) — both are 'on'.
   })
 
   it('without NODE_COMPILE_CACHE the status is honestly off (no FAILED false alarm)', async () => {
@@ -52,6 +53,15 @@ describe('worker compile-cache bootstrap (SPEC T4)', () => {
     const mod = await import('../worker-compile-cache.js')
     expect(mod.compileCacheStatus()).toBe('off')
     expect(mod.compileCacheDirectory()).toBeNull()
+  })
+
+  it('maps Node compileCacheStatus constants correctly (review P2: 0 is FAILED, not enabled)', async () => {
+    vi.resetModules()
+    const mod = await import('../worker-compile-cache.js')
+    expect(mod.mapCompileCacheStatus(1)).toBe('on')
+    expect(mod.mapCompileCacheStatus(2)).toBe('off')
+    expect(mod.mapCompileCacheStatus(0)).toBe('failed')
+    expect(mod.mapCompileCacheStatus(undefined)).toBe('failed')
   })
 
   it('the module never touches a named static import of enableCompileCache (node <22.8 safe)', async () => {

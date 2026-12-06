@@ -21,7 +21,7 @@ import {
   resetSessionEventTracking,
 } from './worker-session-events.js'
 import { errorMessage } from '@shared/error-message'
-import { stat } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { sendToMain } from './worker-transport.js'
 import { translateEventPaths } from './worker-path-bridge.js'
 import { prepareAdapterCatalog, installAdapterCatalog } from '../extension-compat/adapter-loader.js'
@@ -64,8 +64,14 @@ export type WorkerMutableState = {
   promptSent: boolean
   /** How many AgentSessionRuntime instances this process has created (perf T1 + single-init test counter). */
   runtimeCount: number
-  /** Disk stamp captured when the session file was bound (SPEC T3 fresh-check). */
-  sessionFileStamp: { mtimeMs: number; size: number } | null
+  /**
+   * Disk stamp captured when the session file was bound/verified (SPEC T3 fresh-check).
+   * `trusted: false` = the stamp exists but the appended region was not verified as
+   * ours-only (review P1-a) — the next send must resync from disk before prompting.
+   */
+  sessionFileStamp: { mtimeMs: number; size: number; trusted: boolean } | null
+  /** Pre-send marker: the settled-turn heal must verify the appended region (review P1-a). */
+  pendingVerify: boolean
 }
 
 export const st: WorkerMutableState = {
@@ -91,6 +97,7 @@ export const st: WorkerMutableState = {
   promptSent: false,
   runtimeCount: 0,
   sessionFileStamp: null,
+  pendingVerify: false,
 }
 
 function nextSeq(): number {
@@ -180,7 +187,9 @@ export async function rebindAfterRuntimeReplace(session: AgentSession): Promise<
   // Every session replacement routes through here (init bind, switch, fork, clone, new):
   // refresh the fresh-check stamp so the bound file is always the comparison baseline
   // (self-review F3: a fork swapping sessionFile must not leave a stale stamp).
-  void captureSessionFileStamp()
+  // Awaited (review P1-b): fire-and-forget raced across session swaps and a failed stat
+  // used to leave no baseline, which the send path then treated as "unchanged".
+  await captureSessionFileStamp(true)
 }
 
 /** Thinking levels the current model supports (empty when the SDK cannot tell). */
@@ -378,7 +387,7 @@ async function openRuntimeFromFile(
  * Capture the mtime+size stamp of the live session file (SPEC T3 fresh-check).
  * Best-effort: a failed stat only clears the stamp (next send stats again).
  */
-export async function captureSessionFileStamp(): Promise<void> {
+export async function captureSessionFileStamp(trusted = true): Promise<void> {
   const file = st.session?.sessionFile
   if (!file) {
     st.sessionFileStamp = null
@@ -386,7 +395,7 @@ export async function captureSessionFileStamp(): Promise<void> {
   }
   try {
     const s = await stat(file)
-    st.sessionFileStamp = { mtimeMs: s.mtimeMs, size: s.size }
+    st.sessionFileStamp = { mtimeMs: s.mtimeMs, size: s.size, trusted }
   } catch {
     st.sessionFileStamp = null
   }
@@ -434,24 +443,114 @@ export async function ensureFreshSessionForSend(): Promise<FreshCheckResult> {
     throw new SessionReloadFailedError(errorMessage(e))
   }
   const stamp = st.sessionFileStamp
-  if (!stamp) {
-    // First-seen: no baseline to compare against — record it instead of reloading blindly.
-    st.sessionFileStamp = disk
+  if (!stamp || !stamp.trusted) {
+    // Review P1-b: a missing or unverified baseline never counts as "unchanged" —
+    // cheap live-runtime resync from disk before prompting.
+    await resyncSessionFromDisk(file)
+    return 'reloaded'
+  }
+  if (stamp.mtimeMs === disk.mtimeMs && stamp.size === disk.size) {
+    // Arm the settled-turn region verification (review P1-a).
+    st.pendingVerify = true
     return 'unchanged'
   }
-  if (stamp.mtimeMs === disk.mtimeMs && stamp.size === disk.size) return 'unchanged'
-  // External edit: full reload from disk via the non-fast path (dispose + SessionManager.open).
-  await reloadSessionFromDisk(file)
+  // Disk changed since the stamp: external edit or anything else — cheap live-runtime
+  // resync re-reads the file without disposing the runtime (extensions survive).
+  await resyncSessionFromDisk(file)
   return 'reloaded'
 }
 
 /**
- * Own writes self-heal (SPEC T3): after a settled turn, refresh the stamp from disk so the
- * session's own JSONL append never triggers a reload false-positive on the next send.
+ * Own writes self-heal (SPEC T3, review P1-a): after a settled turn the disk tail is
+ * verified against the runtime's own in-memory session before the stamp is trusted —
+ * the last disk entry id must equal the runtime leaf id and the disk entry count must
+ * equal the runtime entry count. An external append/edit inside the turn window breaks
+ * one of the two invariants and leaves the stamp untrusted, so the next send resyncs
+ * from disk instead of streaming a stale context. In-place edits of pre-existing lines
+ * that preserve count and leaf are out of scope (owner-protocol mutations; residual
+ * documented in the spec).
  */
 export async function healSessionFileStampAfterTurn(): Promise<void> {
   if (isSessionBusy()) return
-  await captureSessionFileStamp()
+  const session = st.session
+  const file = session?.sessionFile
+  if (!session || !file) return
+  const pending = st.pendingVerify
+  st.pendingVerify = false
+  if (!pending) {
+    await captureSessionFileStamp(true)
+    return
+  }
+  let disk: DiskFingerprint
+  try {
+    disk = await readDiskFingerprint(file)
+  } catch {
+    // ENOENT etc: no baseline → next send conservatively resyncs.
+    st.sessionFileStamp = null
+    return
+  }
+  let trusted = true
+  try {
+    const sm = session.sessionManager
+    const expectedLeafId = sm.getLeafId()
+    const expectedCount = sm.getEntryCount?.() ?? sm.getEntries().length
+    if (disk.lastId === null || disk.lastId !== expectedLeafId) trusted = false
+    // Disk lines include the header entry; getEntryCount() excludes it.
+    if (disk.entryLines !== expectedCount) trusted = false
+  } catch {
+    trusted = false
+  }
+  st.sessionFileStamp = { mtimeMs: disk.mtimeMs, size: disk.size, trusted }
+}
+
+interface DiskFingerprint {
+  mtimeMs: number
+  size: number
+  lastId: string | null
+  entryLines: number
+}
+
+/** Full read of the session file for the settled-turn fingerprint (once per turn). */
+async function readDiskFingerprint(file: string): Promise<DiskFingerprint> {
+  const s = await stat(file)
+  const raw = await readFile(file, 'utf8')
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean)
+  let lastId: string | null = null
+  const lastLine = lines.at(-1)
+  if (lastLine) {
+    try {
+      const parsed = JSON.parse(lastLine) as { id?: unknown }
+      if (typeof parsed?.id === 'string') lastId = parsed.id
+    } catch {
+      lastId = null
+    }
+  }
+  // getEntryCount() excludes the header entry — align the disk count with it.
+  let entryLines = lines.length
+  if (lines.length > 0) {
+    try {
+      const first = JSON.parse(lines[0]) as { type?: unknown }
+      if (first?.type === 'session') entryLines -= 1
+    } catch {
+      /* non-header first line: keep the full count */
+    }
+  }
+  return { mtimeMs: s.mtimeMs, size: s.size, lastId, entryLines }
+}
+
+/**
+ * Cheap disk resync for a live runtime (SPEC T3 fresh-check, review P1-1 final): re-reads
+ * the session file through runtime.switchSession WITHOUT disposing the runtime —
+ * extensions/adapters survive, so a stale-context repair never pays the full boot cost.
+ * The expensive dispose+recreate path stays in reloadSessionFromDisk for callers that
+ * genuinely need a brand-new runtime.
+ */
+async function resyncSessionFromDisk(sessionFile: string): Promise<void> {
+  try {
+    await switchOrLoadSession(sessionFile)
+  } catch (e) {
+    throw new SessionReloadFailedError(errorMessage(e))
+  }
 }
 
 /**

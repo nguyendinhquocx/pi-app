@@ -13,7 +13,19 @@
  */
 import { createRequire } from 'node:module'
 
-export type CompileCacheStatus = 'on' | 'already-on' | 'off' | 'failed'
+export type CompileCacheStatus = 'on' | 'off' | 'failed'
+
+/**
+ * Map Node's compileCacheStatus constants (FAILED: 0, ENABLED: 1, DISABLED: 2) to our
+ * evidence vocabulary. Review P2: the previous map had 0/1 inverted, reporting FAILED as
+ * enabled. ENABLED is returned on every successful call (the dir may be Node's default if
+ * a previous enable won the process race — the perf evidence line records the real dir).
+ */
+export function mapCompileCacheStatus(nodeStatus: number | undefined): CompileCacheStatus {
+  if (nodeStatus === 1) return 'on'
+  if (nodeStatus === 2) return 'off'
+  return 'failed'
+}
 
 let status: CompileCacheStatus = 'off'
 let directory: string | null = null
@@ -31,15 +43,8 @@ if (!killSwitch && hasCacheEnv) {
     const enable = nodeModule.enableCompileCache
     if (typeof enable === 'function') {
       const r = enable.call(nodeModule)
-      if (r?.status === 0) {
-        status = 'on'
-        directory = r.directory ?? null
-      } else if (r?.status === 1) {
-        status = 'already-on'
-        directory = r.directory ?? null
-      } else {
-        status = 'failed'
-      }
+      status = mapCompileCacheStatus(r?.status)
+      directory = status === 'on' ? r?.directory ?? null : null
     }
   } catch {
     status = 'failed'
