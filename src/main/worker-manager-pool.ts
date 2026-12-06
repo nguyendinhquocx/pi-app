@@ -1,5 +1,7 @@
 import { utilityProcess, app, type BrowserWindow } from 'electron'
 import log from 'electron-log'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import type { AppEvent } from '@shared/app-events'
 import { remoteTap } from './remote/tap'
 import type { WorkerResponsePayload } from '@shared/worker-rpc-types'
@@ -85,6 +87,26 @@ function safeWrite(msg: string): void {
   } catch {
     /* ignore */
   }
+}
+
+/**
+ * V8 compile-cache dir for worker forks (SPEC T4). The env goes ONLY into the forked
+ * utility process — the main process env is never mutated (preview.mjs/PTY/bash stay clean).
+ * Kill-switch: LIX_DISABLE_COMPILE_CACHE=1. mkdir once, lazily, before the first fork.
+ */
+let compileCacheDirEnsured = false
+function resolveWorkerCompileCacheDir(): string | null {
+  if (process.env.LIX_DISABLE_COMPILE_CACHE === '1') return null
+  const dir = join(app.getPath('userData'), 'v8-compile-cache')
+  if (!compileCacheDirEnsured) {
+    try {
+      mkdirSync(dir, { recursive: true })
+      compileCacheDirEnsured = true
+    } catch {
+      return null
+    }
+  }
+  return dir
 }
 
 export function rejectPendingWorkerRequests(slot: WorkerSlot, reason: Error): void {
@@ -404,7 +426,16 @@ export async function forkWorkerForCwd(
     })
     sdkPath = sdk.entryPath
   } else {
-    const forked = utilityProcess.fork(resolveUtilityEntry('worker.mjs'), [], { stdio: 'pipe' })
+    const compileCacheDir = resolveWorkerCompileCacheDir()
+    const forked = utilityProcess.fork(
+      resolveUtilityEntry('worker.mjs'),
+      [],
+      {
+        stdio: 'pipe',
+        // SPEC T4: NODE_COMPILE_CACHE only reaches the worker process.
+        ...(compileCacheDir ? { env: { ...process.env, NODE_COMPILE_CACHE: compileCacheDir } } : {}),
+      },
+    )
     transport = createUtilityProcessTransport(forked)
     const activeSdk = resolveActiveSdk(app.getPath('userData'))
     sdkPath = activeSdk.kind === 'builtin' ? null : activeSdk.entryPath

@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { preparePiCliEntry } from '../worker-cli-entry.js'
 import { widenHttpConnectTimeout } from '../worker-http-connect.js'
+import { compileCacheDirectory, compileCacheStatus } from '../worker-compile-cache.js'
 import { errorMessage } from '@shared/error-message'
 import { normalizeUserMessageDisplayText } from '@shared/worker-message'
 import type { WorkerIncomingMessage } from '../worker-port-types.js'
@@ -90,7 +91,8 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
             t_sdk_loaded_ms: Math.round(tSdkLoaded * 100) / 100,
             t_init_done_ms: Math.round((performance.now() - perfStarted) * 100) / 100,
             runtime_count: st.runtimeCount,
-            compile_cache: 'off',
+            compile_cache: compileCacheStatus(),
+            compile_cache_dir: compileCacheDirectory(),
             rss_bytes: process.memoryUsage.rss(),
             pool_key: typeof msg.poolKey === 'string' ? msg.poolKey : null,
             sdk_fallback: sdkFallback,

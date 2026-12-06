@@ -2,6 +2,9 @@
 // over a stdio JSONL channel (PI_WORKER_STDIO=1).
 process.env.ELECTRON_RUN_AS_NODE = '1'
 
+// SPEC T4: must be the FIRST import — enableCompileCache() only helps the module graph
+// loaded after it runs, and the SDK is dynamically imported later during init.
+import './worker-compile-cache.js'
 import { errorMessage } from '@shared/error-message'
 import type { WorkerIncomingMessage } from './worker-port-types.js'
 import { handleWorkerPortMessage } from './worker-port-handlers.js'
