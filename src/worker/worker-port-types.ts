@@ -6,6 +6,10 @@ export type WorkerIncomingMessage = {
   sdkPath?: string | null
   /** Pool key the host assigned to this worker (perf instrumentation only). */
   poolKey?: string
+  /** SPEC T3: bind this session file in the FIRST init runtime (single-init cold path). */
+  leafOverride?: string | null
+  /** SPEC T3: skip the same-file fast-path and re-read the canonical file from disk. */
+  forceReload?: boolean
   text?: string
   options?: unknown
   sessionFile?: string

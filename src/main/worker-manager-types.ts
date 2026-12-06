@@ -6,6 +6,18 @@ export type WorkerInitResult = {
   sessionId: string
   model?: string
   thinkingLevel?: string
+  /** Owner epoch reported at bind time (SPEC T3). */
+  ownerEpoch?: number
+  /** Leaf tip of the bound session at bind time (SPEC T3). */
+  leafId?: string | null
+}
+
+/** Extended ensure result: how the slot got bound + whether an epoch handoff happened. */
+export type EnsureSessionBindResult = WorkerInitResult & {
+  /** True when the session opened with a file in the init runtime (single-init cold path). */
+  coldBound?: boolean
+  /** True when noteSessionOwnerEpoch detected a newer epoch during the bind (host must reload canonical). */
+  epochChanged?: boolean
 }
 
 export type WorkerSlot = {

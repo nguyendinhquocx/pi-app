@@ -29,7 +29,7 @@ import {
   remapSessionWorkerSlot,
   slotRequest,
 } from './worker-manager-pool'
-import type { WorkerInitResult, WorkerSlot } from './worker-manager-types'
+import type { EnsureSessionBindResult, WorkerInitResult, WorkerSlot } from './worker-manager-types'
 import { normalizeSessionKey, workspacePoolKey } from './worker-session-key'
 import { isWslWindowsPath } from '@shared/wsl-path'
 import { getAgentRuntimeConfig, isWslRuntimeActive } from './wsl/runtime-config'
@@ -44,6 +44,7 @@ import {
   applySessionEventToSessionLeafOverride,
   clearSessionLeafOverride,
   getSessionLeafOverride,
+  getSessionOwnerEpoch,
   noteSessionOwnerEpoch,
   setSessionLeafOverride,
 } from './session-leaf-override'
@@ -94,8 +95,8 @@ export class WorkerManager {
   }
 
   /** Acquire or create a worker bound to sessionFile without changing UI foreground. */
-  async ensureSessionWorker(sessionFile: string, cwd: string): Promise<InitResult> {
-    const run = this.lifecycleChain.then(() => this.ensureSessionWorkerUnlocked(sessionFile, cwd))
+  async ensureSessionWorker(sessionFile: string, cwd: string, opts?: { leafId?: string | null }): Promise<EnsureSessionBindResult> {
+    const run = this.lifecycleChain.then(() => this.ensureSessionWorkerUnlocked(sessionFile, cwd, opts))
     this.lifecycleChain = run.then(
       () => undefined,
       () => undefined,
@@ -104,9 +105,9 @@ export class WorkerManager {
   }
 
   /** Bind a session worker and make it the UI foreground authority. */
-  async focusSessionWorker(sessionFile: string, cwd: string): Promise<InitResult> {
+  async focusSessionWorker(sessionFile: string, cwd: string, opts?: { leafId?: string | null }): Promise<EnsureSessionBindResult> {
     const run = this.lifecycleChain.then(async () => {
-      const result = await this.ensureSessionWorkerUnlocked(sessionFile, cwd)
+      const result = await this.ensureSessionWorkerUnlocked(sessionFile, cwd, opts)
       const slot = this.pool.get(normalizeSessionKey(sessionFile))
       if (slot && !slot.stopping) this.setForeground(slot)
       return result
@@ -229,7 +230,7 @@ export class WorkerManager {
     return null
   }
 
-  private async ensureSessionWorkerUnlocked(sessionFile: string, cwd: string): Promise<InitResult> {
+  private async ensureSessionWorkerUnlocked(sessionFile: string, cwd: string, opts?: { leafId?: string | null }): Promise<EnsureSessionBindResult> {
     const sk = normalizeSessionKey(sessionFile)
     if (!sk) throw new Error('sessionFile required')
 
@@ -241,10 +242,10 @@ export class WorkerManager {
         mainWindow: this.mainWindow,
       })
       if (existing.initPromise) await existing.initPromise
-      // Bind live session on worker; a failed/cancelled load must reach the caller.
-      await this.requestOnSlot(existing, 'loadSession', { sessionFile: sk })
+      // SPEC T3: the slot is already bound to this exact file — ensure must NOT load again.
+      // Public loadSession drives leaf/force changes explicitly.
       existing.sessionFile = sk
-      return this.initResultFromSlot(existing)
+      return { ...this.initResultFromSlot(existing), coldBound: false, epochChanged: false }
     }
 
     // A prewarmed workspace worker has no session to switch away from.
@@ -253,7 +254,9 @@ export class WorkerManager {
       if (reusable.initPromise) await reusable.initPromise
       // Commit point: the worker may cancel or fail the switch and keep its old
       // session, so the pool identity only moves after loadSession succeeds.
-      await this.requestOnSlot(reusable, 'loadSession', { sessionFile: sk })
+      const payload: Record<string, unknown> = { sessionFile: sk }
+      if (opts?.leafId !== undefined) payload.leafId = opts.leafId
+      await this.requestOnSlot(reusable, 'loadSession', payload)
       if (reusable.stopping) throw new Error('Worker stopped')
       const oldKey = reusable.poolKey
       const wasForeground = this.foregroundPoolKey === oldKey
@@ -262,7 +265,7 @@ export class WorkerManager {
       reusable.sessionFile = sk
       this.pool.set(sk, reusable)
       if (wasForeground) this.foregroundPoolKey = sk
-      return this.initResultFromSlot(reusable)
+      return { ...this.initResultFromSlot(reusable), coldBound: false, epochChanged: false }
     }
 
     const maxWorkers = readMaxSessionWorkers()
@@ -276,6 +279,10 @@ export class WorkerManager {
     const cap = canAcquireNewWorker(this.pool)
     if (!cap.ok) throw new Error(cap.reason)
 
+    // SPEC T3 sequence contract (cold): prevEpoch cached BEFORE the fork; the init payload
+    // carries the sessionFile so the worker opens it in its first runtime (single init).
+    // A typed owner conflict during init rejects `init` as WorkerOwnerConflictError.
+    const prevEpoch = getSessionOwnerEpoch(sk)
     const { slot, init } = await forkWorkerForCwd(cwd, { poolKey: sk, sessionFile: sk })
     this.pool.set(sk, slot)
 
@@ -288,33 +295,90 @@ export class WorkerManager {
 
     const coldStarted = Date.now()
     try {
-      await init
+      const initResult = await init
       perfLog({
         stage: 'cold-init',
         sessionFile: sk,
         t_fork_to_init_done_ms: Date.now() - coldStarted,
         pid: slot.worker.pid ?? null,
       })
-      const loadStarted = Date.now()
-      await this.requestOnSlot(slot, 'loadSession', { sessionFile: sk })
-      perfLog({
-        stage: 'cold-load-session',
-        sessionFile: sk,
-        t_load_session_ms: Date.now() - loadStarted,
+      // Leaf rules apply only AFTER the epoch of this open is noted: a changed epoch means
+      // a handoff happened inside the fork window — drop the cached leaf (noteSessionOwnerEpoch
+      // does) and reload the canonical disk leaf WITHOUT a leaf override.
+      const epochChanged = noteSessionOwnerEpoch(sk, initResult.ownerEpoch ?? prevEpoch)
+      let result: EnsureSessionBindResult = { ...initResult, coldBound: true, epochChanged }
+      if (epochChanged) {
+        const loadStarted = Date.now()
+        const r = await this.requestOnSlot(slot, 'loadSession', { sessionFile: sk, force: true, forceReload: true })
+        throwIfWorkerReplyError(r, 'loadSession failed')
+        perfLog({
+          stage: 'cold-load-session',
+          sessionFile: sk,
+          t_load_session_ms: Date.now() - loadStarted,
+          reason: 'epoch-changed',
+        })
+        result = {
+          sessionId: String(r.sessionId ?? initResult.sessionId),
+          model: (r.model as string | undefined) ?? initResult.model,
+          thinkingLevel: (r.thinkingLevel as string | undefined) ?? initResult.thinkingLevel,
+          leafId: (r.leafId as string | null | undefined) ?? null,
+          ownerEpoch: typeof r.ownerEpoch === 'number' ? r.ownerEpoch : initResult.ownerEpoch,
+          coldBound: true,
+          epochChanged: true,
+        }
+      } else if (opts?.leafId !== undefined) {
+        // Exactly ONE loadSession carrying the caller leaf; same-file fast-path applies it
+        // without creating a second runtime.
+        const loadStarted = Date.now()
+        const r = await this.requestOnSlot(slot, 'loadSession', { sessionFile: sk, leafId: opts.leafId })
+        throwIfWorkerReplyError(r, 'loadSession failed')
+        perfLog({
+          stage: 'cold-load-session',
+          sessionFile: sk,
+          t_load_session_ms: Date.now() - loadStarted,
+          reason: 'leaf',
+        })
+        const leafEpochChanged = noteSessionOwnerEpoch(sk, typeof r.ownerEpoch === 'number' ? r.ownerEpoch : initResult.ownerEpoch)
+        result = {
+          sessionId: String(r.sessionId ?? initResult.sessionId),
+          model: (r.model as string | undefined) ?? initResult.model,
+          thinkingLevel: (r.thinkingLevel as string | undefined) ?? initResult.thinkingLevel,
+          leafId: (r.leafId as string | null | undefined) ?? null,
+          ownerEpoch: typeof r.ownerEpoch === 'number' ? r.ownerEpoch : initResult.ownerEpoch,
+          coldBound: true,
+          epochChanged: leafEpochChanged,
+        }
+        if (leafEpochChanged) {
+          const again = await this.requestOnSlot(slot, 'loadSession', { sessionFile: sk, force: true, forceReload: true })
+          throwIfWorkerReplyError(again, 'loadSession failed')
+          result = {
+            ...result,
+            leafId: (again.leafId as string | null | undefined) ?? null,
+            ownerEpoch: typeof again.ownerEpoch === 'number' ? again.ownerEpoch : result.ownerEpoch,
+            epochChanged: true,
+          }
+        }
+      } else {
+        noteSessionOwnerEpoch(sk, initResult.ownerEpoch)
+        perfLog({
+          stage: 'cold-load-session',
+          sessionFile: sk,
+          reason: 'none-single-init',
+        })
+      }
+
+      evictIdleWorkers(this.pool, {
+        foregroundKey: this.foregroundPoolKey,
+        maxWorkers: readMaxSessionWorkers(),
+        mainWindow: this.mainWindow,
       })
+
+      return result
     } catch (error) {
       if (this.pool.get(sk) === slot) this.pool.delete(sk)
       await disposeWorkerSlot(slot, this.mainWindow)
       throw error
     }
-
-    evictIdleWorkers(this.pool, {
-      foregroundKey: this.foregroundPoolKey,
-      maxWorkers: readMaxSessionWorkers(),
-      mainWindow: this.mainWindow,
-    })
-
-    return this.initResultFromSlot(slot)
   }
 
   private async initResultFromSlot(slot: WorkerSlot): Promise<InitResult> {
@@ -975,25 +1039,50 @@ export class WorkerManager {
     const sessionCwd = (await readSessionMetaFromFile(sessionFile))?.cwd
     const cwd = this.resolveWorkspaceCwd(sessionCwd || opts?.cwd)
     if (!cwd) throw new Error('Worker not started for session')
-    await this.ensureSessionWorker(sessionFile, cwd)
-    // Re-apply rewound leaf tip (main override map) so agent context matches UI.
-    let leafId = opts?.leafId
-    if (leafId === undefined) leafId = getSessionLeafOverride(sessionFile)
-    const r = await this.request('loadSession', {
+    // Leaf for the bind: explicit caller leaf wins, else the host cached rewind tip.
+    const leafId = opts?.leafId !== undefined ? opts.leafId : getSessionLeafOverride(sessionFile)
+    // SPEC T3 sequence contract: the ensure call performs the single-init cold bind (init
+    // opens the file in the first runtime) plus at most ONE loadSession — forceReload
+    // without a leaf after an epoch change, or with the caller leaf otherwise.
+    const bind = await this.ensureSessionWorker(sessionFile, cwd, leafId !== undefined ? { leafId } : undefined)
+    if (bind.epochChanged) {
+      // Handoff happened during the bind window: ensure already force-reloaded the canonical
+      // disk leaf WITHOUT the (dropped) cached override — nothing left to re-request.
+      return {
+        sessionId: bind.sessionId,
+        model: bind.model,
+        leafId: bind.leafId ?? null,
+        thinkingLevel: bind.thinkingLevel,
+      }
+    }
+    if (bind.coldBound && leafId === undefined && opts?.force !== true) {
+      // Cold single-init bound the file and there is no leaf to apply: zero extra RPC.
+      return {
+        sessionId: bind.sessionId,
+        model: bind.model,
+        leafId: bind.leafId ?? null,
+        thinkingLevel: bind.thinkingLevel,
+      }
+    }
+    // Existing/reusable slot or a leaf to apply: exactly one loadSession on that slot.
+    const payload: Record<string, unknown> = {
       sessionFile,
       force: opts?.force === true,
-      ...(leafId !== undefined ? { leafId } : {}),
-    })
+      // A forced desktop reload must actually re-read the disk, not hit the fast-path.
+      ...(opts?.force === true ? { forceReload: true } : {}),
+    }
+    if (leafId !== undefined) payload.leafId = leafId
+    const r = await this.request('loadSession', payload)
     // Strict open refused (another live writer owns the file, or the lease registry is
     // unavailable): surface the typed owner conflict instead of a generic load error.
     if (isWorkerOwnerConflict(r)) throw workerOwnerConflictFromReply(r)
     throwIfWorkerReplyError(r, 'loadSession failed')
     // Handoff tracking: a NEWER owner epoch means another process claimed the session through
     // the T1 handoff — this host's in-memory leaf tip belongs to the previous writer's view,
-    // so drop it and reload the canonical disk leaf instead of trusting the stale override.
+    // so drop it and force-reload the canonical disk leaf instead of trusting the stale override.
     const ownerEpoch = typeof r.ownerEpoch === 'number' ? r.ownerEpoch : undefined
     if (noteSessionOwnerEpoch(sessionFile, ownerEpoch)) {
-      const again = await this.request('loadSession', { sessionFile, force: true })
+      const again = await this.request('loadSession', { sessionFile, force: true, forceReload: true })
       if (isWorkerOwnerConflict(again)) throw workerOwnerConflictFromReply(again)
       throwIfWorkerReplyError(again, 'loadSession failed')
       return {

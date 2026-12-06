@@ -35,6 +35,13 @@ export function clearSessionOwnerEpoch(sessionFile: string): void {
   if (key) ownerEpochBySession.delete(key)
 }
 
+/** Cached epoch BEFORE a bind attempt (SPEC T3 cold-path prevEpoch); undefined when unknown. */
+export function getSessionOwnerEpoch(sessionFile: string): number | undefined {
+  const key = normalizeSessionKey(sessionFile || '')
+  if (!key) return undefined
+  return ownerEpochBySession.get(key)
+}
+
 export function setSessionLeafOverride(
   sessionFile: string | null | undefined,
   leafId: string | null | undefined,

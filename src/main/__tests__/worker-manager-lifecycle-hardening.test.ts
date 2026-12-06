@@ -259,7 +259,9 @@ describe('R1 session binding commits only after a successful load', () => {
       else normalReply(message, reply)
     })
     const { manager, state } = setup(b)
-    await expect(manager.ensureSessionWorker('/sessions/b.jsonl', '/workspace')).rejects.toThrow('boom')
+    // SPEC T3: ensure no longer re-loads an already-bound slot; the public loadSession
+    // drives the load and must still surface the failure to the caller.
+    await expect(manager.loadSession('/sessions/b.jsonl')).rejects.toThrow('boom')
     expect(state.pool.get(key('/sessions/b.jsonl'))).toBe(b)
   })
 
@@ -275,7 +277,9 @@ describe('R1 session binding commits only after a successful load', () => {
       return { slot, init: Promise.resolve({ sessionId: 'b' }) }
     })
     const { manager, state } = setup()
-    const failed = manager.ensureSessionWorker('/sessions/b.jsonl', '/workspace').catch((error: Error) => error)
+    // SPEC T3: a cold bind applies the caller leaf through exactly one loadSession after
+    // init; a failed load must remove + dispose the fresh slot, not leave a half-bound worker.
+    const failed = manager.ensureSessionWorker('/sessions/b.jsonl', '/workspace', { leafId: 'leaf-1' }).catch((error: Error) => error)
     await vi.runAllTimersAsync()
     expect((await failed as Error).message).toContain('bad file')
     expect(state.pool.size).toBe(0)

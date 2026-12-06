@@ -21,6 +21,7 @@ import {
   resetSessionEventTracking,
 } from './worker-session-events.js'
 import { errorMessage } from '@shared/error-message'
+import { stat } from 'node:fs/promises'
 import { sendToMain } from './worker-transport.js'
 import { translateEventPaths } from './worker-path-bridge.js'
 import { prepareAdapterCatalog, installAdapterCatalog } from '../extension-compat/adapter-loader.js'
@@ -63,6 +64,8 @@ export type WorkerMutableState = {
   promptSent: boolean
   /** How many AgentSessionRuntime instances this process has created (perf T1 + single-init test counter). */
   runtimeCount: number
+  /** Disk stamp captured when the session file was bound (SPEC T3 fresh-check). */
+  sessionFileStamp: { mtimeMs: number; size: number } | null
 }
 
 export const st: WorkerMutableState = {
@@ -87,6 +90,7 @@ export const st: WorkerMutableState = {
   sessionDeleteInProgress: false,
   promptSent: false,
   runtimeCount: 0,
+  sessionFileStamp: null,
 }
 
 function nextSeq(): number {
@@ -315,7 +319,7 @@ export function applyPendingAdapterCatalog(): void {
   st.pendingAdapterCatalog = null
 }
 
-export async function initSession(cwd: string): Promise<void> {
+export async function initSession(cwd: string, opts?: { sessionFile?: string; leafOverride?: string | null }): Promise<void> {
   st.promptSent = false
   await disposeRuntimeOrSession()
 
@@ -323,16 +327,122 @@ export async function initSession(cwd: string): Promise<void> {
   const sdk = st.sdk!
   const agentDir = sdk.getAgentDir()
   const createRuntime = buildRuntimeFactory()
+  const bindFile = typeof opts?.sessionFile === 'string' && opts.sessionFile.length > 0 ? opts.sessionFile : null
+  const sessionManager = bindFile
+    ? await openRuntimeFromFile(bindFile, opts?.leafOverride)
+    : sdk.SessionManager.create(cwd)
   const runtime = await sdk.createAgentSessionRuntime(createRuntime, {
-    cwd,
+    cwd: bindFile ? sessionManager.getCwd?.() || cwd : cwd,
     agentDir,
-    sessionManager: sdk.SessionManager.create(cwd),
+    sessionManager,
   })
   st.runtimeCount++
   st.runtime = runtime
   wireRuntimeCallbacks(runtime)
   await rebindAfterRuntimeReplace(runtime.session)
   noteModelFallbackFromRuntime()
+  // Initial binding owns an existing file: later `newSession` calls must not keep appending
+  // to the old file (SPEC T3 promptSent contract).
+  st.promptSent = !!bindFile
+  if (bindFile) await captureSessionFileStamp()
+}
+
+/**
+ * Open a session file for the FIRST runtime of this cold path (SPEC T3 single-init):
+ * leaf rules apply only after the host has noted the epoch of this open, so the
+ * leafOverride here is used only by the loadSession non-fast-path and explicit null
+ * reset (cached-override drop). Never called for the blank session.
+ */
+async function openRuntimeFromFile(
+  sessionFile: string,
+  leafOverride?: string | null,
+): Promise<import('@earendil-works/pi-coding-agent').SessionManager> {
+  const sdk = st.sdk!
+  const sm = sdk.SessionManager.open(sessionFile)
+  if (leafOverride === null) sm.resetLeaf?.()
+  else if (typeof leafOverride === 'string' && leafOverride.length > 0) {
+    try {
+      sm.branch(leafOverride)
+    } catch (e) {
+      console.warn('[Worker] loadSession branch override failed:', e)
+    }
+  }
+  return sm
+}
+
+/**
+ * Capture the mtime+size stamp of the live session file (SPEC T3 fresh-check).
+ * Best-effort: a failed stat only clears the stamp (next send stats again).
+ */
+export async function captureSessionFileStamp(): Promise<void> {
+  const file = st.session?.sessionFile
+  if (!file) {
+    st.sessionFileStamp = null
+    return
+  }
+  try {
+    const s = await stat(file)
+    st.sessionFileStamp = { mtimeMs: s.mtimeMs, size: s.size }
+  } catch {
+    st.sessionFileStamp = null
+  }
+}
+
+export class SessionFileMissingError extends Error {
+  readonly code = 'session_file_missing'
+  constructor(sessionFile: string) {
+    super(`session file missing: ${sessionFile}`)
+    this.name = 'SessionFileMissingError'
+  }
+}
+
+export class SessionReloadFailedError extends Error {
+  readonly code = 'session_reload_failed'
+  constructor(detail: string) {
+    super(`session reload failed: ${detail}`)
+    this.name = 'SessionReloadFailedError'
+  }
+}
+
+export type FreshCheckResult = 'unchanged' | 'reloaded' | 'skipped'
+
+/**
+ * Fresh-check at the send entry (SPEC T3 P1-1): a warm send must not stream from a stale
+ * in-memory context when an external tool rewrote the JSONL on disk. Busy turns skip the
+ * check entirely — never swap a runtime mid-stream; mismatches heal on the next send.
+ * - unchanged: stamp matches disk (1 stat) → proceed.
+ * - reloaded: disk changed → full non-fast-path reload BEFORE this prompt (fresh context).
+ * - skipped: blank/unbound workspace session or busy turn (no file ownership yet).
+ */
+export async function ensureFreshSessionForSend(): Promise<FreshCheckResult> {
+  const session = st.session
+  const file = session?.sessionFile
+  if (!session || !st.promptSent || !file) return 'skipped'
+  if (isSessionBusy()) return 'skipped'
+  let disk: { mtimeMs: number; size: number }
+  try {
+    const s = await stat(file)
+    disk = { mtimeMs: s.mtimeMs, size: s.size }
+  } catch (e) {
+    // ENOENT between turns: typed failure, no blind continuation.
+    const code = (e as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT') throw new SessionFileMissingError(file)
+    throw new SessionReloadFailedError(errorMessage(e))
+  }
+  const stamp = st.sessionFileStamp
+  if (stamp && stamp.mtimeMs === disk.mtimeMs && stamp.size === disk.size) return 'unchanged'
+  // External edit: full reload from disk via the non-fast path (dispose + SessionManager.open).
+  await reloadSessionFromDisk(file)
+  return 'reloaded'
+}
+
+/**
+ * Own writes self-heal (SPEC T3): after a settled turn, refresh the stamp from disk so the
+ * session's own JSONL append never triggers a reload false-positive on the next send.
+ */
+export async function healSessionFileStampAfterTurn(): Promise<void> {
+  if (isSessionBusy()) return
+  await captureSessionFileStamp()
 }
 
 /**
@@ -346,20 +456,11 @@ export async function switchOrLoadSession(
   if (!st.runtime || !st.promptSent) {
     // Initial binding opens the file directly; the blank startup session has no switch to guard.
     await disposeRuntimeOrSession()
-    const agentDir = sdk.getAgentDir()
-    const sm = sdk.SessionManager.open(sessionFile)
-    if (leafOverride === null) sm.resetLeaf?.()
-    else if (typeof leafOverride === 'string' && leafOverride.length > 0) {
-      try {
-        sm.branch(leafOverride)
-      } catch (e) {
-        console.warn('[Worker] loadSession branch override failed:', e)
-      }
-    }
+    const sm = await openRuntimeFromFile(sessionFile, leafOverride)
     const createRuntime = buildRuntimeFactory()
     const runtime = await sdk.createAgentSessionRuntime(createRuntime, {
       cwd: sm.getCwd?.() || st.currentCwd || process.cwd(),
-      agentDir,
+      agentDir: sdk.getAgentDir(),
       sessionManager: sm,
     })
     st.runtimeCount++
@@ -368,6 +469,9 @@ export async function switchOrLoadSession(
     wireRuntimeCallbacks(runtime)
     await rebindAfterRuntimeReplace(runtime.session)
     noteModelFallbackFromRuntime()
+    // The worker now owns an existing file — subsequent newSession must not append to it.
+    st.promptSent = true
+    await captureSessionFileStamp()
     return
   }
 
@@ -388,6 +492,24 @@ export async function switchOrLoadSession(
     }
   }
   noteModelFallbackFromRuntime()
+  await captureSessionFileStamp()
+}
+
+/**
+ * Non-fast-path disk reload of the live session (SPEC T3 fresh-check / forceReload):
+ * dispose the current runtime and re-open the file exactly like the initial binding.
+ * Resetting promptSent routes switchOrLoadSession into the initial-binding branch, which
+ * always reads the file from disk. Fails typed — callers must not continue a prompt with
+ * stale or unknown context.
+ */
+export async function reloadSessionFromDisk(sessionFile: string): Promise<void> {
+  st.promptSent = false
+  try {
+    await switchOrLoadSession(sessionFile)
+  } catch (e) {
+    throw new SessionReloadFailedError(errorMessage(e))
+  }
+  await captureSessionFileStamp()
 }
 
 export async function runtimeNewSession(): Promise<{ cancelled: boolean }> {
@@ -552,6 +674,16 @@ export function handleSessionEvent(event: AgentSessionEvent): void {
         session.abort().catch((e: unknown) => console.error('[Worker] deferred abort failed:', e))
       })
     }
+  }
+  // Own-write self-heal (SPEC T3): a settled turn means the worker appended its own entries;
+  // refresh the disk stamp so the next warm send does not false-positive a reload.
+  const ev = event as { type?: unknown; phase?: unknown; settled?: unknown }
+  if (
+    ev?.type === 'run' &&
+    ev.settled === true &&
+    (ev.phase === 'idle' || ev.phase === 'failed' || ev.phase === 'cancelled')
+  ) {
+    void healSessionFileStampAfterTurn()
   }
   dispatchSessionEvent(event, sessionEventDeps())
   applyPendingAdapterCatalog()

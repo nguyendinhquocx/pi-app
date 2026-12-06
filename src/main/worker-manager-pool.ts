@@ -8,6 +8,7 @@ import { resolveActiveSdk } from './sdk-loader'
 import type { WorkerInitResult, WorkerSlot } from './worker-manager-types'
 import { readMaxSessionWorkers, minutesToIdleDelayMs, readSessionWorkerIdleTimeoutMinutes } from './worker-pool-config'
 import { normalizeSessionKey, workspacePoolKey } from './worker-session-key'
+import { isWorkerOwnerConflict, workerOwnerConflictFromReply } from './worker-owner-conflict'
 import {
   createUtilityProcessTransport,
   createWslWorkerTransport,
@@ -264,12 +265,18 @@ export function attachWorkerHandlers(
         sessionId: String(data.sessionId ?? ''),
         model: data.model as string | undefined,
         thinkingLevel: data.thinkingLevel as string | undefined,
+        ownerEpoch: typeof data.ownerEpoch === 'number' ? data.ownerEpoch : undefined,
+        leafId: data.leafId === null || typeof data.leafId === 'string' ? (data.leafId as string | null) : undefined,
       })
       slot.initResolver = null
       slot.initRejecter = null
     }
     if (data.type === 'error' && slot.initRejecter) {
-      slot.initRejecter(new Error(String(data.error ?? 'Worker error')))
+      // SPEC T3 typed owner-conflict: a cold fork into a session owned by another process must
+      // surface the same banner as the loadSession path, not a generic init failure.
+      slot.initRejecter(
+        isWorkerOwnerConflict(data) ? workerOwnerConflictFromReply(data) : new Error(String(data.error ?? 'Worker error')),
+      )
       slot.initResolver = null
       slot.initRejecter = null
       slot.initPromise = null
@@ -421,7 +428,16 @@ export async function forkWorkerForCwd(
     }
   })
   slot.initPromise = initPromise
-  transport.postMessage({ type: 'init', cwd: workerCwd, sdkPath, poolKey })
+  // SPEC T3 single-init: the init payload carries the session file so the worker opens it in
+  // its FIRST runtime (translateIncomingPaths maps WSL paths worker-side). No leaf here —
+  // leaf overrides apply only after the host has noted the epoch of this open.
+  transport.postMessage({
+    type: 'init',
+    cwd: workerCwd,
+    sdkPath,
+    poolKey,
+    ...(opts?.sessionFile ? { sessionFile: opts.sessionFile } : {}),
+  })
   return { slot, init: initPromise }
 }
 

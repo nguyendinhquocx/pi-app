@@ -16,6 +16,7 @@ import {
   disposeRuntimeOrSession,
   initSession,
   switchOrLoadSession,
+  reloadSessionFromDisk,
   runtimeNewSession,
   runtimeFork,
   isSessionBusy,
@@ -172,6 +173,7 @@ export async function handleLoadsession(msg: WorkerIncomingMessage, reply: Worke
         try {
           const targetFile = msg.sessionFile as string
           const force = msg.force === true
+          const forceReload = msg.forceReload === true
           const leafOverride =
             typeof msg.leafId === 'string'
               ? msg.leafId
@@ -181,7 +183,14 @@ export async function handleLoadsession(msg: WorkerIncomingMessage, reply: Worke
           // Path-normalize: UI / pool keys often differ by slash or drive case from pi's sessionFile.
           // Strict === caused dispose+reopen thrash and worker-exit during rewind.
           if (st.session && sessionFilePathsEqual(st.session.sessionFile, targetFile)) {
-            applyLeafOverrideToLiveSession(leafOverride)
+            // forceReload (SPEC T3): skip the same-file fast-path and re-read the canonical file
+            // from disk — used after an owner-epoch change, never with a leaf override. A busy
+            // turn is never interrupted; the next idle send heals via the fresh-check.
+            if (forceReload && !isSessionBusy()) {
+              await reloadSessionFromDisk(targetFile)
+            } else {
+              applyLeafOverrideToLiveSession(leafOverride)
+            }
             const modelStr = currentSessionModelKey()
             reply({
               type: 'loadSession-done',

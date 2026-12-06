@@ -14,6 +14,9 @@ import {
   emit,
   currentSessionModelKey,
   workerPerfLog,
+  ensureFreshSessionForSend,
+  SessionFileMissingError,
+  SessionReloadFailedError,
 } from '../worker-runtime.js'
 import { claimOwnerHandoffFromEnv, enableOwnerStrictMode, classifyOwnerError, resolveOwnerProtocol } from '../worker-owner-protocol.js'
 
@@ -57,8 +60,12 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
           // flip this cross-client worker into strict writer enforcement.
           await claimOwnerHandoffFromEnv(resolvedEntry)
           const ownerProtocolVersion = await enableOwnerStrictMode(resolvedEntry)
+          // SPEC T3 single-init cold path: when the host forked for a specific session, open
+          // that file in the FIRST runtime — no blank runtime, no second init.
+          const initSessionFile = typeof msg.sessionFile === 'string' && msg.sessionFile ? msg.sessionFile : undefined
+          const initLeafOverride = msg.leafOverride === null || typeof msg.leafOverride === 'string' ? (msg.leafOverride as string | null) : undefined
           try {
-            await initSession(String(msg.cwd || ''))
+            await initSession(String(msg.cwd || ''), initSessionFile ? { sessionFile: initSessionFile, leafOverride: initLeafOverride } : undefined)
           } catch (e) {
             const classified = classifyOwnerError(e)
             if (classified.code) {
@@ -77,6 +84,7 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
             widenHttpConnectTimeout(resolvedEntry, globalCfg?.httpConnectTimeoutMs)
           }
           console.log('[Worker] Init done, sessionId:', st.currentSessionId)
+          const initOwnerEpoch = typeof st.session?.getOwnerStatus === 'function' ? (st.session.getOwnerStatus() as { ownerEpoch?: number }).ownerEpoch : undefined
           workerPerfLog({
             stage: 'worker-init',
             t_sdk_loaded_ms: Math.round(tSdkLoaded * 100) / 100,
@@ -86,10 +94,11 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
             rss_bytes: process.memoryUsage.rss(),
             pool_key: typeof msg.poolKey === 'string' ? msg.poolKey : null,
             sdk_fallback: sdkFallback,
+            session_bound: !!initSessionFile,
           })
           const ownerProtocol = await resolveOwnerProtocol(resolvedEntry)
-          const ownerEpoch = typeof st.session?.getOwnerStatus === 'function' ? (st.session.getOwnerStatus() as { ownerEpoch?: number }).ownerEpoch : undefined
-          reply({ type: 'init-done', sessionId: st.currentSessionId, model: currentSessionModelKey(), thinkingLevel: st.session?.thinkingLevel, sdkFallback, ownerProtocol: ownerProtocol.version ?? undefined, ownerEpoch })
+          const ownerEpoch = initOwnerEpoch
+          reply({ type: 'init-done', sessionId: st.currentSessionId, model: currentSessionModelKey(), thinkingLevel: st.session?.thinkingLevel, sdkFallback, ownerProtocol: ownerProtocol.version ?? undefined, ownerEpoch, leafId: st.session?.sessionManager?.getLeafId?.() ?? null })
         } catch (e: unknown) {
           console.error('[Worker] Init FAILED:', errorMessage(e), e instanceof Error ? e.stack : '')
           reply({ type: 'error', error: `Init failed: ${errorMessage(e)}`, stack: e instanceof Error ? e.stack : undefined })
@@ -101,6 +110,17 @@ export async function handleInit(msg: WorkerIncomingMessage, reply: WorkerReply)
 export async function handlePrompt(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
         const promptSession = st.session
         if (!promptSession) { reply({ type: 'error', error: 'No session' }); return }
+        // Fresh-check at the send entry (SPEC T3): external disk edits reload before this turn;
+        // typed failures stop the turn instead of streaming from stale context.
+        try {
+          await ensureFreshSessionForSend()
+        } catch (e) {
+          if (e instanceof SessionFileMissingError || e instanceof SessionReloadFailedError) {
+            reply({ type: 'error', error: e.message, code: e.code })
+            return
+          }
+          throw e
+        }
         const promptText = String(msg.text ?? '').trim()
         const slashMatch = promptText.match(/^(\/\S+)/)
         if (slashMatch) {
@@ -209,6 +229,15 @@ export async function handleSteer(msg: WorkerIncomingMessage, reply: WorkerReply
           return
         }
         try {
+          await ensureFreshSessionForSend()
+        } catch (e) {
+          if (e instanceof SessionFileMissingError || e instanceof SessionReloadFailedError) {
+            reply({ type: 'error', error: e.message, code: e.code })
+            return
+          }
+          throw e
+        }
+        try {
           const disposition = await session.steer(String(msg.text ?? ''))
           reply({ type: 'steer-done', disposition })
         } catch (error: unknown) {
@@ -226,6 +255,15 @@ export async function handleSteer(msg: WorkerIncomingMessage, reply: WorkerReply
 export async function handleFollowup(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
         const session = st.session
         if (!session) { reply({ type: 'error', error: 'No owned session for followUp', code: 'no_session' }); return }
+        try {
+          await ensureFreshSessionForSend()
+        } catch (e) {
+          if (e instanceof SessionFileMissingError || e instanceof SessionReloadFailedError) {
+            reply({ type: 'error', error: e.message, code: e.code })
+            return
+          }
+          throw e
+        }
         try {
           const disposition = await session.followUp(String(msg.text ?? ''))
           reply({ type: 'followUp-done', disposition })
