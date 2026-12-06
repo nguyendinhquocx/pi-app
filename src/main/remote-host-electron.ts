@@ -18,8 +18,10 @@ import { getSessionLeafOverride, setSessionLeafOverride } from './session-leaf-o
 import { workspaceFsCreate, workspaceFsListDir, workspaceFsReadText, workspaceFsRename } from './workspace-fs'
 import { workspaceFsSearch } from './workspace-file-search'
 import { scanStaticSlashCommands } from './commands-catalog'
+import { buildCommandsStamp, getCachedCommands, getInflightCommands, invalidateCommandsCache, putCachedCommands, setInflightCommands, type CommandRow } from './commands-list-cache'
 import { probeExtensionsShared } from './extension-probe-cache'
 import { getDesktopSkillOverrides, isSkillEnabled, setSkillEnabledInGlobal } from './pi-skill-overrides'
+import { resolveActiveAgentSettingsFile } from './agent-dir'
 import { readBuiltinSdkVersion, resolveActiveSdk } from './sdk-loader'
 import { getActiveAgentDir } from '../extension-compat/active-dirs'
 
@@ -326,12 +328,29 @@ export function createElectronRemoteHost(
     async listCommands(projectId: string) {
       // Same catalog the desktop composer shows before a worker is bound: disk prompts, skills
       // (minus the ones disabled in settings) and extension commands for that project.
-      await awaitWslVm()
-      const overrides = getDesktopSkillOverrides()
-      return scanStaticSlashCommands(projectId, await probeExtensionsShared(projectId))
-        .filter((c) => c.category !== 'skill' || isSkillEnabled(String(c.id || c.name).replace(/^\/?skill:/, ''), c.source?.path || c.source?.filePath, overrides))
-        .map((c) => ({ name: c.name, description: c.description || undefined, category: c.category }))
-        .sort((a, b) => a.name.localeCompare(b.name))
+      // SPEC T5: cached for 30s against a source stamp (dir mtimes + overrides); the off-thread
+      // probe keeps its own 60s cache untouched. In-flight refreshes are deduped.
+      const run = async (): Promise<CommandRow[]> => {
+        await awaitWslVm()
+        const overrides = getDesktopSkillOverrides()
+        const stamp = buildCommandsStamp(projectId, getActiveAgentDir() || '', resolveActiveAgentSettingsFile(), JSON.stringify(overrides))
+        const cached = getCachedCommands(projectId, stamp)
+        if (cached) return cached
+        const existing = getInflightCommands(projectId)
+        if (existing) return existing
+        const promise = (async () => {
+          const probes = await probeExtensionsShared(projectId)
+          const value = scanStaticSlashCommands(projectId, probes)
+            .filter((c) => c.category !== 'skill' || isSkillEnabled(String(c.id || c.name).replace(/^\/?skill:/, ''), c.source?.path || c.source?.filePath, overrides))
+            .map((c) => ({ name: c.name, description: c.description || undefined, category: c.category }))
+            .sort((a, b) => a.name.localeCompare(b.name))
+          putCachedCommands(projectId, stamp, value)
+          return value
+        })()
+        setInflightCommands(projectId, promise)
+        return promise
+      }
+      return run()
     },
 
     async contextStats(sessionFile: string, projectId: string) {
@@ -414,6 +433,8 @@ export function createElectronRemoteHost(
 
     async setSkillEnabled(name: string, on: boolean): Promise<boolean> {
       const overrides = setSkillEnabledInGlobal(name, undefined, on)
+      // listCommands filters skills by these overrides — drop the cached list (SPEC T5 hook).
+      invalidateCommandsCache()
       return overrides[name] !== false
     },
 

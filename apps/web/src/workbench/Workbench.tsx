@@ -3,6 +3,7 @@ import type { CommandInfo, BranchInfo, ContextStats, SessionUsage, MethodResult 
 import { useWorkbench, activeSlice, activeTimeline, connectStore } from './workbench-store'
 import { openSessionInStore } from './workbench-store'
 import { fetchOlderPageIfCurrent } from './timeline-store'
+import { mergeModelList } from './session-context'
 import type { HostConnection } from '../transport/host-connection'
 import { rpc } from './workbench-store'
 import { SessionRail, type SessionRailActions } from './SessionRail'
@@ -63,6 +64,10 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // Model picked on the new-session view (host/project-level choice); applied to the freshly
   // created session before its first turn (owner UAT R4: the picker was empty there).
   const [newSessionModel, setNewSessionModel] = useState<string | null>(null)
+  // Last model the user picked, PER SESSION (SPEC T5 P2-5): a late context model.list must
+  // not overwrite it. Session-scoped so the landing session-selection effect (which resets
+  // transient state) cannot clear the pick before the late context response lands.
+  const modelUserOverrideRef = useRef<{ sk: string; modelId: string } | null>(null)
   const [mobileSessionListOpen, setMobileSessionListOpen] = useState(false)
   const [layout, setLayout] = useState<WorkbenchLayout>(loadLayout)
   // Mount the Inspector lazily the first time it is opened, then keep it in the tree while
@@ -105,6 +110,11 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     // These details belong to one host/session; never let a fast host switch flash stale
     // model, usage, branch, review or command data from the previous namespace.
     setSessionMeta({ model: null, thinking: null, thinkingLevels: [], context: null, usage: null })
+    // Drop the model pick ONLY when moving to a DIFFERENT session — the landing flow selects
+    // the very session the pick was applied to, and its late context response still needs it.
+    if (modelUserOverrideRef.current && modelUserOverrideRef.current.sk !== sessionKey) {
+      modelUserOverrideRef.current = null
+    }
     setNewSessionModel(null)
     setBranches([])
     setCommands([])
@@ -235,31 +245,41 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         const current = useWorkbench.getState()
         return generation === sessionContextGeneration.current && current.activeHostId === hostId && current.slices[hostId]?.selectedSessionKey === sk
       }
-      try {
-        const stats = await rpc(conn, 'session.stats', { sessionKey: sk })
-        if (!stillSelected()) return
-        const cmds = await rpc(conn, 'command.list', { sessionKey: sk })
-        if (!stillSelected()) return
-        const modelsResult = await rpc(conn, 'model.list', { sessionKey: sk })
-        if (!stillSelected()) return
-        const branchesResult = await rpc(conn, 'session.branches', { sessionKey: sk })
-        if (!stillSelected()) return
-        setSessionMeta((m) => ({
-          ...m,
-          context: stats.context,
-          usage: stats.usage ?? null,
-          model: modelsResult.current ?? m.model,
-          thinking: modelsResult.thinking ?? m.thinking,
-          thinkingLevels: modelsResult.availableThinking,
-        }))
-        // Host catalogs may return slash-prefixed names (`/kaneo-card`); the Web composer owns
-        // the single displayed slash, so strip leading slashes once at this boundary
-        // (SPEC-2026-11-27-li-kaneo-card-command).
-        setCommands(cmds.commands.map((c) => ({ ...c, name: c.name.replace(/^\/+/, '') })))
+      // SPEC T5: the four landing RPCs run in parallel — the first turn must not wait for
+      // the slowest one (command.list walks the fs on the host). Per-section failures stay
+      // empty; the rail shows the error banner.
+      const [statsR, cmdsR, modelsR, branchesR] = await Promise.allSettled([
+        rpc(conn, 'session.stats', { sessionKey: sk }),
+        rpc(conn, 'command.list', { sessionKey: sk }),
+        rpc(conn, 'model.list', { sessionKey: sk }),
+        rpc(conn, 'session.branches', { sessionKey: sk }),
+      ])
+      if (!stillSelected()) return
+      // Host catalogs may return slash-prefixed names (`/kaneo-card`); the Web composer owns
+      // the single displayed slash, so strip leading slashes once at this boundary
+      // (SPEC-2026-11-27-li-kaneo-card-command).
+      if (cmdsR.status === 'fulfilled') {
+        setCommands(cmdsR.value.commands.map((c) => ({ ...c, name: c.name.replace(/^\/+/, '') })))
+      } else {
+        setCommands([])
+      }
+      if (statsR.status === 'fulfilled') {
+        const stats = statsR.value
+        setSessionMeta((m) => ({ ...m, context: stats.context, usage: stats.usage ?? null }))
+      }
+      if (modelsR.status === 'fulfilled') {
+        const modelsResult = modelsR.value
+        // A late model.list must not stomp a model the user just picked (Gemini P2-5):
+        // any context response for THIS session arriving after the explicit pick keeps the
+        // pick; only the thinking-level catalog refreshes.
+        const override = modelUserOverrideRef.current
+        setSessionMeta((m) =>
+          mergeModelList(m, modelsResult, override && override.sk === sk ? { modelId: override.modelId } : null),
+        )
         setModels(modelsResult.models.map((m) => ({ id: m.id, name: m.name ?? m.id, provider: m.provider, group: m.group })))
-        setBranches(branchesResult.branches)
-      } catch {
-        /* per-section failures stay empty — the rail shows the error banner */
+      }
+      if (branchesR.status === 'fulfilled') {
+        setBranches(branchesR.value.branches)
       }
     },
     [],
@@ -396,12 +416,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
             // flashes the host default model (Gemini R4). model.set only needs the session
             // to exist in the host registry — no session.open required.
             await rpc(active.conn, 'model.set', { sessionKey: created.sessionKey, modelId: newSessionModel })
+            modelUserOverrideRef.current = { sk: created.sessionKey, modelId: newSessionModel }
             setSessionMeta((m) => ({ ...m, model: newSessionModel }))
             setNewSessionModel(null)
           }
+          // SPEC T5: the watch list must land before the first send (the timeline keys off
+          // sessionKey), but the turn must NOT wait for the landing context RPCs — send and
+          // openSession (history + context refresh) run in parallel.
           await refreshSessions(active.conn)
-          await openSession(active.conn, active.hostId, created.sessionKey)
-          await rpc(active.conn, 'turn.send', { sessionKey: created.sessionKey, text, mode: 'prompt', clientMessageId })
+          const sendPromise = rpc(active.conn, 'turn.send', { sessionKey: created.sessionKey, text, mode: 'prompt', clientMessageId })
+          void openSession(active.conn, active.hostId, created.sessionKey).catch(() => undefined)
+          await sendPromise
           return
         }
         const send = () => rpc(active.conn, 'turn.send', { sessionKey, text, mode, clientMessageId })
@@ -702,6 +727,9 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 onSetModel={async (modelId) => {
                   if (!active || !sessionKey) return
                   await rpc(active.conn, 'model.set', { sessionKey, modelId })
+                  // SPEC T5 P2-5: remember the explicit pick so a late context model.list
+                  // cannot overwrite it (scoped to this session).
+                  modelUserOverrideRef.current = { sk: sessionKey, modelId }
                   setSessionMeta((m) => ({ ...m, model: modelId }))
                 }}
                 onSetThinking={async (level) => {

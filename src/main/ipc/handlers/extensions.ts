@@ -3,6 +3,7 @@ import { awaitWslVm } from '../../wsl/wsl-env'
 import { workerManager } from '../../worker-manager'
 import { configStore } from '../../config-store'
 import { invalidateExtensionProbeCache, probeExtensionsShared } from '../../extension-probe-cache'
+import { invalidateCommandsCache } from '../../commands-list-cache'
 import { applyRuntimeCapabilities } from '../../adapter-resource-inventory'
 import { buildPluginAdapters } from '../../../extension-compat/plugin-adapters'
 import { invalidateAdapterCatalog, prepareAdapterCatalog, loadAdapterCatalog } from '../../../extension-compat/adapter-loader'
@@ -33,6 +34,8 @@ export function registerExtensionHandlers(): void {
     const { setPiExtensionEnabled } = await import('../../pi-package-resource-toggle.js')
     const r = setPiExtensionEnabled(cwd, ext.toggleTarget, enabled)
     invalidateExtensionProbeCache()
+    // Extension enable/disable changes the static slash catalog (SPEC T5 hook).
+    invalidateCommandsCache()
     if (!r.ok) return { ok: false, extensionId, enabled, error: r.error }
     if (workerManager.isRunning) await workerManager.reloadResources().catch(() => {})
     return { ok: true, extensionId, enabled, needsWorkerReload: true }
@@ -51,6 +54,7 @@ export function registerExtensionHandlers(): void {
       const { setPiExtensionEnabled } = await import('../../pi-package-resource-toggle.js')
       const result = setPiExtensionEnabled(cwd, ext.toggleTarget, enabled)
       invalidateExtensionProbeCache()
+      invalidateCommandsCache()
       return result
     })()
     if (!r.ok) configStore.setExtensionOverride(req.extensionId, req.enabled)

@@ -23,6 +23,7 @@ import { errorMessage } from '@shared/error-message'
 import { confirmSdkSelection } from '../../sdk-selection-transaction'
 import { probeSelectedSdk } from '../sdk-session'
 import { getAgentRuntimeConfig } from '../../wsl/runtime-config'
+import { invalidateCommandsCache } from '../../commands-list-cache'
 import { assertWslSdkAvailable } from '../../wsl/sdk-resolve'
 import { sessionPreviewProcess } from '../../session-preview-process'
 import { flattenRawPiSettings } from '../../../worker/pi-settings-snapshot'
@@ -150,6 +151,8 @@ export function registerPiSdkHandlers(): void {
       finalizeVersionInstall(installed.userDir, true)
       if (win) sendEvent(win, { type: 'sdk-install-progress', version, done: true })
       sendSdkRuntimeChanged()
+      // A different SDK means different agent dirs — the catalog cache is stale (SPEC T5 hook).
+      invalidateCommandsCache()
       return { ok: true, active }
     } catch (e: unknown) {
       if (installedUserDir) finalizeVersionInstall(installedUserDir, false)
@@ -177,6 +180,8 @@ export function registerPiSdkHandlers(): void {
         rollbackSelection: switchTo,
       })
       sendSdkRuntimeChanged()
+      // A different SDK means different agent dirs — the catalog cache is stale (SPEC T5 hook).
+      invalidateCommandsCache()
       return { ok: true, active }
     } catch (e: unknown) {
       return { ok: false, error: errorMessage(e) }

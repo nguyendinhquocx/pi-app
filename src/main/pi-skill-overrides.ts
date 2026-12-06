@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { isSkillPathEnabled } from '@shared/skill-catalog'
 import { skillStorageKey } from './pi-resources-editor'
 import { resolveActiveAgentDir, resolveActiveAgentSettingsFile } from './agent-dir'
+import { invalidateCommandsCache } from './commands-list-cache'
 
 function globalSettingsFile(): string {
   return resolveActiveAgentSettingsFile()
@@ -50,6 +51,8 @@ export function setSkillEnabledInGlobal(name: string, path: string | undefined, 
   const dir = resolveActiveAgentDir()
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   writeFileSync(globalSettingsFile(), JSON.stringify(settings, null, 2), 'utf-8')
+  // listCommands filters skills by these overrides — drop its cached list (SPEC T5 hook).
+  invalidateCommandsCache()
   return overrides
 }
 
@@ -73,6 +76,7 @@ export function applySkillOverridesBatch(
   const dir = resolveActiveAgentDir()
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   writeFileSync(globalSettingsFile(), JSON.stringify(settings, null, 2), 'utf-8')
+  invalidateCommandsCache()
   return overrides
 }
 

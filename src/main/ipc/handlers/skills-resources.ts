@@ -23,6 +23,7 @@ import { errorMessage } from '@shared/error-message'
 import { normalizeSessionKey } from '../../worker-session-key'
 import { sessionPreviewProcess } from '../../session-preview-process'
 import { resolveActiveAgentDir } from '../../agent-dir'
+import { invalidateCommandsCache } from '../../commands-list-cache'
 import {
   readPiAgentGlobalSettingsFromDisk,
   readPiProjectSettingsFromDisk,
@@ -104,6 +105,8 @@ export function registerSkillsResourceHandlers(): void {
         String(req.description || ''),
       )
       await workerManager.reloadResources()
+      // The rewritten skill md changes the catalog the host listCommands serves (SPEC T5 hook).
+      invalidateCommandsCache()
       return { ok: true, description }
     } catch (error) {
       return { ok: false, error: errorMessage(error) }
@@ -119,6 +122,8 @@ export function registerSkillsResourceHandlers(): void {
         req.mode === 'move' ? 'move' : 'copy',
       )
       await workerManager.reloadResources()
+      // Transfer moves skill files between global/project dirs — drop the catalog cache (SPEC T5).
+      invalidateCommandsCache()
       return result
     } catch (error) {
       return { ok: false, error: errorMessage(error) }
@@ -279,6 +284,8 @@ export function registerSkillsResourceHandlers(): void {
       pushRevision(path, req.revisionLabel || '保存前')
       writeTextFileSafe(path, content)
       if (workerManager.isRunning) await workerManager.reloadResources().catch(() => {})
+      // Prompt/skill file writes feed the static slash catalog — drop the cache (SPEC T5 hook).
+      invalidateCommandsCache()
       return { ok: true, revisions: listRevisions(path) }
     } catch (e: unknown) {
       return { ok: false, error: errorMessage(e) }
