@@ -675,3 +675,8 @@ button.tool-head:hover { background: transparent; }
   .model-trigger { max-width: min(180px, 52vw); }
   .composer-actions { gap: 5px; }
 }
+
+/* Optimistic user echo while turn.send is in flight (owner UAT 2026-12-07). */
+.pending-echo { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.pending-echo .turn-user { opacity: 0.85; }
+.pending-echo-hint { align-self: flex-end; font-size: 11px; color: var(--text-secondary); }

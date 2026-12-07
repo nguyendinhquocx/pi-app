@@ -166,11 +166,13 @@ describe('Timeline auto-page + states (spec T3 UX contract)', () => {
     const { container } = render(<Timeline timeline={failed} sessionKey="s1" actions={actions} onLoadOlder={vi.fn(async () => undefined)} />)
     expect(container.querySelector('.tool-failure-dot')).toBeTruthy()
     expect(document.body.textContent).not.toContain('Thất bại')
-    expect(document.body.textContent).not.toContain('exit code 1')
-    const failedTool = screen.getByRole('button', { name: /bash.*thất bại/i })
-    expect(failedTool.getAttribute('aria-expanded')).toBe('false')
-    fireEvent.click(failedTool)
-    expect(failedTool.getAttribute('aria-expanded')).toBe('true')
+    // Owner UAT 2026-12-07: tool details (failure included) open by default — the reader
+    // sees what happened without clicking; collapsing stays available per row.
     expect(document.body.textContent).toContain('exit code 1')
+    const failedTool = screen.getByRole('button', { name: /bash.*thất bại/i })
+    expect(failedTool.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(failedTool)
+    expect(failedTool.getAttribute('aria-expanded')).toBe('false')
+    expect(document.body.textContent).not.toContain('exit code 1')
   })
 })

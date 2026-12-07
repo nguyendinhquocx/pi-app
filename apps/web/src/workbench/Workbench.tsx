@@ -101,6 +101,13 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   const slice = activeSlice(useWorkbench.getState()) ?? (activeHostId ? slices[activeHostId] ?? null : null)
   const timeline = activeTimeline(useWorkbench.getState())
   const sessionKey = slice?.selectedSessionKey ?? null
+  // Optimistic user echo (owner UAT 2026-12-07): render the prompt immediately while
+  // turn.send is in flight; cleared when the host-projected turn with the same text lands.
+  const [pendingEcho, setPendingEcho] = useState<{ text: string; nonce: number } | null>(null)
+  useEffect(() => {
+    if (!pendingEcho || !timeline) return
+    if (timeline.turns.some((t) => t.user.text === pendingEcho.text)) setPendingEcho(null)
+  }, [timeline, pendingEcho])
   const selectedSummary = useMemo(
     () => slice?.sessions.find((s) => s.sessionKey === sessionKey) ?? null,
     [slice, sessionKey],
@@ -405,6 +412,13 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     () => ({
       onSend: async (text, mode, clientMessageId) => {
         if (!active) throw new Error('Chưa chọn host')
+        if (mode === 'prompt') {
+          const nonce = Date.now()
+          setPendingEcho({ text, nonce })
+          // Safety: a failed send never matches a host turn — retire the echo after 20s
+          // (the composer error line stays visible regardless).
+          window.setTimeout(() => setPendingEcho((cur) => (cur?.nonce === nonce ? null : cur)), 20000)
+        }
         if (!sessionKey) {
           // Landing (LiX-style empty state): the first message creates the session, then sends.
           const projects = await rpc(active.conn, 'project.list', {})
@@ -688,7 +702,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   },
                 }}
               />
-              <Timeline key={`${activeHostId}:${sessionKey}`} timeline={timeline} sessionKey={sessionKey} actions={timelineActions} onLoadOlder={async (sk, before) => {
+              <Timeline key={`${activeHostId}:${sessionKey}`} timeline={timeline} sessionKey={sessionKey} actions={timelineActions} pendingEcho={pendingEcho} onLoadOlder={async (sk, before) => {
                 if (!active) return
                 const initialTimeline = useWorkbench.getState().slices[active.hostId]?.timelines[sk]
                 const first = initialTimeline?.turns[0]?.anchor

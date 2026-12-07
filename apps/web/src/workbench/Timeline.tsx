@@ -57,9 +57,17 @@ function CopyButton({ getText, label }: { getText: () => string; label: string }
 /** Quiet tool row (spec T3): success renders no raw `ok` label; running keeps a small cue;
  * failure keeps a readable state and the detail stays one click away. */
 const ToolCard = memo(function ToolCard({ step, sessionKey, onDetail }: { step: Extract<Turn['steps'][number], { kind: 'tool' }>; sessionKey: string; onDetail: TimelineActions['onToolDetail'] }) {
-  const [open, setOpen] = useState(false)
+  // Owner UAT 2026-12-07: tool detail opens by default — the transcript is for reading,
+  // not for clicking every row open. Collapse stays available per row.
+  const [open, setOpen] = useState(true)
   const [detail, setDetail] = useState<string | null>(null)
   const node: RenderNode = step.node
+  // Fetch the detail whenever the row is open and the detail hasn't been loaded yet —
+  // the default-open state must show content without a click.
+  useEffect(() => {
+    if (!open || detail !== null || !node.detail) return
+    void onDetail(sessionKey, step.toolCallId).then((d) => setDetail(d)).catch(() => setDetail(''))
+  }, [open, detail, node.detail, onDetail, sessionKey, step.toolCallId])
   const failed = step.status === 'error'
   const running = step.status === 'running'
   const duration = step.ms ? ` · ${(step.ms / 1000).toFixed(1)}s` : ''
@@ -67,9 +75,6 @@ const ToolCard = memo(function ToolCard({ step, sessionKey, onDetail }: { step: 
     <div className={`tool-row ${statusClass(step.status)}`} data-tool={step.toolName}>
       <button className="tool-head" onClick={() => {
         setOpen(!open)
-        if (!open && node.detail && detail === null) {
-          void onDetail(sessionKey, step.toolCallId).then((d) => setDetail(d)).catch(() => setDetail(''))
-        }
       }} aria-expanded={open} aria-label={failed ? `${node.title || step.toolName}; lệnh thất bại, mở để xem chi tiết` : undefined}>
         <span className="tool-name">{node.title || step.toolName}</span>
         {running && (
@@ -107,12 +112,13 @@ function TurnView({ turn, sessionKey, actions }: { turn: Turn; sessionKey: strin
         <div className="assistant-avatar" aria-hidden="true"><Bot size={17} /></div>
         <div className="assistant-content">
           {turn.steps.map((step) => {
-            // Provider text/thinking deltas may interleave at token granularity while the turn
-            // is live. Keep only real tools visible; settle reveals the authoritative transcript.
-            if (streaming && step.kind !== 'tool') return null
+            // Owner UAT 2026-12-07: thinking/prose stream LIVE while the turn runs —
+            // the previous "tools only until settle" gate hid the reasoning the owner
+            // explicitly wants to watch. Settled turns still render the authoritative
+            // transcript via the same path.
             if (step.kind === 'thinking') {
               return (
-                <details key={step.id} className="thinking-block">
+                <details key={step.id} className="thinking-block" open>
                   <summary>Thinking{step.ms ? ` · ${(step.ms / 1000).toFixed(1)}s` : ''}</summary>
                   <div className="markdown">{step.text}</div>
                 </details>
@@ -123,12 +129,14 @@ function TurnView({ turn, sessionKey, actions }: { turn: Turn; sessionKey: strin
             }
             return <div key={step.id} className="markdown prose-step">{step.text}</div>
           })}
-          {!streaming && turn.answer && (
+          {turn.answer && (
             <div className="markdown turn-answer">
               <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{turn.answer}</ReactMarkdown>
-              <div className="turn-actions-row turn-answer-actions">
-                <CopyButton getText={() => turn.answer} label="Sao chép câu trả lời" />
-              </div>
+              {!streaming && (
+                <div className="turn-actions-row turn-answer-actions">
+                  <CopyButton getText={() => turn.answer} label="Sao chép câu trả lời" />
+                </div>
+              )}
             </div>
           )}
           {turn.files.length > 0 && (
@@ -154,11 +162,14 @@ export function SafePreviewHtml({ html }: { html: string }) {
 
 type OlderStatus = 'idle' | 'loading' | 'error'
 
-export function Timeline({ timeline, sessionKey, actions, onLoadOlder }: {
+export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEcho }: {
   timeline: SessionTimeline
   sessionKey: string
   actions: TimelineActions
   onLoadOlder(sessionKey: string, before: string): Promise<void>
+  /** Optimistic user bubble while turn.send is in flight (owner UAT 2026-12-07: the host turn
+   * can land seconds later — the composer must not feel dead). */
+  pendingEcho?: { text: string; nonce: number } | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [olderStatus, setOlderStatus] = useState<OlderStatus>('idle')
@@ -273,6 +284,14 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder }: {
         {timeline.turns.map((turn: Turn) => (
           <TurnView key={turn.id} turn={turn} sessionKey={sessionKey} actions={actions} />
         ))}
+        {pendingEcho && (
+          <article className="turn running pending-echo" data-pending-echo={pendingEcho.nonce}>
+            <div className="turn-user">
+              <p>{pendingEcho.text}</p>
+            </div>
+            <div className="pending-echo-hint">Đang gửi…</div>
+          </article>
+        )}
         {isRunning && (
           <div className="stream-indicator" role="status">
             <span className="pulse-dot" aria-hidden="true" /> Đang chạy…

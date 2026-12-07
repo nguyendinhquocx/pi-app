@@ -608,7 +608,7 @@ describe('Inspector (spec T4: review diff, files, context, tree, export)', () =>
     expect(document.activeElement).toBe(screen.getByLabelText('Tên mới cho src/a.ts'))
   })
 
-  it('running turns suppress transient prose/thinking deltas, then reveal the settled transcript', () => {
+  it('running turns stream thinking/prose/answer live (owner UAT 2026-12-07), settle keeps the authoritative transcript', () => {
     const actions = { onToolDetail: vi.fn(async () => 'tool output') }
     const liveTurn: Turn = {
       ...turns[0],
@@ -623,9 +623,10 @@ describe('Inspector (spec T4: review diff, files, context, tree, export)', () =>
     const timeline = { ...emptyTimeline(), turns: [liveTurn], state: { running: true } }
     const onLoadOlder = vi.fn(async () => undefined)
     const { rerender } = render(<Timeline timeline={timeline} sessionKey={sessionKey} actions={actions} onLoadOlder={onLoadOlder} />)
-    expect(screen.queryByText('private thought chunk')).toBeNull()
-    expect(screen.queryByText('/')).toBeNull()
-    expect(screen.queryByText('partial answer bytes')).toBeNull()
+    // Live reasoning is visible while the turn runs — the owner watches it think.
+    expect(screen.getByText('private thought chunk')).toBeTruthy()
+    expect(screen.getByText('/')).toBeTruthy()
+    expect(screen.getByText('partial answer bytes')).toBeTruthy()
     expect(screen.getByRole('button', { name: /bash command/ })).toBeTruthy()
     expect(screen.getByRole('status').textContent).toContain('Đang chạy')
 
@@ -653,9 +654,11 @@ describe('Inspector (spec T4: review diff, files, context, tree, export)', () =>
     const log = document.querySelector('.timeline') as HTMLElement
     fireEvent.scroll(log)
     await waitFor(() => expect(onLoadOlder).toHaveBeenCalledWith(sessionKey, 'a1'))
+    // Owner UAT 2026-12-07: details open by default; the first click collapses them.
+    expect(screen.getByText('tool output')).toBeTruthy()
+    expect(actions.onToolDetail).toHaveBeenCalledWith(sessionKey, 'c1')
     fireEvent.click(screen.getByRole('button', { name: /bash/ }))
-    await_a_tick(() => expect(actions.onToolDetail).toHaveBeenCalledWith(sessionKey, 'c1'))
-    await waitFor(() => expect(screen.getByText('tool output')).toBeTruthy())
+    expect(screen.queryByText('tool output')).toBeNull()
   })
 
   it('copy chips copy user text and answer, flipping to a check after copying', async () => {
@@ -674,7 +677,7 @@ describe('Inspector (spec T4: review diff, files, context, tree, export)', () =>
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('Answer body'))
   })
 
-  it('failed tool rows hide verbose error text until the user opens the detail', async () => {
+  it('failed tool rows show the verbose error by default and collapse on click (owner UAT 2026-12-07)', async () => {
     const failedTurn: Turn = {
       ...turns[0],
       steps: [{ id: 'tool-fail', kind: 'tool', toolCallId: 'call-fail', toolName: 'bash', category: 'run', status: 'error', node: { template: 'bash', title: 'python3 worker.py', fields: {}, status: 'error', detail: true, fallbackText: 'permission denied at /private/path' } }],
@@ -682,9 +685,11 @@ describe('Inspector (spec T4: review diff, files, context, tree, export)', () =>
     const actions = { onToolDetail: vi.fn(async () => 'permission denied at /private/path') }
     render(<Timeline timeline={{ ...emptyTimeline(), turns: [failedTurn] }} sessionKey={sessionKey} actions={actions} onLoadOlder={vi.fn(async () => undefined)} />)
     expect(screen.queryByText(/Thất bại/)).toBeNull()
-    expect(screen.queryByText(/permission denied at/)).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: /python3 worker.py.*thất bại/i }))
+    // Default open: the failure output is readable without a click.
     await waitFor(() => expect(screen.getByText('permission denied at /private/path')).toBeTruthy())
+    expect(actions.onToolDetail).toHaveBeenCalledWith(sessionKey, 'call-fail')
+    fireEvent.click(screen.getByRole('button', { name: /python3 worker.py.*thất bại/i }))
+    expect(screen.queryByText(/permission denied at/)).toBeNull()
   })
 
   it('export produces markdown + sanitized html (rows NEW/JSON-excluded)', () => {
