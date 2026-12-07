@@ -463,6 +463,8 @@ button.tool-head:hover { background: transparent; }
   width: 34px;
   height: 34px;
   min-width: 34px;
+  /* Global button min-height:44px would stretch this into an oval. */
+  min-height: 34px;
   padding: 0;
   display: grid;
   place-items: center;
