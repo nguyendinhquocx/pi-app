@@ -299,8 +299,11 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
         )}
       </div>
       {showJump && (
-        <button className="jump-latest" onClick={() => scrollToBottom()}>
-          Về cuối
+        <button className="jump-latest" onClick={() => scrollToBottom()} aria-label="Về cuối" title="Về cuối">
+          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 5l0 14" />
+            <path d="M5 12l7 7l7 -7" />
+          </svg>
         </button>
       )}
     </div>
