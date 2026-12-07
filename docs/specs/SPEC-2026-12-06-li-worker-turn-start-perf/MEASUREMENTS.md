@@ -78,14 +78,20 @@ Analyzer: `node scripts/analyze-turn-start-perf.mjs --since "2026-12-07T11:21:00
 Analyzer: `node scripts/analyze-turn-start-perf.mjs --since "2026-12-07T12:07:00+07:00" --json` (108 events)
 
 - FORK 1 (populate compile cache): forkToInitDone **48.7s** — ngang baseline cold, kỳ vọng đúng (lần này chỉ để ghi cache).
-- FORK 2 (compile cache ấm): forkToInitDone **38.5s** — **-21% vs fork 1**, đạt T4 gate >=20% (n=2, cùng hướng; cache dir non-empty: 841 files / 3MB, 2 node versions v24.21 native + v22.22 WSL). QUYẾT ĐỊNH: KEEP T4.
+- FORK 2 (compile cache ấm): forkToInitDone **38.5s** — **-21% vs fork 1** (n=2; not a robust median). Cache dir non-empty: 841 files / 3MB, 2 node versions v24.21 native + v22.22 WSL. T4 code retained after this directional evidence + successful tests; formal paired median gate remains under-sampled.
 - WARM sends (worker ấm): remote-turn-send **14ms / 1174ms / 1556ms**; setCaps 136ms; sendPrompt 6-118ms; run-started <=2.3s sau gửi. Baseline warm loadSession 107.7s biến mất hoàn toàn — fresh-check fast path hoạt động (không còn reload, không còn "No session").
-- IDLE=0 (T2): các gap 2.5-9 phút giữa turns KHÔNG sinh cold-init mới — worker sống, mọi send đều fast path. (Gap >15p test dài hơn chờ owner dùng thực tế.)
+- IDLE=0 (T2): observed gaps 2.5–9 minutes did not cause a new cold-init; worker stayed alive and sends used the fast path. Required >15m scenario was not observed, so AC5d remains unverified.
 - LANDING: đo trên production web CŨ (tuần tự, chưa có T5) — wall median 1.89s; đo lại sau khi deploy web mới.
 
-## AC5 verdict (spec rev 3)
+## Acceptance disposition (spec rev 3)
 
-- AC5a warm send <=1.5s host-side: ĐẠT (median; max sample 1.556s ngay trên ngưỡng, phần lớn 14ms-1.2s).
-- AC5b cold fork->init <=6s median: KHÔNG ĐẠT trên laptop (38.5s) — vẫn là 1 lần duy nhất sau restart; cold chỉ chạm worker lần đầu. AC này viết cho ProDesk-class hardware; laptop cải thiện -21% nhờ compile cache. Owner quyết định có chấp nhận cold một lần 38s hay không.
-- AC5c landing -40%: CHỜ deploy web mới (T5 landing parallel nằm ở code web).
-- AC5d gap>15m không fork mới: mọi gap quan sát được (2.5-9p) đều không fork mới; test >15p tích luỹ khi dùng thật.
+Owner explicitly authorized push + production deployment after UX UAT. This is **ship with acceptance debt**, not a claim that every quantitative AC passed.
+
+- AC5a warm `turn.send → run started` <=1.5s (n=10): **NOT MET / insufficient evidence**. Analyzer `acceptedToRunStartedMedianMs=1872.5` (n=8; target n=10), so sample median exceeds threshold by ~0.37s and is short 2 samples. `remote-turn-send` duration 14–1556ms is a different metric and must not be used as AC5a evidence.
+- AC5b cold fork→init <=6s median (n=3): **NOT MET / incomplete sample**. Laptop fork2 38.5s (fork1 48.7s), only n=2; exceeds 6s and is short 1 run.
+- AC5c landing -40%: **NOT MEASURED** after deploying T5; final landing entries still came from old production web, not the candidate.
+- AC5d gap>15m no new fork: **NOT VERIFIED**. Observed gaps were 2.5–9 minutes; these do not substitute for the required >15m scenario.
+- AC4/T5 landing median reduction >=40% on same fixture: **NOT VERIFIED**; no post-deploy n=10 complete windows.
+- AC6 tests: web 212/212 + web:typecheck PASS; scoped combined suite 356/357 because of one known pre-existing `worker-http-connect.test.ts` failure on Node >=22 (file outside diff). Do not call the entire suite green.
+- AC7 RAM (6 bound workers <=3GB): **NOT MEASURED**.
+- AC8: owner accepted desktop/local-web UX after feedback; observed evidence confirms prompt echo/live stream/default-open visuals, but no explicit receipt for both required scenarios (gap >15m and external TUI edit → web prompt). Mark as UX UAT PASS, not scenario-complete AC8.
