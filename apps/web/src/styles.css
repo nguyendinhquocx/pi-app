@@ -392,6 +392,11 @@ video.qr-preview {
 .thinking-block { border: 0; padding: 0; }
 .thinking-block summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-size: 11px; color: var(--text-secondary); }
 .thinking-block[open] summary { margin-bottom: 4px; }
+/* Owner UAT 2026-12-07: thinking text reads as commentary, not body prose — italic and
+ * quieter. Dark gets its own muted gray so contrast stays readable without competing
+ * with the answer text. */
+.thinking-block .markdown { font-style: italic; color: #6b7280; font-size: 12.5px; line-height: 1.55; }
+.dark .thinking-block .markdown { color: #8a8f98; }
 
 /* Quiet tool rows (spec T3): no decorative gray card, no hover highlight on step rows (owner UAT). */
 .tool-row { min-width: 0; }
