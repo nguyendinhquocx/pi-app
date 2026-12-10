@@ -79,9 +79,24 @@ data class OpenResult(
 @Serializable data class PageResult(val turns: List<Turn>, val hasOlder: Boolean)
 @Serializable data class ToolDetailParams(val sessionKey: String, val toolCallId: String)
 @Serializable data class ToolDetailResult(val node: RenderNode, val output: String? = null)
-@Serializable data class SendParams(val sessionKey: String, val text: String, val mode: String, val clientMessageId: String)
-@Serializable data class SendResult(val accepted: Boolean, val duplicate: Boolean? = null)
-@Serializable data class AbortResult(val aborted: Boolean, val restored: List<String>? = null, val wasRunning: Boolean? = null, val stopped: Boolean? = null)
+// `clientCaps` is the negotiated `tuiInject` declaration (spec B2): sent only after
+// `host.hello` advertised the feature; absent on the legacy wire (encodeDefaults=false).
+@Serializable data class SendParams(val sessionKey: String, val text: String, val mode: String, val clientMessageId: String, val clientCaps: List<String>? = null)
+@Serializable data class SendResult(val accepted: Boolean, val duplicate: Boolean? = null, val tuiOwned: Boolean? = null, val disposition: String? = null)
+@Serializable data class AbortParams(val sessionKey: String, val clientCaps: List<String>? = null)
+@Serializable data class AbortResult(val aborted: Boolean, val restored: List<String>? = null, val wasRunning: Boolean? = null, val stopped: Boolean? = null, val tuiAbortAccepted: Boolean? = null, val tuiOwned: Boolean? = null)
+
+/** `session.writerOwners` result (spec C/T5): passive writer-owner hint; never token material. */
+@Serializable
+data class WriterOwnerInfo(
+    val kind: String,
+    val pid: Long? = null,
+    val ownerEpoch: Long? = null,
+    val bridgeState: String,
+    val generation: Long? = null,
+    val protocolVersion: Long? = null,
+    val epoch: Long,
+)
 @Serializable data class DequeueResult(val restored: List<String>)
 @Serializable data class RoleTokens(val role: String, val tokens: Long)
 @Serializable data class ContextStats(val tokens: Long, val window: Long? = null, val messages: Int, val breakdown: List<RoleTokens>)
@@ -194,7 +209,8 @@ object RemoteMethods {
         "turn.page" to (PageParams.serializer() to PageResult.serializer()),
         "turn.toolDetail" to (ToolDetailParams.serializer() to ToolDetailResult.serializer()),
         "turn.send" to (SendParams.serializer() to SendResult.serializer()),
-        "turn.abort" to (SessionKeyParams.serializer() to AbortResult.serializer()),
+        "turn.abort" to (AbortParams.serializer() to AbortResult.serializer()),
+        "session.writerOwners" to (SessionKeyParams.serializer() to WriterOwnerInfo.serializer()),
         "file.list" to (FileListParams.serializer() to FileListResult.serializer()),
         "review.diff" to (ReviewDiffParams.serializer() to ReviewDiffResult.serializer()),
         "file.search" to (FileSearchParams.serializer() to FileSearchResult.serializer()),

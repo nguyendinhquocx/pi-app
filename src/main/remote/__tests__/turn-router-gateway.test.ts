@@ -51,6 +51,9 @@ async function startGateway(flagOn: boolean, turnRouter?: TurnRouter): Promise<v
   else delete process.env[FLAG]
   gw = new RemoteGateway(host, Date.now, {
     turnRouter: turnRouter ?? createPortTurnRouter(host, bridgeClient),
+    // T5: hub writer-owner signals live under the agent dir; point it at the test tmp root
+    // (bridgeDir = <tmpDir>/owner-bridge, leases = <tmpDir>/session-open-leases/leases).
+    agentDir: () => tmpDir,
   })
   gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
   await gw.start({ port: 0, host: '127.0.0.1' })
@@ -292,5 +295,108 @@ describe('server-side mutation matrix (TUI-owned ⇒ not_supported, any client)'
     await bridge.removeDiscovery(bridgeDir, pathHash)
     const c = await pairNew()
     expect(await c.call('model.set', { sessionKey: session, modelId: 'openai/gpt-6' })).toEqual({ model: 'openai/gpt-6' })
+  })
+})
+
+describe('capability-gated ack dispositions (T5)', () => {
+  it.each([
+    ['steered', 'steer'],
+    ['followUp-queued', 'followUp'],
+    ['handled', 'prompt'],
+  ])('bridge admissionState %s → disposition surfaced verbatim to capped client', async (admissionState, mode) => {
+    await startGateway(true)
+    await publishBridge()
+    bridge.promptAdmissionState = admissionState
+    const c = await pairNew()
+    const r = await c.call('turn.send', {
+      sessionKey: session, text: 'ack matrix', mode, clientMessageId: `m_ack_${admissionState}`.replace(/[^a-zA-Z0-9_]/g, '_'), clientCaps: ['tuiInject'],
+    } as never)
+    expect(r).toMatchObject({ accepted: true, tuiOwned: true, disposition: admissionState })
+    expect(host.calls.sent).toHaveLength(0)
+  })
+
+  it('bridge busy error → error code busy, worker untouched (no silent fallback)', async () => {
+    await startGateway(true)
+    await publishBridge()
+    bridge.promptError = 'busy'
+    const c = await pairNew()
+    await expect(c.call('turn.send', {
+      sessionKey: session, text: 'while running', mode: 'prompt', clientMessageId: 'm_busy0001', clientCaps: ['tuiInject'],
+    } as never)).rejects.toMatchObject({ err: { code: 'busy' } })
+    expect(bridge.prompts).toHaveLength(1)
+    expect(host.calls.sent).toHaveLength(0)
+  })
+
+  it('bridge ack timeout → terminal unknown_state (never converted, never resent to worker)', async () => {
+    await startGateway(true)
+    await publishBridge()
+    bridge.neverAckPrompt = true
+    const c = await pairNew()
+    await expect(c.call('turn.send', {
+      sessionKey: session, text: 'lost ack', mode: 'prompt', clientMessageId: 'm_lostack1', clientCaps: ['tuiInject'],
+    } as never)).rejects.toMatchObject({ err: { code: 'unknown_state' } })
+    expect(bridge.prompts).toHaveLength(1)
+    expect(host.calls.sent).toHaveLength(0)
+  })
+
+  it('unverifiable admissionState (pending) → unknown_state, never a bare accepted ack', async () => {
+    await startGateway(true)
+    await publishBridge()
+    bridge.promptAdmissionState = 'pending'
+    const c = await pairNew()
+    await expect(c.call('turn.send', {
+      sessionKey: session, text: 'pending proof', mode: 'prompt', clientMessageId: 'm_pend0001', clientCaps: ['tuiInject'],
+    } as never)).rejects.toMatchObject({ err: { code: 'unknown_state' } })
+    expect(host.calls.sent).toHaveLength(0)
+  })
+})
+
+describe('session.writerOwners (T5)', () => {
+  async function writeTuiLease(ownerEpoch: number): Promise<void> {
+    const pathHash = await canonicalTranscriptPathHash(session)
+    const leases = join(tmpDir, 'session-open-leases', 'leases')
+    await mkdir(leases, { recursive: true })
+    await writeFile(join(leases, 'lease-1.json'), JSON.stringify({
+      lease_id: 'lease-1', session_id: bridge.sessionId, path_hash: pathHash, runtime: 'desktop', build_hash: 'b',
+      opened_at: '2026-12-10T00:00:00.000000Z', pid: bridge.pid, process_start_utc: 'UNKNOWN',
+      lease_state: 'open', owner_kind: 'tui', owner_epoch: ownerEpoch, writer_state: 'idle',
+    }), 'utf8')
+  }
+
+  it('no bridge, no lease → kind none / bridgeState absent', async () => {
+    await startGateway(true)
+    const c = await pairNew()
+    const r = await c.call('session.writerOwners', { sessionKey: session })
+    expect(r).toMatchObject({ kind: 'none', bridgeState: 'absent' })
+  })
+
+  it('corroborated TUI → kind tui + verified-owner; result carries no token/fingerprint material', async () => {
+    await startGateway(true)
+    await publishBridge()
+    await writeTuiLease(4)
+    const c = await pairNew()
+    const r = (await c.call('session.writerOwners', { sessionKey: session })) as Record<string, unknown>
+    expect(r).toMatchObject({ kind: 'tui', pid: bridge.pid, ownerEpoch: 4, bridgeState: 'verified-owner', protocolVersion: 2 })
+    const wire = JSON.stringify(r)
+    expect(wire).not.toContain(bridge.token)
+    expect(wire.toLowerCase()).not.toContain('token')
+    expect(wire.toLowerCase()).not.toContain('fingerprint')
+  })
+
+  it('viewer role may poll writerOwners (read-only hint)', async () => {
+    await startGateway(true)
+    await publishBridge()
+    await writeTuiLease(4)
+    const c = await pairNew()
+    gw.setDeviceRole(c.hello!.deviceId, 'viewer')
+    const r = await c.call('session.writerOwners', { sessionKey: session })
+    expect(r).toMatchObject({ kind: 'tui' })
+  })
+
+  it('session in a non-allowed project → forbidden (same authorization as other reads)', async () => {
+    await startGateway(true)
+    const secret = host.addSession('/work/secret', 'secret one', [{ user: 'hi', answer: 'yo' }])
+    const c = await pairNew()
+    await expect(c.call('session.writerOwners', { sessionKey: secret })).rejects.toMatchObject({ err: { code: 'forbidden' } })
   })
 })

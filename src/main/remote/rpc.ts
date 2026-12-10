@@ -102,6 +102,13 @@ export class RemoteRpc {
         return {}
       },
       'session.open': async (caller, p) => hub.open(caller, p.sessionKey, p.cursor),
+      // Spec C/T5: passive writer-owner hint under the same project authorization as every
+      // other session read (hub.authorize throws `forbidden` outside the allowlist). The
+      // answer never carries token/fingerprint material (see session-hub resolveWriterOwner).
+      'session.writerOwners': async (_c, p) => {
+        const { entry } = await hub.authorize(p.sessionKey)
+        return hub.writerOwnerFor(entry.sessionFile)
+      },
       'session.close': async (caller, p) => {
         hub.close(caller, p.sessionKey)
         return {}
@@ -131,13 +138,25 @@ export class RemoteRpc {
           }
           if (routed.routed) {
             const outcome = routed.outcome
-            if (outcome.kind === 'pending') return { accepted: true as const, duplicate: true, tuiOwned: true }
+            if (outcome.kind === 'pending') {
+              // Duplicate still in flight at the bridge: nothing is proven about the commit
+              // yet — same terminal unknown_state as an unverifiable admissionState (spec D:
+              // keep the draft, never claim accepted-and-done). A later retry with the same
+              // clientMessageId replays the admitted ack from dedupe after settle.
+              throw new RpcFail('unknown_state', 'duplicate request still in flight at the TUI bridge; outcome not yet knowable, not resending')
+            }
             if (outcome.kind === 'aborted-before-start') return { accepted: true as const, tuiOwned: true, disposition: 'aborted_before_start' as const, ...(outcome.duplicate ? { duplicate: true } : {}) }
+            // A routed admission whose state is outside the spec enum proves nothing about
+            // the commit (spec D): surface it as terminal unknown_state instead of silently
+            // dropping the disposition into a bare accepted ack the client would trust.
+            if (!ADMISSION_DISPOSITIONS.has(outcome.admissionState)) {
+              throw new RpcFail('unknown_state', `unverifiable bridge disposition (admissionState=${String(outcome.admissionState)}); outcome unknown, not resending`)
+            }
             return {
               accepted: true as const,
               tuiOwned: true,
               ...(outcome.duplicate ? { duplicate: true } : {}),
-              ...(ADMISSION_DISPOSITIONS.has(outcome.admissionState) ? { disposition: outcome.admissionState as 'scheduled' } : {}),
+              disposition: outcome.admissionState as 'scheduled',
             }
           }
           // Never sent (probe lost the race): fall through to the legacy worker path below.

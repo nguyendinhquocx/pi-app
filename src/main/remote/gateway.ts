@@ -183,14 +183,14 @@ export class RemoteGateway {
   constructor(
     private readonly port: RemoteHostPort,
     private readonly now: () => number = Date.now,
-    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence'] } = {},
+    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence']; agentDir?: () => string } = {},
   ) {
     this.auth = new AuthStore(port, now)
     this.ui = new UiRouter(port, (event, payload, sessionKey) => {
       for (const c of this.hub.subscribersOf(sessionKey)) c.sendEvent(event, payload)
       this.hub.onUiChanged(sessionKey)
     })
-    this.hub = new SessionHub(port, this.ui, () => this.allowedProjects(), now)
+    this.hub = new SessionHub(port, this.ui, () => this.allowedProjects(), now, { agentDir: opts.agentDir })
     this.assets = new AssetStore(port)
     this.rpc = new RemoteRpc({
       port,

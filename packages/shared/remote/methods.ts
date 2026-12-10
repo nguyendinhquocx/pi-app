@@ -156,6 +156,27 @@ export const ContextStatsSchema = z
   .strict()
 export type ContextStats = z.infer<typeof ContextStatsSchema>
 
+/** Who currently owns a session for writing (spec C): a display hint only — the turn router's verified probe stays the send authority. */
+export const WriterOwnerKindSchema = z.enum(['tui', 'worker', 'none', 'unknown'])
+export type WriterOwnerKind = z.infer<typeof WriterOwnerKindSchema>
+
+export const WriterOwnerInfoSchema = z
+  .object({
+    kind: WriterOwnerKindSchema,
+    /** Owning process id when proven; never token/fingerprint material. */
+    pid: z.number().int().positive().optional(),
+    /** Lease owner epoch (increments on every ownership claim transfer). */
+    ownerEpoch: z.number().int().nonnegative().optional(),
+    /** Owner-bridge discovery state for this session (passive file signal, not a verified connection). */
+    bridgeState: z.enum(['absent', 'unsupported', 'present', 'unverified', 'verified-owner']),
+    generation: z.number().int().nonnegative().optional(),
+    protocolVersion: z.number().int().nonnegative().optional(),
+    /** Hub ownership epoch: bumps on every observed flip, so a poller can tell a changed answer from a cached one. */
+    epoch: z.number().int().nonnegative(),
+  })
+  .strict()
+export type WriterOwnerInfo = z.infer<typeof WriterOwnerInfoSchema>
+
 function method<P extends z.ZodTypeAny, R extends z.ZodTypeAny>(params: P, result: R, role: Role) {
   return { params, result, role }
 }
@@ -170,6 +191,8 @@ export const REMOTE_METHODS = {
   ),
   'session.unwatchList': method(empty, empty, 'viewer'),
   'session.open': method(z.object({ sessionKey, cursor: CursorSchema.optional() }).strict(), OpenResultSchema, 'viewer'),
+  /** Current writer owner of one session (spec C, T5): poll, viewer role, project-authorized like other session reads. */
+  'session.writerOwners': method(z.object({ sessionKey }).strict(), WriterOwnerInfoSchema, 'viewer'),
   'session.close': method(z.object({ sessionKey }).strict(), empty, 'viewer'),
   'turn.page': method(
     z.object({ sessionKey, before: z.string(), limit: z.number().int().min(1).max(50) }).strict(),

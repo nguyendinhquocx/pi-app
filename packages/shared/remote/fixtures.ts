@@ -212,6 +212,10 @@ const methodSamples: Samples = {
     },
   },
   'session.close': { params: { sessionKey }, result: {} },
+  'session.writerOwners': {
+    params: { sessionKey },
+    result: { kind: 'tui', pid: 24812, ownerEpoch: 3, bridgeState: 'verified-owner', generation: 7, protocolVersion: 2, epoch: 11 },
+  },
   'turn.page': { params: { sessionKey, before: 'entry-41', limit: 20 }, result: { turns: [sampleTurnDone], hasOlder: false } },
   'turn.toolDetail': {
     params: { sessionKey, toolCallId: 'call_9' },

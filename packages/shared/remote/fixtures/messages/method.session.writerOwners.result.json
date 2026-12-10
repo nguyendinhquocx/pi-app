@@ -1,0 +1,12 @@
+{
+  "schema": "session.writerOwners/result",
+  "value": {
+    "kind": "tui",
+    "pid": 24812,
+    "ownerEpoch": 3,
+    "bridgeState": "verified-owner",
+    "generation": 7,
+    "protocolVersion": 2,
+    "epoch": 11
+  }
+}

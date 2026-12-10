@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto'
+import { readFileSync, readdirSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { posix as posixPath, win32 as win32Path } from 'node:path'
+import { join, posix as posixPath, win32 as win32Path } from 'node:path'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
-import type { BranchInfo, Cursor, DiffFile, DiffLine, OpenResult, RemoteEvent, SessionSummary, Turn, TurnPatch, UiRequest } from '@shared/remote'
+import type { BranchInfo, Cursor, DiffFile, DiffLine, OpenResult, RemoteEvent, SessionSummary, Turn, TurnPatch, UiRequest, WriterOwnerInfo } from '@shared/remote'
 import { base64UrlEncode } from '@shared/remote'
 import { currentVisibleSessionFile, externalCompletionAlertsEnabled, observeAppEventForCompletion } from '../completion-notification-events'
 import type { AppEvent } from '@shared/app-events'
@@ -13,6 +14,8 @@ import { branchesFromTree } from './branches'
 import { capLines, parsePiDiff, parseUnifiedDiff, type ParsedDiffFile } from './diff-model'
 import { outputText } from './render-node'
 import { registerExternalChangeTarget, externalWatchTrace, type ExternalChangeResult, type SessionFileChangeSignal } from './session-file-watcher'
+import { canonicalTranscriptPathHashSync } from './tui-bridge-client'
+import { resolveActiveAgentDir } from '../agent-dir'
 import type { UiRouter } from './ui-router'
 
 /** A connected, authenticated remote client as the hub sees it. */
@@ -116,6 +119,210 @@ export function uiPreview(req: UiRequest): string {
   }
 }
 
+// ── Writer-owner resolution (spec C / T5, display hint only) ──
+//
+// `session.writerOwners` answers "who owns this session for writing right now" from two
+// passive on-disk signals under the agent dir: the owner-bridge discovery advertisement
+// (`owner-bridge/<pathHash>.json`, spec A1) and the SDK open-lease registry
+// (`session-open-leases/leases/*.json`, records carry `owner_kind`/`owner_epoch`). This is a
+// DISPLAY hint for clients: it never connects to the bridge and never reads the `.token`
+// files or any fingerprint material — the Turn Router's verified probe stays the only
+// authority for actually sending a prompt into a TUI-owned session.
+//
+// `bridgeState: 'verified-owner'` here means the discovery advertisement is well-formed v2
+// AND the live lease corroborates it (same pid, `owner_kind: 'tui'`, process alive) —
+// corroboration, not a bridge auth handshake.
+
+type BridgeSignal = {
+  state: 'absent' | 'unsupported' | 'present' | 'unverified'
+  pid?: number
+  alive?: boolean
+  generation?: number
+  protocolVersion?: number
+  /** Internal-only (never emitted): advertised process-start identity, compared against the lease record. */
+  startIdentity?: string
+}
+
+type LeaseSignal = {
+  pid?: number
+  kind?: 'tui' | 'lix-worker' | 'protocol-test'
+  ownerEpoch?: number
+  alive?: boolean
+  /** Internal-only (never emitted): stored process-start identity, compared against the advertisement. */
+  startUtc?: string
+  /** A matching open lease carried a missing/invalid `owner_kind` — the writer class is unprovable. */
+  kindInvalid?: boolean
+  /** A lease file was unreadable/malformed or a match had an invalid pid (fail-closed hint). */
+  unreadable: boolean
+  /** Two+ open leases claim this transcript with different pids. */
+  conflict: boolean
+}
+
+/** Existence-only liveness (kill 0): ESRCH proves death; PID reuse can fool it — acceptable for a display hint. */
+function pidAlive(pid: number): boolean {
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH'
+  }
+}
+
+function validPid(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : undefined
+}
+
+/** Passive read of ONE discovery advertisement. NEVER reads `<pathHash>.token`; token/fingerprint fields are dropped unread into the result. */
+function readBridgeSignal(agentDir: string, pathHash: string): BridgeSignal {
+  let raw: string
+  try {
+    raw = readFileSync(join(agentDir, 'owner-bridge', `${pathHash}.json`), 'utf8')
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? { state: 'absent' } : { state: 'unverified' }
+  }
+  let adv: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { state: 'unverified' }
+    adv = parsed as Record<string, unknown>
+  } catch {
+    return { state: 'unverified' }
+  }
+  const pid = validPid(adv.pid)
+  const rawProtocol = adv.protocolVersion
+  // Mirror the BridgeClient probe: missing version = legacy v1 → unsupported; a
+  // non-integer or newer-than-supported version proves nothing → unverified.
+  if (rawProtocol === undefined) return { state: 'unsupported', protocolVersion: 1, ...(pid ? { pid, alive: pidAlive(pid) } : {}) }
+  if (typeof rawProtocol !== 'number' || !Number.isInteger(rawProtocol) || rawProtocol < 0 || rawProtocol > 2) {
+    // Only a schema-valid (nonnegative int) version is echoed back; the rest proves nothing.
+    const echo = typeof rawProtocol === 'number' && Number.isInteger(rawProtocol) && rawProtocol >= 0 ? rawProtocol : undefined
+    return { state: 'unverified', ...(echo !== undefined ? { protocolVersion: echo } : {}), ...(pid ? { pid, alive: pidAlive(pid) } : {}) }
+  }
+  if (rawProtocol < 2) return { state: 'unsupported', protocolVersion: rawProtocol, ...(pid ? { pid, alive: pidAlive(pid) } : {}) }
+  const generation = typeof adv.generation === 'number' && Number.isInteger(adv.generation) && adv.generation >= 0 ? adv.generation : undefined
+  const wellFormed =
+    pid !== undefined &&
+    typeof adv.port === 'number' && Number.isInteger(adv.port) && adv.port > 0 &&
+    generation !== undefined &&
+    typeof adv.sessionId === 'string' && adv.sessionId.length > 0 &&
+    typeof adv.pidStartIdentity === 'string' && adv.pidStartIdentity.length > 0 &&
+    typeof adv.tokenFingerprint === 'string' && adv.tokenFingerprint.length > 0
+  if (!wellFormed) return { state: 'unverified', protocolVersion: 2, ...(pid ? { pid, alive: pidAlive(pid) } : {}) }
+  return { state: 'present', pid, alive: pidAlive(pid as number), generation, protocolVersion: 2, startIdentity: adv.pidStartIdentity as string }
+}
+
+/** Scan the lease registry for open leases naming this transcript. Unreadable files fail closed (hint `unknown`), never guess. */
+function readLeaseSignal(agentDir: string, pathHash: string): LeaseSignal {
+  const out: LeaseSignal = { unreadable: false, conflict: false }
+  let names: string[]
+  try {
+    names = readdirSync(join(agentDir, 'session-open-leases', 'leases'))
+  } catch (err) {
+    // A missing registry is simply "no leases"; any other failure is unprovable.
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') out.unreadable = true
+    return out
+  }
+  const matches: Array<{ pid: number; kind?: LeaseSignal['kind']; ownerEpoch?: number; startUtc?: string }> = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    let rec: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(join(agentDir, 'session-open-leases', 'leases', name), 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
+      rec = parsed as Record<string, unknown>
+    } catch {
+      out.unreadable = true
+      continue
+    }
+    if (rec.path_hash !== pathHash) continue
+    const pid = validPid(rec.pid)
+    if (!pid) {
+      out.unreadable = true
+      continue
+    }
+    if (rec.lease_state !== 'open') continue
+    const kind = rec.owner_kind === 'tui' || rec.owner_kind === 'lix-worker' || rec.owner_kind === 'protocol-test' ? rec.owner_kind : undefined
+    const ownerEpoch = typeof rec.owner_epoch === 'number' && Number.isInteger(rec.owner_epoch) && rec.owner_epoch >= 1 ? rec.owner_epoch : undefined
+    // 'UNKNOWN' is the SDK's unprovable placeholder — absence of identity, not an identity.
+    const startUtc = typeof rec.process_start_utc === 'string' && rec.process_start_utc.length > 0 && rec.process_start_utc !== 'UNKNOWN' ? rec.process_start_utc : undefined
+    matches.push({ pid, kind, ownerEpoch, startUtc })
+  }
+  if (!matches.length) return out
+  if (new Set(matches.map((m) => m.pid)).size > 1) out.conflict = true
+  const chosen = matches.reduce((a, b) => ((b.ownerEpoch ?? 0) > (a.ownerEpoch ?? 0) ? b : a))
+  out.pid = chosen.pid
+  out.kind = chosen.kind
+  out.ownerEpoch = chosen.ownerEpoch
+  out.startUtc = chosen.startUtc
+  out.kindInvalid = chosen.kind === undefined
+  out.alive = pidAlive(chosen.pid)
+  return out
+}
+
+type ResolvedOwner = { info: Omit<WriterOwnerInfo, 'epoch'>; signal: string }
+
+/** Combine bridge + lease signals into the wire answer (minus hub epoch). Conflicting signals resolve to `unknown`, never a guess. */
+function resolveWriterOwner(agentDir: string, sessionFile: string): ResolvedOwner {
+  const pathHash = canonicalTranscriptPathHashSync(sessionFile)
+  // Torn-read guard: another process can flip discovery/lease between the two reads.
+  // Re-read the bridge signal after the lease; if it moved, the pair was torn — retry once
+  // with the fresh bridge signal instead of combining halves of two different owners.
+  let bridge = readBridgeSignal(agentDir, pathHash)
+  let lease = readLeaseSignal(agentDir, pathHash)
+  const bridgeAgain = readBridgeSignal(agentDir, pathHash)
+  if (JSON.stringify(bridgeAgain) !== JSON.stringify(bridge)) {
+    bridge = bridgeAgain
+    lease = readLeaseSignal(agentDir, pathHash)
+  }
+  const signal = JSON.stringify([bridge, lease])
+  // Identity corroboration: same pid is not enough (PID reuse) — when both stored
+  // start identities exist they must agree (both are SDK-normalized process-start
+  // strings). A mismatch means the pid was reused: never verified, never guessed.
+  const identityMismatch =
+    bridge.startIdentity !== undefined && lease.startUtc !== undefined && bridge.startIdentity !== lease.startUtc
+  const corroborated =
+    bridge.state === 'present' && lease.kind === 'tui' && lease.pid !== undefined && lease.pid === bridge.pid && lease.alive === true && !identityMismatch
+  const bridgeState: WriterOwnerInfo['bridgeState'] = corroborated ? 'verified-owner' : bridge.state
+  const leaseUsable = lease.pid !== undefined && lease.alive === true && !lease.conflict && lease.kind !== undefined
+  let kind: WriterOwnerInfo['kind']
+  let pid: number | undefined
+  let ownerEpoch: number | undefined
+  const bridgeLive = bridge.state !== 'absent' && bridge.alive === true
+  if (lease.conflict || lease.kindInvalid || identityMismatch || (lease.unreadable && !corroborated)) {
+    kind = 'unknown'
+  } else if (bridgeLive && leaseUsable && lease.kind === 'lix-worker' && lease.pid !== bridge.pid) {
+    // A live worker lease under a live bridge advertising a different pid: mid-flip or
+    // stale discovery — refuse to guess which writer is real.
+    kind = 'unknown'
+  } else if (bridgeLive) {
+    kind = 'tui'
+    pid = bridge.pid
+    ownerEpoch = leaseUsable && lease.kind === 'tui' ? lease.ownerEpoch : undefined
+  } else if (bridge.state === 'unverified' && !leaseUsable) {
+    kind = 'unknown'
+  } else if (leaseUsable) {
+    kind = lease.kind === 'tui' ? 'tui' : 'worker'
+    pid = lease.pid
+    ownerEpoch = lease.ownerEpoch
+  } else {
+    kind = 'none'
+  }
+  const info: Omit<WriterOwnerInfo, 'epoch'> = {
+    kind,
+    bridgeState,
+    ...(pid ? { pid } : {}),
+    ...(ownerEpoch !== undefined ? { ownerEpoch } : {}),
+    ...(bridge.generation !== undefined ? { generation: bridge.generation } : {}),
+    ...(bridge.protocolVersion !== undefined ? { protocolVersion: bridge.protocolVersion } : {}),
+  }
+  return { info, signal }
+}
+
+function ownerInfoChanged(a: Omit<WriterOwnerInfo, 'epoch'>, b: Omit<WriterOwnerInfo, 'epoch'>): boolean {
+  return a.kind !== b.kind || a.pid !== b.pid || a.ownerEpoch !== b.ownerEpoch || a.bridgeState !== b.bridgeState || a.generation !== b.generation || a.protocolVersion !== b.protocolVersion
+}
+
 export class SessionHub {
   readonly epoch = `e_${base64UrlEncode(randomBytes(6))}`
   private readonly entries = new Map<string, Entry>()
@@ -132,12 +339,19 @@ export class SessionHub {
   private readonly probing = new Set<string>()
   private unregisterExternalTarget: (() => void) | null = null
   private rowsRefreshTimer: ReturnType<typeof setInterval> | null = null
+  /** Last resolved writer-owner per session key + the signal fingerprint it was resolved from. */
+  private readonly owners = new Map<string, ResolvedOwner>()
+  /** Monotonic hub ownership epoch; bumps when a re-resolution changes the served answer. */
+  private ownerEpochCounter = 0
+  private agentDirCache: string | undefined
 
   constructor(
     private readonly port: RemoteHostPort,
     private readonly ui: UiRouter,
     private readonly allowedProjects: () => string[],
     private readonly now: () => number = Date.now,
+    /** Writer-owner signal root (spec C/T5); defaults to the active agent dir, resolved lazily once. */
+    private readonly ownerOpts: { agentDir?: () => string } = {},
   ) {
     this.unregisterExternalTarget = registerExternalChangeTarget({
       observedSessionFiles: () => {
@@ -151,11 +365,65 @@ export class SessionHub {
       },
       onExternalChange: (file) => this.onExternalChange(file),
       onWatchTick: (stamps) => this.onWatchTick(stamps),
+      onBridgeDiscoveryChange: (appeared, vanished) => this.onBridgeDiscoveryChange(appeared, vanished),
     })
     // Keep rows fresh even with no phone connected so the observation set covers newly created
     // TUI sessions; header scan only (no preview enrichment), cheap at 30s.
     this.rowsRefreshTimer = setInterval(() => void this.refreshRowsQuiet(), ROWS_REFRESH_MS)
     this.rowsRefreshTimer.unref?.()
+  }
+
+  // ── Writer ownership (spec C / T5) ──
+
+  private agentDir(): string {
+    return (this.agentDirCache ??= this.ownerOpts.agentDir?.() ?? resolveActiveAgentDir())
+  }
+
+  /**
+   * Current writer-owner answer for one session, epoch-consistent by construction: the
+   * signals are re-read synchronously on every call and compared with the cached
+   * fingerprint, so a flip the watcher (or a lease write) already landed can never be
+   * served stale from cache. A changed answer bumps the hub ownership epoch and dirties
+   * the session list so list subscribers re-poll within the same watcher cycle.
+   */
+  writerOwnerFor(sessionFile: string, opts?: { notifyOnFirst?: boolean }): WriterOwnerInfo {
+    const key = normalizeSessionFileKey(sessionFile)
+    const resolved = resolveWriterOwner(this.agentDir(), sessionFile)
+    const prev = this.owners.get(key)
+    if (prev && prev.signal === resolved.signal) return { ...prev.info, epoch: this.ownerEpochCounter }
+    this.owners.set(key, resolved)
+    // Watcher-driven refreshes pass notifyOnFirst: a flip for a session nobody polled yet is
+    // still new information for list subscribers. Plain reads stay quiet on first sight.
+    const changed = prev ? ownerInfoChanged(prev.info, resolved.info) : opts?.notifyOnFirst === true
+    if (changed) {
+      this.ownerEpochCounter++
+      externalWatchTrace('owner', `${key} -> kind=${resolved.info.kind} bridgeState=${resolved.info.bridgeState} epoch=${this.ownerEpochCounter}`)
+      this.markDirty(key)
+    }
+    return { ...resolved.info, epoch: this.ownerEpochCounter }
+  }
+
+  /**
+   * Watcher dir-signal (spec C): bridge discovery appeared/vanished for some pathHashes.
+   * Affected tracked sessions are re-resolved synchronously inside this call (their cache
+   * fingerprint is replaced before any subsequent read can interleave), which is what makes
+   * `writerOwnerFor` epoch-consistent after an observed flip.
+   */
+  onBridgeDiscoveryChange(appeared: string[], vanished: string[]): void {
+    const hashes = new Set([...appeared, ...vanished])
+    if (!hashes.size) return
+    const files = new Map<string, string>()
+    for (const e of this.entries.values()) files.set(e.key, e.sessionFile)
+    for (const r of this.rows.values()) if (r.sessionFile) files.set(normalizeSessionFileKey(r.sessionFile), r.sessionFile)
+    for (const [key, file] of files) {
+      let hash: string
+      try {
+        hash = canonicalTranscriptPathHashSync(file)
+      } catch {
+        continue
+      }
+      if (hashes.has(hash)) this.writerOwnerFor(file, { notifyOnFirst: true })
+    }
   }
 
   /** Header-scan refresh of all allowed projects' rows; keeps previous rows on failure. */
@@ -178,6 +446,7 @@ export class SessionHub {
       const pk = normalizeSessionFileKey(r.projectId).replace(/\/+$/, '')
       if (!allowedKeys.has(pk)) {
         this.rows.delete(k)
+        this.owners.delete(k)
         this.dirty.delete(k)
         if (this.listWatchers.size) {
           this.removedDirty.set(k, r.projectId)
@@ -615,6 +884,13 @@ export class SessionHub {
    *  raw items are untouched; a slot crashed >60s ago gets recovered from disk). */
   async onWatchTick(stamps: ReadonlyMap<string, string>): Promise<SessionFileChangeSignal[]> {
     const signals: SessionFileChangeSignal[] = []
+    // Lease-only ownership flips (owner_epoch / owner_kind changes with no bridge discovery
+    // appear/vanish) are invisible to the watcher dir-signal. Re-resolving the sessions
+    // whose owner was actually polled before keeps those flips inside the watcher cycle
+    // (epoch bump + list notify); sessions never polled resolve fresh on first read anyway.
+    for (const entry of this.entries.values()) {
+      if (this.owners.has(entry.key)) this.writerOwnerFor(entry.sessionFile)
+    }
     for (const entry of this.entries.values()) {
       // externalRunning entries re-derive too: an `open()` seed (slot probe) may have just
       // clobbered state.running to false — this tick heals it from the file within one interval.
@@ -699,6 +975,7 @@ export class SessionHub {
       const pendingAnnounce = typeof r.provisionalUntil === 'number' && r.provisionalUntil > this.now()
       if (r.projectId === projectId && !fresh.has(k) && !pendingAnnounce) {
         this.rows.delete(k)
+        this.owners.delete(k)
         this.dirty.delete(k)
         if (this.listWatchers.size) {
           this.removedDirty.set(k, projectId)

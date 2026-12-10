@@ -1,4 +1,4 @@
-import { stat } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
 
 /**
@@ -33,6 +33,12 @@ export interface ExternalChangeTarget {
   onExternalChange(sessionFile: string): Promise<ExternalChangeResult>
   /** Every poll tick, even without stamp changes: re-evaluate running heuristics. */
   onWatchTick(stamps: ReadonlyMap<string, string>): Promise<SessionFileChangeSignal[]>
+  /**
+   * Owner-bridge discovery dir changed since the previous tick (spec C/T5): pathHashes whose
+   * `<pathHash>.json` appeared or vanished. Optional — targets that track writer ownership
+   * (the hub) implement it; the first tick only seeds the baseline and never fires.
+   */
+  onBridgeDiscoveryChange?(appeared: string[], vanished: string[]): void
 }
 
 const POLL_MS = 3000
@@ -115,10 +121,18 @@ export class SessionFileWatcher {
   private timer: ReturnType<typeof setInterval> | null = null
   private readonly states = new Map<string, FileWatchState>()
   private polling = false
+  /** Bridge discovery basenames (`<pathHash>.json`) seen last tick; null until the first tick seeds it. */
+  private bridgeSeen: Set<string> | null = null
 
   constructor(
     private readonly emit: (signal: SessionFileChangeSignal) => void = () => {},
     private readonly now: () => number = Date.now,
+    /**
+     * Owner-bridge discovery directory provider (spec C/T5 dir-signal). Null/absent disables
+     * discovery polling entirely — file watching is unchanged. Resolved per tick so a lazily
+     * created bridge dir is picked up without a watcher restart.
+     */
+    private readonly bridgeDir: (() => string | null) | null = null,
   ) {}
 
   start(): void {
@@ -133,6 +147,7 @@ export class SessionFileWatcher {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     this.states.clear()
+    this.bridgeSeen = null
   }
 
   dispose(): void {
@@ -166,6 +181,10 @@ export class SessionFileWatcher {
     // States for files no longer observed would otherwise linger forever (gate + pending stamps).
     for (const k of [...this.states.keys()]) if (!stamps.has(k)) this.states.delete(k)
     externalWatchTrace('tick', `targets=${targets.size} observed=${stamps.size}`)
+
+    // Bridge discovery flip detection runs BEFORE the reconcile budget below: a burst of
+    // file changes (12 reconciles × slow reads) must not starve ownership-flip detection.
+    await this.pollBridgeDiscovery()
 
     const signals: SessionFileChangeSignal[] = []
 
@@ -224,6 +243,50 @@ export class SessionFileWatcher {
     for (const signal of signals) this.emit(signal)
   }
 
+  /**
+   * One `readdir` of the (tiny) bridge discovery dir per tick, diffed against the previous
+   * tick — appear/vanish is the dir-level ownership signal of spec C. The first tick only
+   * seeds the baseline (no flood of "appeared" for every already-running TUI). A missing/
+   * unreadable dir reads as empty: every previously seen bridge vanished (TUI closed while
+   * the dir was removed, or the dir never existed). Never throws into the poll loop.
+   */
+  private async pollBridgeDiscovery(): Promise<void> {
+    if (!this.bridgeDir) return
+    let dir: string | null
+    try {
+      dir = this.bridgeDir()
+    } catch {
+      return
+    }
+    let now: Set<string>
+    if (!dir) {
+      now = new Set()
+    } else {
+      try {
+        const entries = await withTimeout(readdir(dir), STAT_TIMEOUT_MS, () => null)
+        now = new Set((entries ?? []).filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -'.json'.length)))
+      } catch {
+        now = new Set()
+      }
+    }
+    const prev = this.bridgeSeen
+    this.bridgeSeen = now
+    if (!prev) return
+    const appeared: string[] = []
+    const vanished: string[] = []
+    for (const h of now) if (!prev.has(h)) appeared.push(h)
+    for (const h of prev) if (!now.has(h)) vanished.push(h)
+    if (!appeared.length && !vanished.length) return
+    externalWatchTrace('bridge', `appeared=${appeared.length} vanished=${vanished.length}`)
+    for (const target of targets) {
+      try {
+        target.onBridgeDiscoveryChange?.(appeared, vanished)
+      } catch (error) {
+        externalWatchTrace('bridge', `onBridgeDiscoveryChange threw: ${String(error).slice(0, 120)}`)
+      }
+    }
+  }
+
   private stateFor(key: string): FileWatchState {
     let s = this.states.get(key)
     if (!s) {
@@ -246,8 +309,11 @@ export class SessionFileWatcher {
 let shared: SessionFileWatcher | null = null
 
 /** App lifetime: start the shared watcher once (main index.ts). */
-export function startSessionFileWatcher(emit?: (signal: SessionFileChangeSignal) => void): SessionFileWatcher {
-  if (!shared) shared = new SessionFileWatcher(emit)
+export function startSessionFileWatcher(
+  emit?: (signal: SessionFileChangeSignal) => void,
+  bridgeDir?: (() => string | null) | null,
+): SessionFileWatcher {
+  if (!shared) shared = new SessionFileWatcher(emit, Date.now, bridgeDir ?? null)
   shared.start()
   return shared
 }

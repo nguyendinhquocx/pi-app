@@ -134,6 +134,28 @@ describe('desktop IPC prompt routing to TUI owner', () => {
     await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'unknown_state' })
     expect(mocks.followUp).not.toHaveBeenCalled()
   })
+
+  it('admitted with unverifiable admissionState → unknown_state, no routed reply, no worker fallback', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'admitted', requestId: 'r9', admissionState: 'pending' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.send')!
+    await expect(handler({ text: 'hi', sessionFile: SESSION, requestId: 'r9' })).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(mocks.sendPrompt).not.toHaveBeenCalled()
+  })
+
+  it('pending (duplicate in flight) → unknown_state; steer wrapper must not claim steered', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'pending', requestId: 'r10' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.steer')!
+    await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(mocks.steer).not.toHaveBeenCalled()
+  })
+
+  it('aborted-before-start outcome → disposition aborted_before_start', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'aborted-before-start', requestId: 'r11' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.send')!
+    const result = (await handler({ text: 'hi', sessionFile: SESSION, requestId: 'r11' })) as Record<string, unknown>
+    expect(result).toMatchObject({ tuiOwned: true, disposition: 'aborted_before_start' })
+    expect(mocks.sendPrompt).not.toHaveBeenCalled()
+  })
 })
 
 describe('desktop IPC abort routing', () => {

@@ -3,6 +3,8 @@ package dev.pi.remote.net
 import dev.pi.remote.protocol.Accepted
 import dev.pi.remote.protocol.ReviewDiffParams
 import dev.pi.remote.protocol.ReviewDiffResult
+import dev.pi.remote.protocol.AbortParams
+import dev.pi.remote.protocol.WriterOwnerInfo
 import dev.pi.remote.protocol.AbortResult
 import dev.pi.remote.protocol.DequeueResult
 import dev.pi.remote.protocol.SessionStatsResult
@@ -56,9 +58,10 @@ class RemoteApi(private val c: HostConnection) {
     suspend fun close(sessionKey: String) = c.typedCall("session.close", SessionKeyParams.serializer(), SessionKeyParams(sessionKey), Empty.serializer())
     suspend fun page(sessionKey: String, before: String, limit: Int = 20) = c.typedCall("turn.page", PageParams.serializer(), PageParams(sessionKey, before, limit), PageResult.serializer())
     suspend fun toolDetail(sessionKey: String, toolCallId: String) = c.typedCall("turn.toolDetail", ToolDetailParams.serializer(), ToolDetailParams(sessionKey, toolCallId), ToolDetailResult.serializer())
-    suspend fun send(sessionKey: String, text: String, mode: String, clientMessageId: String) =
-        c.typedCall("turn.send", SendParams.serializer(), SendParams(sessionKey, text, mode, clientMessageId), SendResult.serializer())
-    suspend fun abort(sessionKey: String) = c.typedCall("turn.abort", SessionKeyParams.serializer(), SessionKeyParams(sessionKey), AbortResult.serializer())
+    suspend fun send(sessionKey: String, text: String, mode: String, clientMessageId: String, clientCaps: List<String>? = null) =
+        c.typedCall("turn.send", SendParams.serializer(), SendParams(sessionKey, text, mode, clientMessageId, clientCaps), SendResult.serializer())
+    suspend fun abort(sessionKey: String, clientCaps: List<String>? = null) = c.typedCall("turn.abort", AbortParams.serializer(), AbortParams(sessionKey, clientCaps), AbortResult.serializer())
+    suspend fun writerOwners(sessionKey: String) = c.typedCall("session.writerOwners", SessionKeyParams.serializer(), SessionKeyParams(sessionKey), WriterOwnerInfo.serializer())
     suspend fun commands(sessionKey: String) = c.typedCall("command.list", SessionKeyParams.serializer(), SessionKeyParams(sessionKey), CommandListResult.serializer()).commands
     suspend fun listFiles(sessionKey: String, path: String, dotfiles: Boolean = false) =
         c.typedCall("file.list", FileListParams.serializer(), FileListParams(sessionKey, path, dotfiles.takeIf { it }), FileListResult.serializer())

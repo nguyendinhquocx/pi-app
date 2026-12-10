@@ -4,6 +4,7 @@ import { normalizeSessionKey } from '../../worker-session-key'
 import { registerHandler, registerHandlerWithSchema } from '../registry'
 import { readRemoteAttachment, writeClipboardTempImage } from '../../clipboard-temp-images'
 import { getDesktopTurnRouter } from '../../remote/desktop-turn-router'
+import { BridgeClientError } from '../../remote/tui-bridge-client'
 import { randomUUID } from 'node:crypto'
 import { capabilityCatalog, capabilitySectionMap, capabilityToolFamilies } from '../../capabilities/catalog'
 import { clipboardReadTempImageSchema, clipboardWriteTempImageSchema, promptTextSchema } from '../schemas'
@@ -85,10 +86,21 @@ export function registerPromptHandlers(): void {
     return routed.routed ? routed.outcome : null
   }
 
-  const routedReply = (outcome: NonNullable<Awaited<ReturnType<typeof tryRouteToTui>>>) => ({
-    tuiOwned: true,
-    disposition: outcome.kind === 'aborted-before-start' ? 'aborted_before_start' : outcome.kind === 'admitted' ? outcome.admissionState : undefined,
-  })
+  const IPC_DISPOSITIONS = new Set(['scheduled', 'steered', 'followUp-queued', 'handled'])
+  const routedReply = (outcome: NonNullable<Awaited<ReturnType<typeof tryRouteToTui>>>) => {
+    if (outcome.kind === 'aborted-before-start') return { tuiOwned: true, disposition: 'aborted_before_start' }
+    if (outcome.kind === 'admitted') {
+      // Same rule as the gateway (spec D): an admission state outside the spec enum proves
+      // nothing about the commit — surface terminal unknown_state, never a bare routed ack.
+      if (!IPC_DISPOSITIONS.has(outcome.admissionState)) {
+        throw new BridgeClientError('unknown_state', `unverifiable bridge disposition (admissionState=${String(outcome.admissionState)}); outcome unknown, not resending`)
+      }
+      return { tuiOwned: true, disposition: outcome.admissionState }
+    }
+    // pending: duplicate still in flight — commit unproven, so no routed reply at all
+    // (the steer/followUp wrappers must not claim steered/queued from it).
+    throw new BridgeClientError('unknown_state', 'duplicate request still in flight at the TUI bridge; outcome not yet knowable, not resending')
+  }
 
   registerHandlerWithSchema('ipc:prompt.send', promptTextSchema, async (req) => {
     const routed = await tryRouteToTui(req, 'prompt')
