@@ -59,6 +59,7 @@ describe('sendComposerPrompt', () => {
       text: '请按这些行评修改',
       // New sessions start with every capability off.
       capabilities: [],
+      requestId: expect.any(String),
     })
     expect(afterPromptSent).toHaveBeenCalled()
   })
@@ -78,6 +79,7 @@ describe('sendComposerPrompt', () => {
       sessionFile: '/tmp/new.jsonl',
       text: '请按这些行评修改',
       capabilities: [],
+      requestId: expect.any(String),
     })
   })
 
