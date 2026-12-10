@@ -1,5 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -64,6 +64,10 @@ describe('worker HTTP connect timeout', () => {
   })
 
   it('should_leave_the_session_running_when_the_sdk_has_no_undici', () => {
+    // createRequire walks ancestor node_modules: on dev machines a user-level
+    // ~/node_modules/undici resolves even from a tmp entry, breaking the
+    // premise. Skip explicitly there instead of failing spuriously.
+    if (existsSync(join(homedir(), 'node_modules', 'undici'))) return
     expect(widenHttpConnectTimeout(join(root, 'nowhere', 'index.js'))).toBe(false)
     expect((globalThis as { __fakeDispatcher?: unknown }).__fakeDispatcher).toBeUndefined()
   })
