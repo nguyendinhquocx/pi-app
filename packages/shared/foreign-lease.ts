@@ -19,10 +19,23 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 
+/** Strict ISO form the SDK stores (`YYYY-MM-DDTHH:mm:ss.ffffffZ`) with valid date parts. */
+function isValidIsoIdentity(value: string): boolean {
+  const m = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/)
+  if (!m) return false
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number)
+  if (month! < 1 || month! > 12 || hour! > 23 || minute! > 59 || second! > 59) return false
+  const leap = year! % 4 === 0 && (year! % 100 !== 0 || year! % 400 === 0)
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month! - 1]!
+  return day! >= 1 && day! <= days
+}
+
 /** Liveness with SDK death-proof semantics: only proven death returns false. */
 export function leaseHolderAlive(pid: number, startUtc: string): boolean {
   if (startUtc === 'UNKNOWN') return true
   if (process.platform === 'win32') {
+    // A malformed stored identity can never be death-proof: fail closed.
+    if (!isValidIsoIdentity(startUtc)) return true
     try {
       const query =
         `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; ` +
@@ -34,7 +47,9 @@ export function leaseHolderAlive(pid: number, startUtc: string): boolean {
       })
       if (run.status !== 0 || run.error) return true
       const line = String(run.stdout).split(/\r?\n/).find((c) => c.trim() !== '')?.trim()
-      if (!line || line === '__PI_PROCESS_NOT_FOUND__') return false
+      // ONLY the explicit not-found sentinel proves death; empty/garbled output is unknown = alive.
+      if (line === '__PI_PROCESS_NOT_FOUND__') return false
+      if (!line || !isValidIsoIdentity(line)) return true
       return line === startUtc
     } catch {
       return true
@@ -81,7 +96,10 @@ export function foreignLiveLeaseExists(input: ForeignLeaseCheckInput): boolean {
       } catch {
         return true
       }
-      if (record?.path_hash !== input.pathHash || record?.lease_state !== 'open') continue
+      if (record?.path_hash !== input.pathHash) continue
+      // A record FOR THIS transcript with any state other than 'open' is malformed
+      // (the SDK parser rejects it) — fail closed instead of treating it as unowned.
+      if (record?.lease_state !== 'open') return true
       // Malformed pid (wrong type/value) fails closed — never coerced into an own-lease match.
       if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) return true
       if (record.pid === process.pid) continue
@@ -150,7 +168,11 @@ type AcquireResult =
 function readGuardRecord(guardPath: string): GuardRecord | undefined {
   try {
     const parsed = JSON.parse(readFileSync(guardPath, 'utf8')) as Partial<GuardRecord>
-    if (typeof parsed?.guard_id !== 'string' || typeof parsed?.path_hash !== 'string') return undefined
+    if (typeof parsed?.guard_id !== 'string' || !parsed.guard_id) return undefined
+    if (typeof parsed?.path_hash !== 'string' || !parsed.path_hash) return undefined
+    if (typeof parsed?.owner_pid !== 'number' || !Number.isInteger(parsed.owner_pid) || parsed.owner_pid <= 0) return undefined
+    if (typeof parsed?.owner_start_utc !== 'string' || !parsed.owner_start_utc) return undefined
+    if (typeof parsed?.started_at !== 'string' || !parsed.started_at) return undefined
     return parsed as GuardRecord
   } catch {
     return undefined

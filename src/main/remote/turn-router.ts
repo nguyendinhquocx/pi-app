@@ -34,7 +34,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
 import type { RemoteHostPort } from './host-port'
 import {
@@ -228,7 +228,11 @@ export function extractImageReferences(text: string): ImageReferences {
     // a token inside @"/tmp/my @frag.png" must not become a spurious relative attachment.
     if (acceptedSpans.some((span) => index >= span.start && index < span.end && candidate !== span.path)) continue
     if (isAbsoluteHostPath(candidate)) {
-      if (seenAbsolute.has(candidate)) continue
+      if (seenAbsolute.has(candidate)) {
+        // Repeated span: still record it, or inner tokens of THIS occurrence leak as fragments.
+        if (spanEnd !== undefined) acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
+        continue
+      }
       seenAbsolute.add(candidate)
       absolute.push(candidate)
       if (spanEnd !== undefined) acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
@@ -294,11 +298,15 @@ export async function readImageFileBytes(path: string): Promise<ImageBytes | nul
 
 /** Default store writer (gateway fallback when the host port has no store writer). */
 export async function writeAttachmentFile(bytes: Uint8Array, name: string, dir: string): Promise<string> {
-  const safe = (name || 'image').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-80) || 'image'
+  const normalized = (name || 'image').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '') || 'image'
+  const deterministic = normalized.startsWith('pi-clipboard-')
+  const safe = deterministic ? normalized.slice(0, 13) + normalized.slice(-67) : normalized.slice(-80)
   await mkdir(dir, { recursive: true })
-  // Names already carrying the pi-clipboard- prefix are used verbatim (deterministic dest).
-  const filePath = join(dir, safe.startsWith('pi-clipboard-') ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
-  await writeFile(filePath, bytes)
+  const filePath = join(dir, deterministic ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
+  // Atomic publish (temp + rename): readers never observe a partially written file.
+  const tmpPath = `${filePath}.${randomUUID().slice(0, 8)}.tmp`
+  await writeFile(tmpPath, bytes)
+  await rename(tmpPath, filePath)
   return filePath
 }
 
@@ -432,7 +440,8 @@ export class TurnRouter {
           }
           // Deterministic dest name from the content hash: even if the in-process cache entry
           // was evicted, a later copy lands on the same path (bridge fingerprint stability).
-          const safeBase = (got.name || basename(sourcePath)).normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-60) || 'image'
+          // Total length stays ≤76 so writer-side 80-char sanitization never cuts the prefix.
+          const safeBase = (got.name || basename(sourcePath)).normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-47) || 'image'
           const destName = `pi-clipboard-${sha256.slice(0, 16)}-${safeBase}`
           const destPath = join(attachmentStoreDir, destName)
           const storedPath = existsSync(destPath) ? destPath : await this.deps.writeAttachment(got.bytes, destName, attachmentStoreDir)

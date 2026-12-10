@@ -113,9 +113,13 @@ describe('extractImagePaths', () => {
     ])
   })
 
-  it('quoted-span inner @tokens do not leak as relative attachments', async () => {
+  it('quoted-span inner @tokens do not leak as relative attachments (incl. repeated spans)', async () => {
     const { extractImageReferences } = await import('../turn-router')
     expect(extractImageReferences('@"/tmp/my @frag.png"')).toEqual({ absolute: ['/tmp/my @frag.png'], explicitRelative: [] })
+    expect(extractImageReferences('@"/tmp/my @frag.png" @"/tmp/my @frag.png"')).toEqual({
+      absolute: ['/tmp/my @frag.png'],
+      explicitRelative: [],
+    })
   })
 
   it('sniffImageMime rejects AVIF minor-version lookalikes and truncated signatures', async () => {
@@ -478,6 +482,20 @@ describe('image normalization (rev6)', () => {
     expect(a.routed && b.routed).toBe(true)
     if (!a.routed || !b.routed) throw new Error('unreachable')
     expect(a.images[0].path).toBe(b.images[0].path)
+  })
+
+  it('long-named image keeps one deterministic store path across sends', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const longName = `${'a'.repeat(70)}.png`
+    const imgPath = join(tmpDir, longName)
+    await writeFile(imgPath, pngBytes('long-name'))
+    const router = makeRouter()
+    const a = await router.trySend(sendInput({ requestId: 'req-long-a', text: `see @${imgPath}` }))
+    const b = await router.trySend(sendInput({ requestId: 'req-long-b', text: `see @${imgPath}` }))
+    expect(a.routed && b.routed).toBe(true)
+    if (!a.routed || !b.routed) throw new Error('unreachable')
+    expect(a.images[0].path).toBe(b.images[0].path)
+    expect(a.images[0].path).toContain('pi-clipboard-')
   })
 
   it('more than 4 images is rejected before sending', async () => {

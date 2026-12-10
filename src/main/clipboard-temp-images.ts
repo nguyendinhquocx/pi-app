@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { randomUUID } from 'crypto'
 
@@ -27,13 +27,18 @@ export function writeClipboardTempImage(data: Buffer, ext: string): string {
  * attachment store there (SPEC-2026-12-07 rev6: the TUI only reads refs inside its store).
  */
 export function writeRemoteAttachment(data: Uint8Array, name: string, dir?: string): string {
-  const safe = (name || 'file').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-80) || 'file'
+  const normalized = (name || 'file').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '') || 'file'
+  // Prefix check BEFORE truncation: deterministic pi-clipboard- names keep their prefix
+  // (tail-truncated to 80 chars total); other names get the random prefix after truncation.
+  const deterministic = normalized.startsWith('pi-clipboard-')
+  const safe = deterministic ? normalized.slice(0, 13) + normalized.slice(-67) : normalized.slice(-80)
   const targetDir = dir || resolveClipboardImageDir()
   if (dir) mkdirSync(dir, { recursive: true })
-  // Names already carrying the pi-clipboard- prefix are used verbatim (deterministic dest,
-  // e.g. the TUI router's content-hash names); other names keep the random prefix.
-  const filePath = join(targetDir, safe.startsWith('pi-clipboard-') ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
-  writeFileSync(filePath, data)
+  // Atomic publish via temp+rename so bridge readers never observe a partially written file.
+  const filePath = join(targetDir, deterministic ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
+  const tmpPath = `${filePath}.${randomUUID().slice(0, 8)}.tmp`
+  writeFileSync(tmpPath, data)
+  renameSync(tmpPath, filePath)
   trackClipboardTempImage(filePath)
   return filePath
 }

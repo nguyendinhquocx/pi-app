@@ -36,6 +36,21 @@ describe('foreignLiveLeaseExists', () => {
     expect(foreignLiveLeaseExists({ pathHash: 'h1', agentDir })).toBe(true)
   })
 
+  it('record for this path with a non-open lease_state fails closed', async () => {
+    await writeLease({ path_hash: 'h1', lease_state: 'bogus', pid: 999_999, process_start_utc: 'UNKNOWN' })
+    expect(foreignLiveLeaseExists({ pathHash: 'h1', agentDir })).toBe(true)
+  })
+
+  it('malformed guard record fails closed (fn never runs)', async () => {
+    const guardsDir = join(agentDir, 'session-open-leases', 'guards')
+    await mkdir(guardsDir, { recursive: true })
+    await writeFile(join(guardsDir, 'h1.lock'), JSON.stringify({ guard_id: 'x' }), 'utf8')
+    const fn = vi.fn(() => 'appended')
+    const result = withForeignLeaseGuard({ pathHash: 'h1', agentDir }, fn)
+    expect(result.ok).toBe(false)
+    expect(fn).not.toHaveBeenCalled()
+  })
+
   it('own-pid lease is not foreign', async () => {
     await writeLease({ path_hash: 'h1', lease_state: 'open', pid: process.pid, process_start_utc: 'UNKNOWN' })
     expect(foreignLiveLeaseExists({ pathHash: 'h1', agentDir })).toBe(false)
