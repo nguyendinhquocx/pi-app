@@ -127,11 +127,15 @@ export function useComposerSend(opts: {
         let optimisticToken: ReturnType<typeof appendOptimisticOutgoingMessage> = null
         let draftKey = composerDraftContextKey(store)
         rememberTransientComposerImages(draftKey, [])
+        // One stable idempotency id for every send attempt inside this user action
+        // (TUI-inject router dedupe, SPEC-2026-12-07 B3); a fresh send gets a fresh id.
+        const ipcRequestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ipc-${Date.now()}`
         const promptPayload = () => ({
           sessionId: '',
           sessionFile,
           text: promptText,
           capabilities,
+          requestId: ipcRequestId,
         })
         let promptAccepted = false
         const sendPrompt = async () => {

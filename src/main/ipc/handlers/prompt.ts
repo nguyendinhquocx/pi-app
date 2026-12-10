@@ -189,9 +189,10 @@ export function registerPromptHandlers(): void {
     try {
       await workerManager.abort(sessionFile)
     } catch (e) {
-      // No worker for session: still succeed from UI perspective (already idle).
+      // No worker bound for this session: nothing was stopped — report that truthfully
+      // (the legacy `aborted:true` here claimed a stop that never happened).
       console.warn('[IPC] prompt.abort:', e)
-      return { aborted: true, noWorker: true }
+      return { aborted: false, ignored: true, reason: 'no_worker' }
     }
     // Do not delete clipboard images on abort either — user may re-send the same chip.
     return { aborted: true }

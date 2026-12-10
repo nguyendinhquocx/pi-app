@@ -117,9 +117,9 @@ export const promptTextSchema = z.object({
   /** Session capabilities switched on in the composer; omitted = leave the worker's set unchanged. */
   capabilities: z.array(z.enum(CAPABILITY_IDS)).max(8).optional(),
   /**
-   * Idempotency id for the TUI-inject router (SPEC-2026-12-07 B1). Optional for now: the current
-   * renderer does not send one, so the host router mints a per-call id when routing to the TUI
-   * owner (dedupe then only covers the bridge-side window). T7 client wiring sends a stable id.
+   * Idempotency id for the TUI-inject router (SPEC-2026-12-07 B1/B3). The desktop composer now
+   * sends a stable per-action id; the field stays optional for schema backward compatibility
+   * (other/older callers), and the host router mints a per-call id when it is absent.
    */
   requestId: z.string().min(1).max(128).optional(),
 })

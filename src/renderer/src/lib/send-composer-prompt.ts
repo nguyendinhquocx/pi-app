@@ -19,6 +19,8 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
     sessionFile,
     text: trimmed,
     capabilities,
+    // Stable idempotency id for the TUI-inject router dedupe (SPEC-2026-12-07 B3).
+    requestId: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ipc-${Date.now()}`,
   })
   const { afterPromptSent } = await import('@renderer/lib/after-prompt-sent')
   await afterPromptSent(bind)

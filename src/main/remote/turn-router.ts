@@ -33,6 +33,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
 import type { RemoteHostPort } from './host-port'
@@ -45,6 +46,7 @@ import {
   type OwnerPromptRequest,
   type ProbeResult,
   type PromptOutcome,
+  type PromptPeek,
 } from './tui-bridge-client'
 
 /** Feature string negotiated through `host.hello` (spec B2). */
@@ -70,6 +72,8 @@ export interface BridgeClientLike {
   probeForMutation(sessionFile: string): Promise<ProbeResult>
   prompt(req: OwnerPromptRequest): Promise<PromptOutcome>
   abort(req: OwnerAbortRequest): Promise<{ accepted: true }>
+  /** Optional pre-probe dedupe peek; absent on test stubs = skip the pre-check. */
+  peekPrompt?(sessionFile: string, callerNamespace: string, requestId: string): Promise<PromptPeek | undefined>
 }
 
 export interface ImageBytes {
@@ -96,6 +100,8 @@ export interface TrySendInput {
   /** Gateway: the client declared `clientCaps:["tuiInject"]`. Desktop IPC: always true (same process). */
   clientCap: boolean
   authorize?: (req: OwnerPromptRequest) => void | Promise<void>
+  /** Project root for resolving explicit relative `@image` references (gateway passes its authorized projectId). */
+  imageBaseDir?: string
 }
 
 export type TrySendResult =
@@ -150,28 +156,75 @@ function cleanCandidate(raw: string): string {
   return value.replace(/[.,;:!?)\]}>]+$/, '')
 }
 
+export interface ImageReferences {
+  /** Absolute host paths (quoted, bare clipboard temps — incl. spaced ones). */
+  absolute: string[]
+  /** Explicit `@relative.png` attachment references (never bare prose mentions). */
+  explicitRelative: string[]
+}
+
 /**
  * Extract image file references from prompt text, in order, de-duplicated.
  * Recognizes the shapes the current clients actually emit: quoted
  * `@"C:/path with space.png"`, `@C:/path.png`, and bare clipboard temp paths
- * (`segmentsToPromptPayload` in the desktop composer). Relative prose mentions
- * (e.g. "diagram.png") are deliberately not treated as attachments.
+ * (`segmentsToPromptPayload` in the desktop composer emits those unquoted —
+ * a spaced userData dir breaks naive whitespace tokenization, so spaced
+ * `pi-clipboard-` paths get their own pass). Bare relative mentions
+ * ("diagram.png") are prose and stay text; an explicit `@relative.png` is an
+ * attachment reference the caller must resolve or definitively reject —
+ * silently forwarding it text-only would lose the image without a trace.
  */
-export function extractImagePaths(text: string): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  const push = (raw: string): void => {
+export function extractImageReferences(text: string): ImageReferences {
+  const found: Array<{ candidate: string; index: number; explicit: boolean }> = []
+  for (const match of text.matchAll(/@"([^"]+)"/g)) {
+    found.push({ candidate: match[1], index: match.index, explicit: true })
+  }
+  // Bare clipboard paths may contain spaces (userData under "John Smith"); match minimal-to-extension.
+  // Quoted spans are masked out first so a spaced quoted path plus a later clipboard path on the
+  // same line can never merge into one bogus candidate.
+  const masked = text.replace(/@"[^"]+"/g, (span) => span.replace(/[^\r\n]/g, ' '))
+  for (const match of masked.matchAll(/(?<=[\s"'(]|^)(?:[A-Za-z]:[\\/]|\\\\|\/)\S*[^\r\n]*?pi-clipboard-[^\r\n]*?\.(?:png|jpe?g|webp|gif|bmp|avif)(?![\w])/gi)) {
+    found.push({ candidate: match[0], index: match.index, explicit: false })
+  }
+  for (const match of text.matchAll(/\S+/g)) {
+    const token = match[0]
+    found.push({ candidate: token.startsWith('@') ? token.slice(1) : token, index: match.index, explicit: token.startsWith('@') })
+  }
+  found.sort((a, b) => a.index - b.index)
+  const absolute: string[] = []
+  const explicitRelative: string[] = []
+  const seenAbsolute = new Set<string>()
+  const seenRelative = new Set<string>()
+  for (const { candidate: raw, explicit } of found) {
     const candidate = cleanCandidate(raw)
-    if (!candidate || !isAbsoluteHostPath(candidate) || !isImagePath(candidate) || seen.has(candidate)) return
-    seen.add(candidate)
-    out.push(candidate)
+    if (!candidate || !isImagePath(candidate)) continue
+    if (isAbsoluteHostPath(candidate)) {
+      // Suppress fragments of an already-collected spaced path ("Smith\\pi-clipboard-x.png").
+      if (seenAbsolute.has(candidate) || absolute.some((existing) => existing.includes(candidate))) continue
+      seenAbsolute.add(candidate)
+      absolute.push(candidate)
+    } else if (explicit && !seenRelative.has(candidate)) {
+      seenRelative.add(candidate)
+      explicitRelative.push(candidate)
+    }
   }
-  for (const match of text.matchAll(/@"([^"]+)"/g)) push(match[1])
-  for (const token of text.split(/\s+/)) {
-    if (token.startsWith('@')) push(token.slice(1))
-    else push(token)
-  }
-  return out
+  return { absolute, explicitRelative }
+}
+
+export function extractImagePaths(text: string): string[] {
+  return extractImageReferences(text).absolute
+}
+
+/** Magic-byte image sniff: the declared extension alone is not proof the bytes are an image. */
+export function sniffImageMime(bytes: Uint8Array): string | undefined {
+  const ascii = (from: number, to: number): string => Buffer.from(bytes.subarray(from, to)).toString('ascii')
+  if (bytes.length >= 8 && bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 6 && (ascii(0, 4) === 'GIF8')) return 'image/gif'
+  if (bytes.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image/webp'
+  if (bytes.length >= 2 && ascii(0, 2) === 'BM') return 'image/bmp'
+  if (bytes.length >= 12 && ascii(4, 8) === 'ftyp' && ['avif', 'avis'].includes(ascii(8, 12))) return 'image/avif'
+  return undefined
 }
 
 function isInsideDir(filePath: string, dir: string): boolean {
@@ -218,6 +271,10 @@ export function resetSharedBridgeClientForTest(): void {
 
 export class TurnRouter {
   private readonly deps: TurnRouterDeps
+  /** source+sha → stored ref, so a duplicate request reuses the same store path (bridge fingerprint stability). */
+  private readonly imageDestCache = new Map<string, BridgeImageRef>()
+  /** Per-session mutation serialization: guard checks for one session never interleave. */
+  private readonly mutationLocks = new Map<string, Promise<void>>()
 
   constructor(deps: TurnRouterDeps) {
     this.deps = deps
@@ -240,28 +297,58 @@ export class TurnRouter {
 
   /**
    * Run a session mutation (`turn.rewind`, `model.set`, …) only when the
-   * session is NOT verified TUI-owned. The probe is mutation-grade and the
-   * operation is invoked synchronously in the same continuation as the final
-   * check — there is no await between check and dispatch. (An ownership flip
-   * landing after dispatch but before the port's own side effect is the
-   * documented residual: only the bridge-side fence can close it, and the
-   * port operations here are worker/file writes the lease guard re-checks.)
+   * session is NOT verified TUI-owned. Mutations for one session are
+   * serialized through a per-session lock, and the operation is invoked
+   * synchronously in the same continuation as the final probe check — no
+   * await sits between check and dispatch.
+   *
+   * Residual (stated plainly): the port operation itself is async, so a TUI
+   * taking ownership *during* the operation cannot be fenced by this guard
+   * alone. The second fence is downstream: worker-bound operations re-enter
+   * the SDK open-lease (`writer_conflict`) when the TUI owns the session,
+   * and `session.rename` surfaces the same typed conflict. The file-level
+   * `fork` read is the known theoretical residue (snapshot read while the
+   * TUI appends); it never writes the owned transcript.
    */
   async runMutation<T>(sessionFile: string, op: () => Promise<T>): Promise<T> {
     if (!this.enabled()) return op()
-    const probe = await this.bridge().probeForMutation(sessionFile)
-    if (probe.state === 'verified-owner') {
-      throw new BridgeClientError(
-        'not_supported',
-        `session is owned by the Li TUI${probe.sessionId ? ` (${probe.sessionId})` : ''}; mutation is not supported while TUI-owned`,
-      )
-    }
-    return op()
+    return this.withMutationLock(sessionFile, async () => {
+      const probe = await this.bridge().probeForMutation(sessionFile)
+      if (probe.state === 'verified-owner') {
+        throw new BridgeClientError(
+          'not_supported',
+          `session is owned by the Li TUI${probe.sessionId ? ` (${probe.sessionId})` : ''}; mutation is not supported while TUI-owned`,
+        )
+      }
+      return op()
+    })
+  }
+
+  private withMutationLock<T>(sessionFile: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.mutationLocks.get(sessionFile) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolveRelease) => { release = resolveRelease })
+    const chained = previous.then(() => current)
+    this.mutationLocks.set(sessionFile, chained)
+    return previous.then(fn).finally(() => {
+      release()
+      if (this.mutationLocks.get(sessionFile) === chained) this.mutationLocks.delete(sessionFile)
+    })
   }
 
   /** Copy every referenced image into the advertised store and build bridge refs. */
-  async normalizeImages(text: string, attachmentStoreDir: string | undefined): Promise<BridgeImageRef[]> {
-    const paths = extractImagePaths(text)
+  async normalizeImages(text: string, attachmentStoreDir: string | undefined, imageBaseDir?: string): Promise<BridgeImageRef[]> {
+    const refs = extractImageReferences(text)
+    const paths: string[] = [...refs.absolute]
+    if (refs.explicitRelative.length > 0) {
+      if (!imageBaseDir) {
+        throw new BridgeClientError(
+          'invalid_request',
+          `relative image attachment cannot be resolved on a TUI-owned session: ${refs.explicitRelative.join(', ')}`,
+        )
+      }
+      for (const rel of refs.explicitRelative) paths.push(resolve(imageBaseDir, rel))
+    }
     if (paths.length === 0) return []
     if (paths.length > MAX_TURN_IMAGES) {
       throw new BridgeClientError('invalid_request', `too many images in one turn (${paths.length} > ${MAX_TURN_IMAGES})`)
@@ -269,7 +356,7 @@ export class TurnRouter {
     if (!attachmentStoreDir) {
       throw new BridgeClientError('invalid_request', 'owner bridge did not advertise an attachment store')
     }
-    const refs: BridgeImageRef[] = []
+    const out: BridgeImageRef[] = []
     for (const sourcePath of paths) {
       const got = await this.deps.readImageBytes(sourcePath)
       if (!got || got.bytes.length === 0) {
@@ -278,17 +365,30 @@ export class TurnRouter {
       if (got.bytes.length > MAX_TURN_IMAGE_BYTES) {
         throw new BridgeClientError('invalid_request', `image attachment exceeds ${MAX_TURN_IMAGE_BYTES} bytes: ${sourcePath}`)
       }
-      const mime = guessImageMime(got.name || sourcePath) ?? guessImageMime(sourcePath) ?? got.mime
-      if (!mime || !mime.startsWith('image/')) {
-        throw new BridgeClientError('invalid_request', `attachment is not an image: ${sourcePath}`)
+      const declared = guessImageMime(got.name || sourcePath) ?? guessImageMime(sourcePath) ?? got.mime
+      const sniffed = sniffImageMime(got.bytes)
+      if (!sniffed || (declared && sniffed !== declared)) {
+        throw new BridgeClientError('invalid_request', `attachment bytes are not a valid image (signature mismatch): ${sourcePath}`)
       }
       const sha256 = createHash('sha256').update(got.bytes).digest('hex')
+      const cacheKey = `${attachmentStoreDir}|${resolve(sourcePath)}|${sha256}`
+      const cached = this.imageDestCache.get(cacheKey)
+      if (cached && existsSync(cached.path)) {
+        out.push(cached)
+        continue
+      }
       const storedPath = isInsideDir(sourcePath, attachmentStoreDir)
         ? resolve(sourcePath)
         : await this.deps.writeAttachment(got.bytes, got.name || basename(sourcePath), attachmentStoreDir)
-      refs.push({ path: storedPath, sha256, mime, size: got.bytes.length })
+      const ref: BridgeImageRef = { path: storedPath, sha256, mime: sniffed, size: got.bytes.length }
+      this.imageDestCache.set(cacheKey, ref)
+      if (this.imageDestCache.size > 64) {
+        const oldest = this.imageDestCache.keys().next().value as string
+        this.imageDestCache.delete(oldest)
+      }
+      out.push(ref)
     }
-    return refs
+    return out
   }
 
   /**
@@ -301,9 +401,21 @@ export class TurnRouter {
     if (!this.enabled() || !input.clientCap) return { routed: false }
     // Real authorization first — before probing, before any dedupe lookup.
     if (input.authorize) await input.authorize(preliminaryPromptReq(input))
+    const namespace = input.callerNamespace ?? 'host'
+    // A request id we already SENT must never fall back to the worker path, even if the
+    // bridge has since vanished (probe would say absent): the TUI may have committed it.
+    const prior = await this.bridge().peekPrompt?.(input.sessionFile, namespace, input.requestId).catch(() => undefined)
+    if (prior) {
+      if (prior.state === 'unknown') {
+        throw new BridgeClientError('unknown_state', 'request outcome is unknown (already sent once); not resending')
+      }
+      if (prior.state === 'admitted') return { routed: true, outcome: prior.outcome, images: [] }
+      if (prior.state === 'failed') throw new BridgeClientError(prior.code, prior.message)
+      // in-flight: fall through — bridge.prompt settle-waits on the first call's outcome.
+    }
     const probe = await this.bridge().probeForMutation(input.sessionFile)
     if (probe.state !== 'verified-owner') return { routed: false }
-    const images = await this.normalizeImages(input.text, probe.attachmentStoreDir)
+    const images = await this.normalizeImages(input.text, probe.attachmentStoreDir, input.imageBaseDir)
     const req: OwnerPromptRequest = {
       sessionFile: input.sessionFile,
       requestId: input.requestId,

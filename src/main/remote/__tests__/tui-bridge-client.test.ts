@@ -500,14 +500,14 @@ describe('owner.prompt dedupe state machine', () => {
     client.close()
   })
 
-  it('in-flight duplicate resolves pending without a second wire send', async () => {
+  it('in-flight duplicate waits for the first outcome instead of reporting pending success', async () => {
     await writeDiscovery()
     bridge.promptDelayMs = 250
     const client = makeClient({ ackDeadlineMs: 1000 })
     const first = client.prompt(promptReq())
     await waitFor(() => bridge.prompts.length === 1)
     const dup = await client.prompt(promptReq())
-    expect(dup).toEqual({ kind: 'pending', requestId: 'req-1' })
+    expect(dup).toEqual({ kind: 'admitted', requestId: 'req-1', admissionState: 'scheduled', duplicate: true })
     expect(await first).toMatchObject({ kind: 'admitted', admissionState: 'scheduled' })
     expect(bridge.prompts).toHaveLength(1)
     client.close()

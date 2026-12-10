@@ -250,7 +250,7 @@ describeSdk('SDK interop: BridgeClient vs real OwnerBridgeServer child (linked d
   })
 
   it('owner.prompt with store image refs: real bridge verifies sha/size and delivers ImageContent', async () => {
-    const bytes = Buffer.from('interop-png-bytes')
+    const bytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('interop-png-bytes')])
     const imagePath = join(storeDir, 'shot.png')
     await writeFile(imagePath, bytes)
     const outcome = await client.prompt({

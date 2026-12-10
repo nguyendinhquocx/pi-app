@@ -27,6 +27,10 @@ import { FakeBridge } from '../testing/fake-bridge'
  */
 
 let tmpDir: string
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const JPEG_SIG = Buffer.from([0xff, 0xd8, 0xff, 0xe0])
+const pngBytes = (label: string): Buffer => Buffer.concat([PNG_SIG, Buffer.from(label)])
+const jpegBytes = (label: string): Buffer => Buffer.concat([JPEG_SIG, Buffer.from(label)])
 let bridgeDir: string
 let storeDir: string
 let sessionFile: string
@@ -95,8 +99,8 @@ describe('extractImagePaths', () => {
       'a line-ref @C:/shots/c.png:3-9 is still the image file',
     ].join('\n')
     expect(extractImagePaths(text)).toEqual([
-      'D:/my pics/b.jpg',
       'C:/shots/a.png',
+      'D:/my pics/b.jpg',
       'C:\\Users\\x\\clipboard-images\\pi-clipboard-ab12-shot.webp',
       'C:/shots/c.png:3-9'.replace(/:\d+-\d+$/, ''),
     ])
@@ -174,10 +178,47 @@ describe('routing decisions', () => {
     expect(bridge.prompts).toHaveLength(1)
   })
 
+  it('unknown retry after the bridge vanished still refuses legacy fallback (peek before probe)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    bridge.dropSocketOnPrompt = true
+    const router = makeRouter()
+    await expect(router.trySend(sendInput())).rejects.toMatchObject({ code: 'unknown_state' })
+    await bridge.removeDiscovery(bridgeDir, pathHash)
+    // Probe would now say absent → routed:false → legacy. The peek must stop that: the
+    // first attempt may already have committed in the TUI, so unknown stays terminal.
+    await expect(router.trySend(sendInput())).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
+  it('admitted replay after the bridge vanished returns the cached outcome without probing', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    const first = await router.trySend(sendInput())
+    expect(first.routed).toBe(true)
+    await bridge.removeDiscovery(bridgeDir, pathHash)
+    const second = await router.trySend(sendInput())
+    expect(second.routed).toBe(true)
+    if (!second.routed) throw new Error('unreachable')
+    expect(second.outcome).toMatchObject({ kind: 'admitted', admissionState: 'scheduled', duplicate: true })
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
+  it('concurrent duplicate waits for the first admission instead of reporting pending success', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    bridge.promptDelayMs = 250
+    const router = makeRouter()
+    const [a, b] = await Promise.all([router.trySend(sendInput()), router.trySend(sendInput())])
+    expect(a.routed && b.routed).toBe(true)
+    if (!a.routed || !b.routed) throw new Error('unreachable')
+    expect([a.outcome, b.outcome].filter((o) => o.kind === 'admitted')).toHaveLength(2)
+    expect([a.outcome, b.outcome].filter((o) => 'duplicate' in o && o.duplicate)).toHaveLength(1)
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
   it('ownership vanishing mid-operation (between router probe and bridge send) → not routed, nothing sent', async () => {
     await bridge.writeDiscovery(bridgeDir, pathHash)
     const imgPath = join(tmpDir, 'shot.png')
-    await writeFile(imgPath, Buffer.from('png-bytes'))
+    await writeFile(imgPath, pngBytes('png-bytes'))
     // Reading the image (after the router's probe, before bridge.prompt) drops the discovery:
     // the bridge then probes as absent inside prompt() — a never-sent outcome, safe to fall back.
     const router = makeRouter({
@@ -244,10 +285,10 @@ describe('image normalization (rev6)', () => {
   it('copies referenced files into the advertised store and forwards sha/size/mime refs; text unchanged', async () => {
     await bridge.writeDiscovery(bridgeDir, pathHash)
     const desktopImg = join(tmpDir, 'desktop shot.png')
-    const desktopBytes = Buffer.from('desktop-png-bytes')
+    const desktopBytes = pngBytes('desktop-png-bytes')
     await writeFile(desktopImg, desktopBytes)
     const uploadPath = join(tmpDir, 'clipboard-images', 'pi-clipboard-ab12-upload.jpg')
-    const uploadBytes = Buffer.from('jpeg-bytes')
+    const uploadBytes = jpegBytes('jpeg-bytes')
     await mkdir(join(tmpDir, 'clipboard-images'), { recursive: true })
     await writeFile(uploadPath, uploadBytes)
     const text = `compare @"${desktopImg}" with ${uploadPath} please`
@@ -294,12 +335,55 @@ describe('image normalization (rev6)', () => {
     expect(bridge.prompts).toHaveLength(0)
   })
 
+  it('bare clipboard path containing spaces is recognized and normalized', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const spacedDir = join(tmpDir, 'John Smith', 'clipboard-images')
+    await mkdir(spacedDir, { recursive: true })
+    const spacedPath = join(spacedDir, 'pi-clipboard-ab12-shot.png')
+    await writeFile(spacedPath, pngBytes('spaced-png'))
+    const text = `see ${spacedPath.split('/').join('\\')} please`
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ text }))
+    expect(result.routed).toBe(true)
+    if (!result.routed) throw new Error('unreachable')
+    expect(result.images).toHaveLength(1)
+    expect(result.images[0].path.startsWith(storeDir)).toBe(true)
+  })
+
+  it('explicit relative @image without a base dir is a definitive reject, never a blind send', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ text: 'look @images/photo.png' }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('explicit relative @image resolves against the provided base dir', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    await mkdir(join(tmpDir, 'images'), { recursive: true })
+    await writeFile(join(tmpDir, 'images', 'photo.png'), pngBytes('rel-photo'))
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ text: 'look @images/photo.png', imageBaseDir: tmpDir }))
+    expect(result.routed).toBe(true)
+    if (!result.routed) throw new Error('unreachable')
+    expect(result.images).toHaveLength(1)
+    expect(result.images[0].mime).toBe('image/png')
+  })
+
+  it('non-image bytes behind an image extension are rejected by signature sniffing', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const fake = join(tmpDir, 'fake.png')
+    await writeFile(fake, Buffer.from('this is definitely not a png'))
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ text: `see @${fake}` }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
   it('more than 4 images is rejected before sending', async () => {
     await bridge.writeDiscovery(bridgeDir, pathHash)
     const paths: string[] = []
     for (let i = 0; i < 5; i += 1) {
       const p = join(tmpDir, `img-${i}.png`)
-      await writeFile(p, Buffer.from(`b${i}`))
+      await writeFile(p, pngBytes(`b${i}`))
       paths.push(p)
     }
     const router = makeRouter()

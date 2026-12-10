@@ -164,7 +164,8 @@ describe('turn.send routing', () => {
     await startGateway(true)
     await publishBridge()
     const c = await pairNew()
-    const up = await c.call('attachment.upload', { name: 'shot.png', mime: 'image/png', data: Buffer.from('png-bytes').toString('base64') })
+    const pngUpload = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('png-bytes')])
+    const up = await c.call('attachment.upload', { name: 'shot.png', mime: 'image/png', data: pngUpload.toString('base64') })
     const r = await c.call('turn.send', {
       sessionKey: session, text: `look ${up.path}`, mode: 'prompt', clientMessageId: 'm_img00001', clientCaps: ['tuiInject'],
     } as never)
@@ -173,7 +174,7 @@ describe('turn.send routing', () => {
     const images = bridge.prompts[0].images as Array<{ path: string; sha256: string; mime: string; size: number }>
     expect(images).toHaveLength(1)
     expect(images[0].path.startsWith(bridge.attachmentStoreDir!)).toBe(true)
-    expect(images[0]).toMatchObject({ mime: 'image/png', size: 9 })
+    expect(images[0]).toMatchObject({ mime: 'image/png', size: pngUpload.length })
     expect(images[0].sha256).toMatch(/^[a-f0-9]{64}$/)
     expect(host.calls.bridgeAttachments).toEqual([images[0].path])
     expect(host.calls.sent).toHaveLength(0)

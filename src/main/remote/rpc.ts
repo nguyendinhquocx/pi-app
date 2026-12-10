@@ -123,6 +123,7 @@ export class RemoteRpc {
               text: p.text,
               callerNamespace: `gateway:${caller.deviceId}`,
               clientCap: true,
+              imageBaseDir: auth.projectId,
               authorize: async () => { await hub.authorize(p.sessionKey) },
             })
           } catch (err) {

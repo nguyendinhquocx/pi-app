@@ -135,6 +135,16 @@ export type PromptOutcome =
   | { kind: 'aborted-before-start'; requestId: string; duplicate?: boolean }
   | { kind: 'pending'; requestId: string }
 
+/**
+ * Non-sending dedupe peek (see {@link BridgeClient.peekPrompt}): what the host
+ * already knows about one request id, without touching the wire.
+ */
+export type PromptPeek =
+  | { state: 'in-flight' }
+  | { state: 'admitted'; outcome: Extract<PromptOutcome, { kind: 'admitted' } | { kind: 'aborted-before-start' }> }
+  | { state: 'failed'; code: string; message: string }
+  | { state: 'unknown' }
+
 export interface OwnerAbortRequest {
   sessionFile: string
   requestId?: string
@@ -516,6 +526,44 @@ export class BridgeClient {
   }
 
   /**
+   * Peek the dedupe cache for one request WITHOUT sending. CONTRACT: the caller
+   * must have authorized already (the Turn Router does, via its per-call
+   * authorize callback) — this lookup deliberately sits before any probe, so
+   * the router can refuse the legacy fallback for a request that was already
+   * sent (unknown/admitted/failed) even when the bridge has since vanished.
+   * Returns undefined when nothing is known (never sent, or retention expired).
+   */
+  async peekPrompt(sessionFile: string, callerNamespace: string, requestId: string): Promise<PromptPeek | undefined> {
+    if (this.closed) return undefined
+    let pathHash: string
+    try {
+      pathHash = await this.canonicalizePathHash(sessionFile)
+    } catch {
+      return undefined
+    }
+    this.pruneDedupe()
+    const entry = this.dedupe.get(`${pathHash}\0${callerNamespace}\0${requestId}`)
+    if (!entry) return undefined
+    switch (entry.state) {
+      case 'in-flight': return { state: 'in-flight' }
+      case 'admitted': return { state: 'admitted', outcome: { ...entry.outcome, duplicate: true } }
+      case 'failed': return { state: 'failed', code: entry.code, message: entry.message }
+      case 'unknown': return { state: 'unknown' }
+    }
+  }
+
+  /** Poll one dedupe entry until it leaves in-flight (or the settle budget runs out). */
+  private async waitForDedupeSettle(key: string): Promise<DedupeEntry | undefined> {
+    const deadline = Date.now() + this.ackDeadlineMs + this.probeDeadlineMs
+    for (;;) {
+      const current = this.dedupe.get(key)
+      if (!current || current.state !== 'in-flight') return current
+      if (Date.now() >= deadline) return current
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  }
+
+  /**
    * Send `owner.prompt` through the verified bridge connection, applying the
    * spec dedupe state machine. Authorization runs first; only then is the
    * dedupe cache consulted.
@@ -544,12 +592,20 @@ export class BridgeClient {
     const key = `${pathHash}\0${namespace}\0${req.requestId}`
     const fingerprint = computePromptFingerprint(req)
     this.pruneDedupe()
-    const prior = this.dedupe.get(key)
+    let prior = this.dedupe.get(key)
+    if (prior && prior.fingerprint !== fingerprint) {
+      throw new BridgeClientError('invalid_request', 'requestId reused with a different payload fingerprint')
+    }
+    if (prior?.state === 'in-flight') {
+      // Identical request already in flight: wait for ITS outcome instead of reporting a
+      // premature success (legacy gateway dedupe awaits the first call the same way). The
+      // wait is bounded; past it the outcome is genuinely not knowable yet → unknown_state.
+      prior = await this.waitForDedupeSettle(key)
+    }
     if (prior) {
-      if (prior.fingerprint !== fingerprint) {
-        throw new BridgeClientError('invalid_request', 'requestId reused with a different payload fingerprint')
+      if (prior.state === 'in-flight') {
+        throw new BridgeClientError('unknown_state', 'duplicate request still in flight; outcome not yet knowable, not resending')
       }
-      if (prior.state === 'in-flight') return { kind: 'pending', requestId: req.requestId }
       if (prior.state === 'admitted') return { ...prior.outcome, duplicate: true }
       if (prior.state === 'failed') throw new BridgeClientError(prior.code, prior.message)
       throw new BridgeClientError('unknown_state', 'request outcome is unknown; not resending')

@@ -144,6 +144,14 @@ describe('desktop IPC abort routing', () => {
     expect(mocks.abort).toHaveBeenCalledWith(SESSION)
   })
 
+  it('no worker bound → truthful aborted:false with reason, never a fake stop', async () => {
+    mocks.tryAbort.mockResolvedValue({ routed: false })
+    mocks.abort.mockRejectedValue(new Error('no live worker'))
+    const handler = mocks.handlers.get('ipc:prompt.abort')!
+    const result = await handler({ sessionFile: SESSION })
+    expect(result).toEqual({ aborted: false, ignored: true, reason: 'no_worker' })
+  })
+
   it('missing sessionFile → legacy session_required (router not consulted)', async () => {
     const handler = mocks.handlers.get('ipc:prompt.abort')!
     const result = await handler({})
