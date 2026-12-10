@@ -31,7 +31,10 @@ export function writeRemoteAttachment(data: Uint8Array, name: string, dir?: stri
   // Prefix check BEFORE truncation: deterministic pi-clipboard- names keep their prefix
   // (tail-truncated to 80 chars total); other names get the random prefix after truncation.
   const deterministic = normalized.startsWith('pi-clipboard-')
-  const safe = deterministic ? normalized.slice(0, 13) + normalized.slice(-67) : normalized.slice(-80)
+  // Cap at 80 chars preserving the deterministic prefix; short names pass through unchanged.
+  const safe = deterministic
+    ? (normalized.length <= 80 ? normalized : normalized.slice(0, 13) + normalized.slice(-67))
+    : normalized.slice(-80)
   const targetDir = dir || resolveClipboardImageDir()
   if (dir) mkdirSync(dir, { recursive: true })
   // Atomic publish via temp+rename so bridge readers never observe a partially written file.

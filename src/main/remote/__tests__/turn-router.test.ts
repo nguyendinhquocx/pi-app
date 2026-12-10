@@ -122,6 +122,14 @@ describe('extractImagePaths', () => {
     })
   })
 
+  it('repeated relative quoted spans do not leak inner tokens', async () => {
+    const { extractImageReferences } = await import('../turn-router')
+    expect(extractImageReferences('@"my @frag.png" @"my @frag.png"')).toEqual({
+      absolute: [],
+      explicitRelative: ['my @frag.png'],
+    })
+  })
+
   it('sniffImageMime rejects AVIF minor-version lookalikes and truncated signatures', async () => {
     const { sniffImageMime } = await import('../turn-router')
     const size = Buffer.alloc(4); size.writeUInt32BE(20, 0)

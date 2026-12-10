@@ -240,6 +240,9 @@ export function extractImageReferences(text: string): ImageReferences {
       seenRelative.add(candidate)
       explicitRelative.push(candidate)
       if (spanEnd !== undefined) acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
+    } else if (explicit && spanEnd !== undefined) {
+      // Repeated relative span: record it too, or its inner tokens leak as fragments.
+      acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
     }
   }
   return { absolute, explicitRelative }
@@ -300,7 +303,10 @@ export async function readImageFileBytes(path: string): Promise<ImageBytes | nul
 export async function writeAttachmentFile(bytes: Uint8Array, name: string, dir: string): Promise<string> {
   const normalized = (name || 'image').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '') || 'image'
   const deterministic = normalized.startsWith('pi-clipboard-')
-  const safe = deterministic ? normalized.slice(0, 13) + normalized.slice(-67) : normalized.slice(-80)
+  // Cap at 80 chars preserving the deterministic prefix; short names pass through unchanged.
+  const safe = deterministic
+    ? (normalized.length <= 80 ? normalized : normalized.slice(0, 13) + normalized.slice(-67))
+    : normalized.slice(-80)
   await mkdir(dir, { recursive: true })
   const filePath = join(dir, deterministic ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
   // Atomic publish (temp + rename): readers never observe a partially written file.

@@ -71,6 +71,28 @@ export function leaseHolderAlive(pid: number, startUtc: string): boolean {
   return true
 }
 
+/**
+ * Schema validation mirroring SDK `parseLeaseRecord` (session-open-lease.ts):
+ * a record failing ANY check is malformed — counted before path filtering by
+ * the SDK, so here it fails closed regardless of which transcript it names.
+ */
+function isValidLeaseRecordShape(rec: unknown): boolean {
+  if (!rec || typeof rec !== 'object') return false
+  const r = rec as Record<string, unknown>
+  const isStr = (v: unknown): boolean => typeof v === 'string'
+  if (!isStr(r.lease_id) || !isStr(r.session_id) || !isStr(r.path_hash) || !isStr(r.runtime) || !isStr(r.build_hash) || !isStr(r.opened_at)) return false
+  if (!/^[a-f0-9]{64}$/.test(r.path_hash as string)) return false
+  if (typeof r.pid !== 'number' || !Number.isInteger(r.pid) || r.pid <= 0) return false
+  if (typeof r.process_start_utc !== 'string') return false
+  const start = r.process_start_utc
+  if (start !== 'UNKNOWN' && !isValidIsoIdentity(start) && !/^linux-v1:[^:\s]+:\d+$/.test(start)) return false
+  if (r.lease_state !== 'open') return false
+  if (r.owner_epoch !== undefined && (typeof r.owner_epoch !== 'number' || !Number.isInteger(r.owner_epoch) || r.owner_epoch < 1)) return false
+  if (r.owner_kind !== undefined && r.owner_kind !== 'tui' && r.owner_kind !== 'lix-worker' && r.owner_kind !== 'protocol-test') return false
+  if (r.writer_state !== undefined && r.writer_state !== 'idle' && r.writer_state !== 'running' && r.writer_state !== 'handoff-pending') return false
+  return true
+}
+
 export interface ForeignLeaseCheckInput {
   /** Canonical transcript path hash (SDK `canonicalTranscriptIdentity(file).pathHash`). */
   pathHash: string
@@ -96,10 +118,10 @@ export function foreignLiveLeaseExists(input: ForeignLeaseCheckInput): boolean {
       } catch {
         return true
       }
+      // Malformed/schema-invalid records fail closed BEFORE path filtering (SDK stance):
+      // a record we cannot prove belongs to another transcript must refuse the write.
+      if (!isValidLeaseRecordShape(record)) return true
       if (record?.path_hash !== input.pathHash) continue
-      // A record FOR THIS transcript with any state other than 'open' is malformed
-      // (the SDK parser rejects it) — fail closed instead of treating it as unowned.
-      if (record?.lease_state !== 'open') return true
       // Malformed pid (wrong type/value) fails closed — never coerced into an own-lease match.
       if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) return true
       if (record.pid === process.pid) continue
