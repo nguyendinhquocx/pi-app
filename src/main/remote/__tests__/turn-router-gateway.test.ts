@@ -315,6 +315,18 @@ describe('capability-gated ack dispositions (T5)', () => {
     expect(host.calls.sent).toHaveLength(0)
   })
 
+  it('bridge admissionState aborted_before_start → disposition aborted_before_start surfaced to capped client', async () => {
+    await startGateway(true)
+    await publishBridge()
+    bridge.promptAdmissionState = 'aborted_before_start'
+    const c = await pairNew()
+    const r = await c.call('turn.send', {
+      sessionKey: session, text: 'aborted in preflight', mode: 'prompt', clientMessageId: 'm_aborted001', clientCaps: ['tuiInject'],
+    } as never)
+    expect(r).toMatchObject({ accepted: true, tuiOwned: true, disposition: 'aborted_before_start' })
+    expect(host.calls.sent).toHaveLength(0)
+  })
+
   it('bridge busy error → error code busy, worker untouched (no silent fallback)', async () => {
     await startGateway(true)
     await publishBridge()
