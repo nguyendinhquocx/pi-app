@@ -15,7 +15,7 @@
  *   `{type:"auth_result", success, sessionId?, ownerEpoch?, error?}`.
  * - Requests: `{type:"owner.prompt", id, mode, text, source:"remote-inject",
  *   binding:{sessionId, pathHash, leaseId, ownerEpoch, generation}, images?}`
- *   and `{type:"owner.abort", id, binding}`.
+ *   and `{type:"owner.abort", id, source:"remote-inject", binding}`.
  * - Responses: `{type:"response", id, method, success, data?, error?{code,message}}`
  *   matching the real bridge `writeResponse` envelope.
  *
@@ -121,16 +121,25 @@ export interface OwnerPromptRequest {
   images?: BridgeImageRef[]
   /** Dedupe namespace (spec B3 key); defaults to `'host'`. */
   callerNamespace?: string
+  /**
+   * Per-call authorization, run AFTER the constructor-level callback and still
+   * BEFORE any dedupe-cache lookup (spec B3). The Turn Router uses this to wire
+   * the real hub/IPC authorization for the concrete caller of this one call —
+   * a constructor-level callback cannot know which caller is asking.
+   */
+  authorize?: (req: OwnerPromptRequest) => void | Promise<void>
 }
 
 export type PromptOutcome =
-  | { kind: 'admitted'; requestId: string; admissionState: string; pendingWork?: Record<string, number | boolean> }
-  | { kind: 'aborted-before-start'; requestId: string }
+  | { kind: 'admitted'; requestId: string; admissionState: string; pendingWork?: Record<string, number | boolean>; duplicate?: boolean }
+  | { kind: 'aborted-before-start'; requestId: string; duplicate?: boolean }
   | { kind: 'pending'; requestId: string }
 
 export interface OwnerAbortRequest {
   sessionFile: string
   requestId?: string
+  /** Per-call authorization, run before the wire send (see OwnerPromptRequest.authorize). */
+  authorize?: (req: OwnerAbortRequest) => void | Promise<void>
 }
 
 export interface OwnerAbortOutcome {
@@ -322,7 +331,9 @@ export function normalizeWindowsProcessStartUtc(raw: string | null | undefined):
 function isValidProcessStartParts(year: number, month: number, day: number, hour: number, minute: number, second: number): boolean {
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false
   const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
-  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 30, 31, 30, 31][month - 1]!
+  // 12 entries, mirroring the SDK table exactly (a dropped December entry once made every
+  // December identity normalize to UNKNOWN and the probe fail closed — caught by interop test).
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!
   return day >= 1 && day <= daysInMonth
 }
 
@@ -495,6 +506,16 @@ export class BridgeClient {
   }
 
   /**
+   * Mutation-grade probe: never settles for the advisory TTL-cached connection —
+   * the live process identity is revalidated before the caller acts (spec B0:
+   * TTL + revalidate tại mutation). The Turn Router's mutation matrix and its
+   * pre-forward ownership check both use this, never the advisory probe.
+   */
+  probeForMutation(sessionFile: string): Promise<ProbeResult> {
+    return this.ensureVerified(sessionFile, { mutation: true })
+  }
+
+  /**
    * Send `owner.prompt` through the verified bridge connection, applying the
    * spec dedupe state machine. Authorization runs first; only then is the
    * dedupe cache consulted.
@@ -508,6 +529,7 @@ export class BridgeClient {
     }
     // 1) Authorization BEFORE any dedupe-cache lookup (spec B3).
     await this.authorizePrompt?.(req)
+    await req.authorize?.(req)
 
     // One absolute probe deadline covers canonicalization + probe (identity,
     // connect, auth, status) — the 2s budget is never restarted mid-flight.
@@ -528,7 +550,7 @@ export class BridgeClient {
         throw new BridgeClientError('invalid_request', 'requestId reused with a different payload fingerprint')
       }
       if (prior.state === 'in-flight') return { kind: 'pending', requestId: req.requestId }
-      if (prior.state === 'admitted') return { ...prior.outcome }
+      if (prior.state === 'admitted') return { ...prior.outcome, duplicate: true }
       if (prior.state === 'failed') throw new BridgeClientError(prior.code, prior.message)
       throw new BridgeClientError('unknown_state', 'request outcome is unknown; not resending')
     }
@@ -644,6 +666,7 @@ export class BridgeClient {
   /** Send `owner.abort` (signal-accepted semantics, spec A1). Never returns a fake accepted. */
   async abort(req: OwnerAbortRequest): Promise<OwnerAbortOutcome> {
     await this.authorizeAbort?.(req)
+    await req.authorize?.(req)
     const deadlineAt = Date.now() + this.probeDeadlineMs
     let pathHash: string
     try {
@@ -665,6 +688,10 @@ export class BridgeClient {
     const payload = {
       type: 'owner.abort' as const,
       id: req.requestId && req.requestId.length > 0 ? `abort:${req.requestId}` : `abort-${randomUUID()}`,
+      // The landed SDK bridge requires source:'remote-inject' on owner.abort too
+      // (owner-bridge-server.ts #handleOwnerAbort) — omitting it is invalid_request
+      // against the real bridge, verified by the SDK interop test.
+      source: 'remote-inject' as const,
       binding: { ...conn.binding },
     }
     let frame: BridgeResponseFrame

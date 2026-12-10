@@ -23,10 +23,14 @@ export function writeClipboardTempImage(data: Buffer, ext: string): string {
 /**
  * Attachment from a phone: keeps a readable original name after the `pi-clipboard-<id>` prefix so
  * the agent (and the desktop chip) can tell files apart; same dir, TTL and cleanup as clipboard images.
+ * `dir` overrides the clipboard dir — the TUI-owner-bridge router passes the bridge-advertised
+ * attachment store there (SPEC-2026-12-07 rev6: the TUI only reads refs inside its store).
  */
-export function writeRemoteAttachment(data: Uint8Array, name: string): string {
+export function writeRemoteAttachment(data: Uint8Array, name: string, dir?: string): string {
   const safe = (name || 'file').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-80) || 'file'
-  const filePath = join(resolveClipboardImageDir(), `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
+  const targetDir = dir || resolveClipboardImageDir()
+  if (dir) mkdirSync(dir, { recursive: true })
+  const filePath = join(targetDir, `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
   writeFileSync(filePath, data)
   trackClipboardTempImage(filePath)
   return filePath

@@ -18,6 +18,24 @@ export const ERROR_CODES = [
   'writer_conflict',
   /** Strict lease registry unavailable: ownership cannot be proven, writes are refused. */
   'owner_unavailable',
+  /**
+   * TUI-inject bridge outcomes (SPEC-2026-12-07 B3/D). Only ever sent to a
+   * client that declared the `tuiInject` cap after `host.hello` advertised
+   * it — an old client never triggers a forward, so its frame schema (which
+   * lacks these codes) never has to parse one.
+   */
+  'invalid_request',
+  'unknown_state',
+  'slash_not_supported',
+  'generation_stale',
+  'not_owner',
+  'handoff_pending',
+  'locked',
+  'compaction_rejected',
+  'protocol_mismatch',
+  'rate_limited',
+  'aborted_before_start',
+  'reentrant_not_supported',
 ] as const
 export type ErrorCode = (typeof ERROR_CODES)[number]
 

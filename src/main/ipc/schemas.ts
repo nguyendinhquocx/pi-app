@@ -116,6 +116,12 @@ export const promptTextSchema = z.object({
   sessionFile: z.string().optional(),
   /** Session capabilities switched on in the composer; omitted = leave the worker's set unchanged. */
   capabilities: z.array(z.enum(CAPABILITY_IDS)).max(8).optional(),
+  /**
+   * Idempotency id for the TUI-inject router (SPEC-2026-12-07 B1). Optional for now: the current
+   * renderer does not send one, so the host router mints a per-call id when routing to the TUI
+   * owner (dedupe then only covers the bridge-side window). T7 client wiring sends a stable id.
+   */
+  requestId: z.string().min(1).max(128).optional(),
 })
 
 const CLIPBOARD_IMAGE_MAX_BYTES = 8 * 1024 * 1024

@@ -13,6 +13,7 @@ import {
 import { execFileSync } from 'child_process'
 import { summarizeAppMemory } from '../../app-memory'
 import { peekBrowserHost } from '../../browser/browser-host'
+import { getDesktopTurnRouter } from '../../remote/desktop-turn-router'
 let sleepBlocker: number | null = null
 
 export function registerDesktopChromeHandlers(): void {
@@ -46,6 +47,11 @@ export function registerDesktopChromeHandlers(): void {
   registerHandler('ipc:desktop.killWorker', async (req) => {
     const file = String(req.sessionFile || '')
     if (!file) return { ok: false }
+    // A TUI-owned session has no worker to kill — say so plainly instead of aborting nothing.
+    const router = getDesktopTurnRouter()
+    if (router.enabled() && (await router.isTuiOwned(file))) {
+      return { ok: false, error: 'session is owned by the Li TUI; no worker to kill' }
+    }
     await workerManager.abort(file)
     return { ok: true }
   })

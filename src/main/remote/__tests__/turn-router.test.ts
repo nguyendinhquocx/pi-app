@@ -1,0 +1,352 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  BridgeClient,
+  BridgeClientError,
+  canonicalTranscriptPathHash,
+  type ProcessIdentityProvider,
+} from '../tui-bridge-client'
+import {
+  extractImagePaths,
+  readImageFileBytes,
+  TurnRouter,
+  writeAttachmentFile,
+  type TrySendInput,
+} from '../turn-router'
+import { FakeBridge } from '../testing/fake-bridge'
+
+/**
+ * T4 router suite: real BridgeClient against a loopback fake v2 bridge (real
+ * sockets + discovery files), router in front. Covers routing decisions,
+ * authorize-before-dedupe end-to-end, unknown-is-terminal, image
+ * normalization into the advertised store, and the mutation guard.
+ */
+
+let tmpDir: string
+let bridgeDir: string
+let storeDir: string
+let sessionFile: string
+let pathHash: string
+let bridge: FakeBridge
+let client: BridgeClient
+let flagOn: boolean
+const identities = new Map<number, string | null>()
+
+const provider: ProcessIdentityProvider = {
+  getStartIdentity: vi.fn(async (pid: number) => identities.get(pid) ?? null),
+}
+
+function makeRouter(overrides: Partial<ConstructorParameters<typeof TurnRouter>[0]> = {}): TurnRouter {
+  return new TurnRouter({
+    bridge: client,
+    enabled: () => flagOn,
+    readImageBytes: (path) => readImageFileBytes(path),
+    writeAttachment: (bytes, name, dir) => writeAttachmentFile(bytes, name, dir),
+    ...overrides,
+  })
+}
+
+function sendInput(overrides: Partial<TrySendInput> = {}): TrySendInput {
+  return {
+    sessionFile,
+    requestId: 'req-0001',
+    mode: 'prompt',
+    text: 'hello tui',
+    clientCap: true,
+    ...overrides,
+  }
+}
+
+beforeEach(async () => {
+  tmpDir = await mkdtemp(join(tmpdir(), 'lix-turn-router-'))
+  bridgeDir = join(tmpDir, 'owner-bridge')
+  storeDir = join(tmpDir, 'attachment-store')
+  await mkdir(bridgeDir, { recursive: true })
+  await mkdir(storeDir, { recursive: true })
+  sessionFile = join(tmpDir, 'session.jsonl')
+  await writeFile(sessionFile, '{"type":"session"}\n', 'utf8')
+  pathHash = await canonicalTranscriptPathHash(sessionFile)
+  bridge = new FakeBridge()
+  bridge.attachmentStoreDir = storeDir
+  bridge.statusPathHash = pathHash
+  await bridge.start()
+  identities.clear()
+  identities.set(bridge.pid, bridge.pidStartIdentity)
+  flagOn = true
+  client = new BridgeClient({ bridgeDir, identityProvider: provider, probeDeadlineMs: 600, ackDeadlineMs: 400 })
+})
+
+afterEach(async () => {
+  client.close()
+  await bridge.stop()
+  await rm(tmpDir, { recursive: true, force: true })
+})
+
+describe('extractImagePaths', () => {
+  it('finds @paths, quoted paths with spaces, and bare clipboard paths; ignores prose and non-images', () => {
+    const text = [
+      'look at this @C:/shots/a.png and @"D:/my pics/b.jpg" please',
+      'bare temp: C:\\Users\\x\\clipboard-images\\pi-clipboard-ab12-shot.webp end',
+      'relative mention diagram.png and code @src/main.ts:12-20 stay text',
+      'a line-ref @C:/shots/c.png:3-9 is still the image file',
+    ].join('\n')
+    expect(extractImagePaths(text)).toEqual([
+      'D:/my pics/b.jpg',
+      'C:/shots/a.png',
+      'C:\\Users\\x\\clipboard-images\\pi-clipboard-ab12-shot.webp',
+      'C:/shots/c.png:3-9'.replace(/:\d+-\d+$/, ''),
+    ])
+  })
+
+  it('de-duplicates repeated references keeping first order', () => {
+    expect(extractImagePaths('@C:/a.png @C:/a.png @"C:/a.png"')).toEqual(['C:/a.png'])
+  })
+})
+
+describe('routing decisions', () => {
+  it('flag off → not routed, bridge never contacted', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    flagOn = false
+    const router = makeRouter()
+    expect(await router.trySend(sendInput())).toEqual({ routed: false })
+    expect(await router.tryAbort({ sessionFile, clientCap: true })).toEqual({ routed: false })
+    expect(bridge.prompts).toHaveLength(0)
+    expect(bridge.connections).toBe(0)
+  })
+
+  it('no client cap → not routed even with flag on and a verified bridge', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    expect(await router.trySend(sendInput({ clientCap: false }))).toEqual({ routed: false })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('no discovery (absent) → not routed (legacy worker path owns the decision)', async () => {
+    const router = makeRouter()
+    expect(await router.trySend(sendInput())).toEqual({ routed: false })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('unsupported protocol → not routed, never treated as absent-but-forwardable', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash, { protocolVersion: 1 })
+    const router = makeRouter()
+    expect(await router.trySend(sendInput())).toEqual({ routed: false })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('verified + cap → forwarded with binding and source; outcome surfaces', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ callerNamespace: 'gateway:dev1' }))
+    expect(result.routed).toBe(true)
+    if (!result.routed) throw new Error('unreachable')
+    expect(result.outcome).toMatchObject({ kind: 'admitted', admissionState: 'scheduled' })
+    expect(bridge.prompts).toHaveLength(1)
+    const frame = bridge.prompts[0]
+    expect(frame).toMatchObject({
+      type: 'owner.prompt',
+      mode: 'prompt',
+      text: 'hello tui',
+      source: 'remote-inject',
+      binding: { sessionId: 'sess-1', pathHash, leaseId: 'lease-1', ownerEpoch: 7, generation: 1 },
+    })
+    expect(String(frame.id)).toContain('req-0001')
+  })
+
+  it('definitive bridge refusal (busy) throws its code and never degrades to legacy', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    bridge.promptError = 'busy'
+    const router = makeRouter()
+    await expect(router.trySend(sendInput())).rejects.toMatchObject({ code: 'busy' })
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
+  it('sent-but-unacknowledged is terminal unknown_state (no retry, no fallback)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    bridge.dropSocketOnPrompt = true
+    const router = makeRouter()
+    await expect(router.trySend(sendInput())).rejects.toMatchObject({ code: 'unknown_state' })
+    await expect(router.trySend(sendInput())).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
+  it('ownership vanishing mid-operation (between router probe and bridge send) → not routed, nothing sent', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const imgPath = join(tmpDir, 'shot.png')
+    await writeFile(imgPath, Buffer.from('png-bytes'))
+    // Reading the image (after the router's probe, before bridge.prompt) drops the discovery:
+    // the bridge then probes as absent inside prompt() — a never-sent outcome, safe to fall back.
+    const router = makeRouter({
+      readImageBytes: async (path) => {
+        await bridge.removeDiscovery(bridgeDir, pathHash)
+        return readImageFileBytes(path)
+      },
+    })
+    const result = await router.trySend(sendInput({ text: `see @${imgPath}` }))
+    expect(result).toEqual({ routed: false })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+})
+
+describe('authorize-before-dedupe (end-to-end through BridgeClient)', () => {
+  it('a denied second caller never sees the cached admission; bridge dedupe cache untouched', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    const first = await router.trySend(sendInput({ authorize: () => {} }))
+    expect(first.routed).toBe(true)
+    const denied = new BridgeClientError('forbidden', 'caller lost project access')
+    await expect(router.trySend(sendInput({ authorize: () => { throw denied } }))).rejects.toMatchObject({ code: 'forbidden' })
+    expect(bridge.prompts).toHaveLength(1)
+    // Authorized again → cached admission replayed, still no second wire prompt.
+    const third = await router.trySend(sendInput({ authorize: () => {} }))
+    expect(third.routed).toBe(true)
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
+  it('authorize runs before the ownership probe side effects reach the bridge', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ authorize: () => { throw new BridgeClientError('forbidden', 'no') } }))).rejects.toMatchObject({ code: 'forbidden' })
+    expect(bridge.connections).toBe(0)
+  })
+})
+
+describe('abort routing', () => {
+  it('verified + cap → owner.abort with source remote-inject (real wire requirement)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    expect(await router.tryAbort({ sessionFile, clientCap: true, requestId: 'abort-1' })).toEqual({ routed: true })
+    expect(bridge.aborts).toHaveLength(1)
+    expect(bridge.aborts[0]).toMatchObject({ type: 'owner.abort', source: 'remote-inject', binding: { sessionId: 'sess-1' } })
+  })
+
+  it('abort unknown (socket dropped after send) throws unknown_state — caller must not fall back', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    bridge.dropSocketOnAbort = true
+    const router = makeRouter()
+    await expect(router.tryAbort({ sessionFile, clientCap: true })).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.aborts).toHaveLength(1)
+  })
+
+  it('abort without cap → legacy (routed:false)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    expect(await router.tryAbort({ sessionFile, clientCap: false })).toEqual({ routed: false })
+    expect(bridge.aborts).toHaveLength(0)
+  })
+})
+
+describe('image normalization (rev6)', () => {
+  it('copies referenced files into the advertised store and forwards sha/size/mime refs; text unchanged', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const desktopImg = join(tmpDir, 'desktop shot.png')
+    const desktopBytes = Buffer.from('desktop-png-bytes')
+    await writeFile(desktopImg, desktopBytes)
+    const uploadPath = join(tmpDir, 'clipboard-images', 'pi-clipboard-ab12-upload.jpg')
+    const uploadBytes = Buffer.from('jpeg-bytes')
+    await mkdir(join(tmpDir, 'clipboard-images'), { recursive: true })
+    await writeFile(uploadPath, uploadBytes)
+    const text = `compare @"${desktopImg}" with ${uploadPath} please`
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ text }))
+    expect(result.routed).toBe(true)
+    if (!result.routed) throw new Error('unreachable')
+    expect(result.images).toHaveLength(2)
+    const [a, b] = result.images
+    expect(a).toMatchObject({
+      sha256: createHash('sha256').update(desktopBytes).digest('hex'),
+      mime: 'image/png',
+      size: desktopBytes.length,
+    })
+    expect(b).toMatchObject({
+      sha256: createHash('sha256').update(uploadBytes).digest('hex'),
+      mime: 'image/jpeg',
+      size: uploadBytes.length,
+    })
+    for (const ref of result.images) {
+      expect(ref.path.startsWith(storeDir)).toBe(true)
+      expect(existsSync(ref.path)).toBe(true)
+    }
+    expect((await readFile(result.images[0].path)).equals(desktopBytes)).toBe(true)
+    // Wire: refs only (no raw bytes), text byte-identical to the caller's.
+    const frame = bridge.prompts[0]
+    expect(frame.text).toBe(text)
+    expect(frame.images).toEqual(result.images)
+    expect(JSON.stringify(frame).includes(desktopBytes.toString('base64'))).toBe(false)
+  })
+
+  it('text without image references forwards exactly as before (no images field)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ text: 'plain text, no files @src/main.ts:10' }))
+    expect(result.routed).toBe(true)
+    expect(bridge.prompts[0].images).toBeUndefined()
+  })
+
+  it('unreadable image reference is a definitive invalid_request before anything is sent', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ text: `see @${join(tmpDir, 'missing.png')}` }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('more than 4 images is rejected before sending', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const paths: string[] = []
+    for (let i = 0; i < 5; i += 1) {
+      const p = join(tmpDir, `img-${i}.png`)
+      await writeFile(p, Buffer.from(`b${i}`))
+      paths.push(p)
+    }
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ text: paths.map((p) => `@${p}`).join(' ') }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+})
+
+describe('mutation guard', () => {
+  it('verified TUI-owned → op refused with not_supported, op never invoked', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutation(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })
+    expect(op).not.toHaveBeenCalled()
+  })
+
+  it('absent bridge → op runs', async () => {
+    const router = makeRouter()
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutation(sessionFile, op)).resolves.toBe('done')
+    expect(op).toHaveBeenCalledOnce()
+  })
+
+  it('flag off → op runs without probing the bridge at all', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    flagOn = false
+    const router = makeRouter()
+    await expect(router.runMutation(sessionFile, async () => 'done')).resolves.toBe('done')
+    expect(bridge.connections).toBe(0)
+  })
+
+  it('ownership appearing during the probe is caught by the final check (op not invoked)', async () => {
+    // Probe starts absent; discovery appears mid-probe; the mutation-grade probe
+    // result used for the decision must be the verified one.
+    const router = makeRouter({
+      bridge: {
+        probeForMutation: async (file) => {
+          await bridge.writeDiscovery(bridgeDir, pathHash)
+          return client.probeForMutation(file)
+        },
+        prompt: (req) => client.prompt(req),
+        abort: (req) => client.abort(req),
+      },
+    })
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutation(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })
+    expect(op).not.toHaveBeenCalled()
+  })
+})

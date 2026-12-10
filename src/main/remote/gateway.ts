@@ -11,6 +11,7 @@ import type { RemoteHostPort, RemoteTapSink } from './host-port'
 import { RemoteRpc } from './rpc'
 import { SessionHub } from './session-hub'
 import { setRemoteTapSink } from './tap'
+import { createPortTurnRouter, isTuiPromptInjectEnabled, TUI_INJECT_FEATURE, type TurnRouter } from './turn-router'
 import { UiRouter } from './ui-router'
 
 export const REMOTE_FEATURES = ['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps']
@@ -182,6 +183,7 @@ export class RemoteGateway {
   constructor(
     private readonly port: RemoteHostPort,
     private readonly now: () => number = Date.now,
+    opts: { turnRouter?: TurnRouter } = {},
   ) {
     this.auth = new AuthStore(port, now)
     this.ui = new UiRouter(port, (event, payload, sessionKey) => {
@@ -196,10 +198,13 @@ export class RemoteGateway {
       ui: this.ui,
       hostId: () => this.auth.config.hostId,
       assets: () => this.assets.infos(),
-      features: REMOTE_FEATURES,
+      // `tuiInject` is advertised only while the feature flag is on: with the flag off the
+      // hello must stay byte-identical to the legacy host (old clients never see a new feature).
+      features: isTuiPromptInjectEnabled() ? [...REMOTE_FEATURES, TUI_INJECT_FEATURE] : REMOTE_FEATURES,
       endpoints: () => this.endpoints(),
       ownerProtocol: () => this.port.hostStatus().ownerProtocol ?? null,
       webPairLink: () => this.webPairLink(),
+      turnRouter: opts.turnRouter ?? createPortTurnRouter(port),
     })
   }
 

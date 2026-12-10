@@ -3,6 +3,8 @@ import { ensureWorkerSessionBound } from '../../session-bind-state'
 import { normalizeSessionKey } from '../../worker-session-key'
 import { registerHandler, registerHandlerWithSchema } from '../registry'
 import { readRemoteAttachment, writeClipboardTempImage } from '../../clipboard-temp-images'
+import { getDesktopTurnRouter } from '../../remote/desktop-turn-router'
+import { randomUUID } from 'node:crypto'
 import { capabilityCatalog, capabilitySectionMap, capabilityToolFamilies } from '../../capabilities/catalog'
 import { clipboardReadTempImageSchema, clipboardWriteTempImageSchema, promptTextSchema } from '../schemas'
 import { peekBrowserHost } from '../../browser/browser-host'
@@ -57,7 +59,40 @@ export function registerPromptHandlers(): void {
 
   registerHandler('ipc:capabilities.catalog', async () => ({ capabilities: capabilityCatalog() }))
 
+  /**
+   * TUI-inject routing (SPEC-2026-12-07 T4): when the flag is on and the session is verified
+   * TUI-owned, forward via the owner bridge BEFORE any worker bind/capability apply.
+   * Returns the routed outcome, or null for "run the legacy worker path". Definitive bridge
+   * failures (busy/slash/unknown_state/…) throw with their code — never a silent fallback.
+   */
+  const tryRouteToTui = async (req: { text: string; sessionFile?: string; requestId?: string }, mode: 'prompt' | 'steer' | 'followUp') => {
+    if (!req.sessionFile) return null
+    const router = getDesktopTurnRouter()
+    if (!router.enabled()) return null
+    const sessionFile = req.sessionFile
+    const routed = await router.trySend({
+      sessionFile,
+      // The renderer does not send a stable id yet (T7); mint one per call so the bridge dedupe
+      // window still protects this single attempt. Callers that do send requestId get full dedupe.
+      requestId: req.requestId ?? `ipc-${randomUUID()}`,
+      mode,
+      text: req.text,
+      callerNamespace: 'desktop',
+      clientCap: true,
+      // Same-process trusted renderer: IPC policy is an explicit session target (never foreground-implicit).
+      authorize: () => { if (!sessionFile) throw new Error('sessionFile is required for TUI routing') },
+    })
+    return routed.routed ? routed.outcome : null
+  }
+
+  const routedReply = (outcome: NonNullable<Awaited<ReturnType<typeof tryRouteToTui>>>) => ({
+    tuiOwned: true,
+    disposition: outcome.kind === 'aborted-before-start' ? 'aborted_before_start' : outcome.kind === 'admitted' ? outcome.admissionState : undefined,
+  })
+
   registerHandlerWithSchema('ipc:prompt.send', promptTextSchema, async (req) => {
+    const routed = await tryRouteToTui(req, 'prompt')
+    if (routed) return { messageId: `msg-${Date.now()}`, ...routedReply(routed) }
     const bind = await bindBeforePrompt(req.sessionFile)
     await applyCapabilities(req)
     await workerManager.sendPrompt(req.text, req.sessionFile)
@@ -96,6 +131,8 @@ export function registerPromptHandlers(): void {
   })
 
   registerHandlerWithSchema('ipc:prompt.steer', promptTextSchema, async (req) => {
+    const routed = await tryRouteToTui(req, 'steer')
+    if (routed) return { steered: true, ...routedReply(routed) }
     const bind = await bindBeforePrompt(req.sessionFile)
     await applyCapabilities(req)
     await workerManager.steer(req.text, req.sessionFile)
@@ -108,6 +145,8 @@ export function registerPromptHandlers(): void {
   })
 
   registerHandlerWithSchema('ipc:prompt.followUp', promptTextSchema, async (req) => {
+    const routed = await tryRouteToTui(req, 'followUp')
+    if (routed) return { messageId: `msg-${Date.now()}`, ...routedReply(routed) }
     const bind = await bindBeforePrompt(req.sessionFile)
     await applyCapabilities(req)
     await workerManager.followUp(req.text, req.sessionFile)
@@ -123,6 +162,19 @@ export function registerPromptHandlers(): void {
     const sessionFile = req?.sessionFile as string | undefined
     if (!sessionFile) {
       return { aborted: false, ignored: true, reason: 'session_required' }
+    }
+    // TUI-owned: signal the owner through the bridge control lane — never the worker abort
+    // (which would report a fake `aborted:true` for a session this host does not run).
+    const router = getDesktopTurnRouter()
+    if (router.enabled()) {
+      const routed = await router.tryAbort({
+        sessionFile,
+        requestId: typeof req?.requestId === 'string' ? req.requestId : undefined,
+        callerNamespace: 'desktop',
+        clientCap: true,
+        authorize: () => { if (!sessionFile) throw new Error('sessionFile is required for TUI routing') },
+      })
+      if (routed.routed) return { aborted: false, tuiAbortAccepted: true, tuiOwned: true }
     }
     // Always attempt abort for the requested session. Path-normalize match only
     // blocks when getState clearly points at a *different* live session.
@@ -149,6 +201,13 @@ export function registerPromptHandlers(): void {
     const abort = !!req?.abort
     const currentText = typeof req?.currentText === 'string' ? req.currentText : ''
     const sessionFile = req?.sessionFile as string | undefined
+    // Q2: a TUI-owned session's queue belongs to the TUI — refuse instead of clearing a worker queue.
+    if (sessionFile) {
+      const router = getDesktopTurnRouter()
+      if (router.enabled() && (await router.isTuiOwned(sessionFile))) {
+        throw Object.assign(new Error('not_supported: session is owned by the Li TUI; dequeue is not supported'), { code: 'not_supported' })
+      }
+    }
     if (!(await workerMatchesSession(sessionFile))) {
       return { restoredCount: 0, combinedText: currentText, ignored: true }
     }

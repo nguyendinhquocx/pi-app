@@ -331,6 +331,12 @@ describe('pure helpers', () => {
     // SDK DMTF semantics: a 3-digit signed offset is total minutes (-050 → -50m).
     expect(normalizeWindowsProcessStartUtc('20260105093000.000000-050')).toBe('2026-01-05T10:20:00.000000Z')
     expect(normalizeWindowsProcessStartUtc('2026-01-05T02:30:00.123456Z')).toBe('2026-01-05T02:30:00.123456Z')
+    // Regression (T4 interop): the host days-in-month table once had 11 entries — every
+    // December identity normalized to UNKNOWN. August has 31 days, September 30.
+    expect(normalizeWindowsProcessStartUtc('2026-12-10T11:22:01.039599Z')).toBe('2026-12-10T11:22:01.039599Z')
+    expect(normalizeWindowsProcessStartUtc('2026-08-31T02:30:00.123456Z')).toBe('2026-08-31T02:30:00.123456Z')
+    expect(normalizeWindowsProcessStartUtc('2026-09-31T02:30:00.123456Z')).toBe('UNKNOWN')
+    expect(normalizeWindowsProcessStartUtc('2026-12-32T02:30:00.123456Z')).toBe('UNKNOWN')
     expect(normalizeWindowsProcessStartUtc('20261305093000.000000+000')).toBe('UNKNOWN')
     expect(normalizeWindowsProcessStartUtc(null)).toBe('UNKNOWN')
     expect(normalizeWindowsProcessStartUtc('')).toBe('UNKNOWN')
@@ -489,7 +495,7 @@ describe('owner.prompt dedupe state machine', () => {
       binding: { sessionId: 'sess-1', pathHash, leaseId: 'lease-1', ownerEpoch: 7, generation: 1 },
     })
     const dup = await client.prompt(promptReq())
-    expect(dup).toEqual(outcome)
+    expect(dup).toEqual({ ...outcome, duplicate: true })
     expect(bridge.prompts).toHaveLength(1)
     client.close()
   })
@@ -839,7 +845,7 @@ describe('review regressions', () => {
     await expect(client.prompt(promptReq({ requestId: 'abs-1' })))
       .resolves.toEqual({ kind: 'aborted-before-start', requestId: 'abs-1' })
     await expect(client.prompt(promptReq({ requestId: 'abs-1' })))
-      .resolves.toEqual({ kind: 'aborted-before-start', requestId: 'abs-1' })
+      .resolves.toEqual({ kind: 'aborted-before-start', requestId: 'abs-1', duplicate: true })
     expect(bridge.prompts).toHaveLength(1)
     client.close()
   })

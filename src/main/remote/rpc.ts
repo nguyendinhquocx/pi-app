@@ -1,4 +1,4 @@
-import { ATTACHMENT_MAX_BYTES, REMOTE_METHODS, encodeWebPairLink, isRemoteMethod, roleAllows, type MethodParams, type MethodResult, type RemoteMethod, type Role } from '@shared/remote'
+import { ATTACHMENT_MAX_BYTES, ERROR_CODES, REMOTE_METHODS, encodeWebPairLink, isRemoteMethod, roleAllows, type ErrorCode, type MethodParams, type MethodResult, type RemoteMethod, type Role } from '@shared/remote'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
 import type { AssetInfo } from './assets'
 import { RpcFail } from './errors'
@@ -6,6 +6,8 @@ import { perfDispatch } from '../perf-trace'
 import type { RemoteHostPort } from './host-port'
 import { WorkerOwnerConflictError } from '../worker-owner-conflict'
 import type { HubClient, SessionHub } from './session-hub'
+import { BridgeClientError } from './tui-bridge-client'
+import { TUI_INJECT_FEATURE, type TurnRouter } from './turn-router'
 import type { UiRouter } from './ui-router'
 
 /** Folder listings beyond this are cut (the phone shows a search hint instead). */
@@ -29,6 +31,8 @@ export type RpcContext = {
   ownerProtocol?: () => number | null
   /** Browser pair link (https://li.quoc.app/#pair=…) for the current pairing, if any. */
   webPairLink?: () => string | null
+  /** TUI turn router (SPEC-2026-12-07 T4); absent = legacy-only host (tests/embedders). */
+  turnRouter?: TurnRouter
 }
 
 /** Per-connection remote terminals: only the opener drives them; closed on disconnect. */
@@ -38,6 +42,22 @@ type Handler<M extends RemoteMethod> = (caller: RpcCaller, params: MethodParams<
 type HandlerTable = { [M in RemoteMethod]: Handler<M> }
 
 const SEND_DEDUPE_MAX = 500
+
+/** Map a bridge/router failure onto the wire error enum; unmapped codes stay visible in the message. */
+function toRpcFail(err: unknown): RpcFail {
+  if (err instanceof RpcFail) return err
+  if (err instanceof BridgeClientError) {
+    const code = (ERROR_CODES as readonly string[]).includes(err.code) ? (err.code as ErrorCode) : 'conflict'
+    return new RpcFail(code, err.message)
+  }
+  return new RpcFail('internal', err instanceof Error ? err.message : String(err))
+}
+
+const ADMISSION_DISPOSITIONS = new Set(['scheduled', 'steered', 'followUp-queued', 'handled'])
+
+function capDeclared(caps: readonly string[] | undefined): boolean {
+  return !!caps?.includes(TUI_INJECT_FEATURE)
+}
 
 /**
  * Method dispatch: schema validation → role check → handler. Handlers only talk to the hub,
@@ -88,7 +108,39 @@ export class RemoteRpc {
       },
       'turn.page': async (_c, p) => hub.page(p.sessionKey, p.before, p.limit),
       'turn.toolDetail': async (_c, p) => hub.toolDetail(p.sessionKey, p.toolCallId),
-      'turn.send': async (_c, p) => {
+      'turn.send': async (caller, p) => {
+        const router = ctx.turnRouter
+        if (router?.enabled() && capDeclared(p.clientCaps)) {
+          // TUI-inject path (spec B1/B3): authorize BEFORE any dedupe lookup, then let the
+          // router probe/forward. The BridgeClient re-runs authorize before its own cache.
+          const auth = await hub.authorize(p.sessionKey)
+          let routed: Awaited<ReturnType<TurnRouter['trySend']>>
+          try {
+            routed = await router.trySend({
+              sessionFile: auth.entry.sessionFile,
+              requestId: p.clientMessageId,
+              mode: p.mode,
+              text: p.text,
+              callerNamespace: `gateway:${caller.deviceId}`,
+              clientCap: true,
+              authorize: async () => { await hub.authorize(p.sessionKey) },
+            })
+          } catch (err) {
+            throw toRpcFail(err)
+          }
+          if (routed.routed) {
+            const outcome = routed.outcome
+            if (outcome.kind === 'pending') return { accepted: true as const, duplicate: true, tuiOwned: true }
+            if (outcome.kind === 'aborted-before-start') return { accepted: true as const, tuiOwned: true, disposition: 'aborted_before_start' as const, ...(outcome.duplicate ? { duplicate: true } : {}) }
+            return {
+              accepted: true as const,
+              tuiOwned: true,
+              ...(outcome.duplicate ? { duplicate: true } : {}),
+              ...(ADMISSION_DISPOSITIONS.has(outcome.admissionState) ? { disposition: outcome.admissionState as 'scheduled' } : {}),
+            }
+          }
+          // Never sent (probe lost the race): fall through to the legacy worker path below.
+        }
         const prior = this.sent.get(p.clientMessageId)
         if (prior) return prior.then((r) => ({ ...r, duplicate: true }))
         const run = (async () => {
@@ -102,7 +154,29 @@ export class RemoteRpc {
         run.catch(() => this.sent.delete(p.clientMessageId))
         return run
       },
-      'turn.abort': async (_c, p) => {
+      'turn.abort': async (caller, p) => {
+        const router = ctx.turnRouter
+        if (router?.enabled() && capDeclared(p.clientCaps)) {
+          // Resolve the owner BEFORE clearQueue (spec B1): on a TUI-owned session the worker
+          // queue must not be touched — the abort goes down the bridge control lane only.
+          const auth = await hub.authorize(p.sessionKey)
+          let routed: Awaited<ReturnType<TurnRouter['tryAbort']>>
+          try {
+            routed = await router.tryAbort({
+              sessionFile: auth.entry.sessionFile,
+              callerNamespace: `gateway:${caller.deviceId}`,
+              clientCap: true,
+              authorize: async () => { await hub.authorize(p.sessionKey) },
+            })
+          } catch (err) {
+            throw toRpcFail(err)
+          }
+          if (routed.routed) {
+            // Signal-accepted only: never claim the TUI run stopped, never fabricate wasRunning.
+            return { aborted: false, restored: [] as string[], tuiAbortAccepted: true, tuiOwned: true }
+          }
+          // Never sent: fall through to the legacy clearQueue+abort path below.
+        }
         const { entry } = await hub.authorize(p.sessionKey)
         // The worker's abort drops its queue: take the texts first so they are not lost.
         const restored = await port.clearQueue(entry.sessionFile).catch(() => [])
@@ -111,13 +185,14 @@ export class RemoteRpc {
         const aborted = r.wasRunning && r.stopped
         return { aborted, wasRunning: r.wasRunning, stopped: r.stopped, restored }
       },
-      'turn.rewind': async (_c, p) => hub.rewind(p.sessionKey, p.anchor),
+      'turn.rewind': async (_c, p) => this.mutation(p.sessionKey, () => hub.rewind(p.sessionKey, p.anchor)),
       'session.branches': async (_c, p) => hub.branches(p.sessionKey),
-      'session.switchBranch': async (_c, p) => hub.switchBranch(p.sessionKey, p.leafId),
-      'session.fork': async (_c, p) => hub.fork(p.sessionKey, p.anchor),
+      'session.switchBranch': async (_c, p) => this.mutation(p.sessionKey, () => hub.switchBranch(p.sessionKey, p.leafId)),
+      'session.fork': async (_c, p) => this.mutation(p.sessionKey, () => hub.fork(p.sessionKey, p.anchor)),
       'turn.dequeue': async (_c, p) => {
         const { entry } = await hub.authorize(p.sessionKey)
-        return { restored: await port.clearQueue(entry.sessionFile) }
+        // Q2 + matrix: a TUI-owned session's queue is never pulled back worker-side.
+        return { restored: await this.mutation(p.sessionKey, () => port.clearQueue(entry.sessionFile)) }
       },
       'session.create': async (_c, p) => {
         if (!hub.isAllowedProject(p.projectId)) throw new RpcFail('forbidden', 'project is not allowed')
@@ -136,7 +211,7 @@ export class RemoteRpc {
       },
       'model.set': async (_c, p) => {
         const { entry } = await hub.authorize(p.sessionKey)
-        return { model: await port.setModel(entry.sessionFile, p.modelId) }
+        return { model: await this.mutation(p.sessionKey, () => port.setModel(entry.sessionFile, p.modelId)) }
       },
       'attachment.upload': async (_c, p) => {
         const bytes = Buffer.from(p.data, 'base64')
@@ -153,7 +228,7 @@ export class RemoteRpc {
       },
       'thinking.set': async (_c, p) => {
         const { entry } = await hub.authorize(p.sessionKey)
-        await port.setThinking(entry.sessionFile, p.level)
+        await this.mutation(p.sessionKey, () => port.setThinking(entry.sessionFile, p.level))
         return { level: p.level }
       },
       'session.stats': async (_c, p) => {
@@ -196,8 +271,10 @@ export class RemoteRpc {
         if (!port.capabilityCatalog().some((c) => c.id === p.id)) throw new RpcFail('bad_request', 'unknown capability')
         const current = port.sessionCapabilities(entry.sessionFile)
         const next = p.on ? [...new Set([...current, p.id])] : current.filter((c) => c !== p.id)
-        port.setSessionCapabilities(entry.sessionFile, next)
-        port.notifySettingsChanged('capabilities', entry.sessionFile)
+        await this.mutation(p.sessionKey, async () => {
+          port.setSessionCapabilities(entry.sessionFile, next)
+          port.notifySettingsChanged('capabilities', entry.sessionFile)
+        })
         return { enabled: next }
       },
       'settings.cacheWarming.get': async () => ({ mode: await port.getCacheWarming() }),
@@ -208,7 +285,7 @@ export class RemoteRpc {
       },
       'session.rename': async (_c, p) => {
         const { entry, projectId } = await hub.authorize(p.sessionKey)
-        const title = await port.renameSession(entry.sessionFile, p.title, projectId)
+        const title = await this.mutation(p.sessionKey, () => port.renameSession(entry.sessionFile, p.title, projectId))
         port.notifySessionsChanged(projectId)
         return { title }
       },
@@ -301,6 +378,23 @@ export class RemoteRpc {
       'extensions.list': async () => ({ extensions: await port.listExtensions() }),
       'ui.respond': async (_c, p) => ({ accepted: ui.respond(p) }),
       'ui.cancel': async (_c, p) => ({ accepted: ui.cancel(p.id) }),
+    }
+  }
+
+  /**
+   * Server-side mutation matrix (spec F13): with the inject flag on, a verified
+   * TUI-owned session refuses rewind/switchBranch/fork/dequeue/model/thinking/
+   * capability/rename with `not_supported` — regardless of client caps, even for
+   * direct RPC callers. Flag off (or no router) runs the operation untouched.
+   */
+  private async mutation<T>(sessionKey: string, op: () => Promise<T>): Promise<T> {
+    const router = this.ctx.turnRouter
+    if (!router?.enabled()) return op()
+    const auth = await this.ctx.hub.authorize(sessionKey)
+    try {
+      return await router.runMutation(auth.entry.sessionFile, op)
+    } catch (err) {
+      throw toRpcFail(err)
     }
   }
 

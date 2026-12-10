@@ -183,22 +183,24 @@ export const REMOTE_METHODS = {
   ),
   'turn.send': method(
     z
-      .object({ sessionKey, text: z.string().min(1).max(100_000), mode: z.enum(SEND_MODES), clientMessageId: z.string().min(8).max(80) })
+      .object({ sessionKey, text: z.string().min(1).max(100_000), mode: z.enum(SEND_MODES), clientMessageId: z.string().min(8).max(80), clientCaps: z.array(z.literal('tuiInject')).max(1).optional() })
       .strict(),
-    z.object({ accepted: z.literal(true), duplicate: z.boolean().optional() }).strict(),
+    z.object({ accepted: z.literal(true), duplicate: z.boolean().optional(), tuiOwned: z.boolean().optional(), disposition: z.enum(['scheduled', 'steered', 'followUp-queued', 'handled', 'aborted_before_start']).optional() }).strict(),
     'operator',
   ),
   /** Stop the run. Queued steer/follow-up texts are pulled back (`restored`) so the phone can put them in its composer.
    *  `aborted` is truthful: it only reports true when the owned run was actually running and stopped.
    *  `wasRunning`/`stopped` carry the same facts explicitly for newer clients. */
   'turn.abort': method(
-    z.object({ sessionKey }).strict(),
+    z.object({ sessionKey, clientCaps: z.array(z.literal('tuiInject')).max(1).optional() }).strict(),
     z
       .object({
         aborted: z.boolean(),
         restored: z.array(z.string()).optional(),
         wasRunning: z.boolean().optional(),
         stopped: z.boolean().optional(),
+        tuiAbortAccepted: z.boolean().optional(),
+        tuiOwned: z.boolean().optional(),
       })
       .strict(),
     'operator',

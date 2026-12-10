@@ -1,0 +1,170 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+type Handler = (request: Record<string, unknown>) => Promise<unknown>
+
+const mocks = vi.hoisted(() => ({
+  handlers: new Map<string, Handler>(),
+  sendPrompt: vi.fn(),
+  steer: vi.fn(),
+  followUp: vi.fn(),
+  abort: vi.fn(),
+  clearPromptQueue: vi.fn(),
+  getState: vi.fn(),
+  setCapabilities: vi.fn(),
+  bind: vi.fn(),
+  trySend: vi.fn(),
+  tryAbort: vi.fn(),
+  isTuiOwned: vi.fn(),
+  enabled: true,
+}))
+
+vi.mock('../registry', () => ({
+  registerHandler: (channel: string, handler: Handler) => {
+    mocks.handlers.set(channel, handler)
+  },
+  registerHandlerWithSchema: (channel: string, _schema: unknown, handler: Handler) => {
+    mocks.handlers.set(channel, handler)
+  },
+}))
+vi.mock('../../worker-manager', () => ({
+  workerManager: {
+    sendPrompt: mocks.sendPrompt,
+    steer: mocks.steer,
+    followUp: mocks.followUp,
+    abort: mocks.abort,
+    clearPromptQueue: mocks.clearPromptQueue,
+    getState: mocks.getState,
+    setCapabilities: mocks.setCapabilities,
+  },
+}))
+vi.mock('../../session-bind-state', () => ({
+  ensureWorkerSessionBound: mocks.bind,
+}))
+vi.mock('../../clipboard-temp-images', () => ({
+  writeClipboardTempImage: vi.fn(),
+  readRemoteAttachment: vi.fn(() => null),
+  writeRemoteAttachment: vi.fn(),
+}))
+vi.mock('../../remote/desktop-turn-router', () => ({
+  getDesktopTurnRouter: () => ({
+    enabled: () => mocks.enabled,
+    trySend: mocks.trySend,
+    tryAbort: mocks.tryAbort,
+    isTuiOwned: mocks.isTuiOwned,
+  }),
+}))
+
+import { registerPromptHandlers } from './prompt'
+
+const SESSION = 'C:/sessions/s1.jsonl'
+
+beforeEach(() => {
+  mocks.handlers.clear()
+  for (const fn of [mocks.sendPrompt, mocks.steer, mocks.followUp, mocks.abort, mocks.clearPromptQueue, mocks.getState, mocks.setCapabilities, mocks.bind, mocks.trySend, mocks.tryAbort, mocks.isTuiOwned]) {
+    fn.mockReset()
+  }
+  mocks.enabled = true
+  mocks.bind.mockResolvedValue({ model: 'm1', thinkingLevel: 'high' })
+  mocks.getState.mockResolvedValue({ sessionFile: SESSION, isStreaming: false })
+  mocks.clearPromptQueue.mockResolvedValue({ steering: ['q1'], followUp: [] })
+  registerPromptHandlers()
+})
+
+describe('desktop IPC prompt routing to TUI owner', () => {
+  it('prompt.send routed → no worker bind, no capabilities apply, no worker send', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'admitted', requestId: 'r1', admissionState: 'scheduled' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.send')!
+    const result = (await handler({ text: 'hi tui', sessionFile: SESSION, requestId: 'r1' })) as Record<string, unknown>
+    expect(result).toMatchObject({ tuiOwned: true, disposition: 'scheduled' })
+    expect(mocks.bind).not.toHaveBeenCalled()
+    expect(mocks.sendPrompt).not.toHaveBeenCalled()
+    expect(mocks.setCapabilities).not.toHaveBeenCalled()
+    expect(mocks.trySend).toHaveBeenCalledWith(expect.objectContaining({ sessionFile: SESSION, mode: 'prompt', callerNamespace: 'desktop', requestId: 'r1' }))
+  })
+
+  it('prompt.send not routed (unverified/absent) → legacy bind+send unchanged', async () => {
+    mocks.trySend.mockResolvedValue({ routed: false })
+    const handler = mocks.handlers.get('ipc:prompt.send')!
+    const result = (await handler({ text: 'hi worker', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ model: 'm1', thinkingLevel: 'high' })
+    expect(result.tuiOwned).toBeUndefined()
+    expect(mocks.bind).toHaveBeenCalled()
+    expect(mocks.sendPrompt).toHaveBeenCalledWith('hi worker', SESSION)
+  })
+
+  it('prompt.steer routed → worker steer untouched', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'admitted', requestId: 'r2', admissionState: 'steered' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.steer')!
+    const result = (await handler({ text: 'steer it', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ steered: true, tuiOwned: true, disposition: 'steered' })
+    expect(mocks.steer).not.toHaveBeenCalled()
+    expect(mocks.bind).not.toHaveBeenCalled()
+  })
+
+  it('flag off → router never consulted, legacy send', async () => {
+    mocks.enabled = false
+    const handler = mocks.handlers.get('ipc:prompt.send')!
+    await handler({ text: 'legacy', sessionFile: SESSION })
+    expect(mocks.trySend).not.toHaveBeenCalled()
+    expect(mocks.sendPrompt).toHaveBeenCalledWith('legacy', SESSION)
+  })
+
+  it('definitive bridge failure (busy) propagates with code — no silent worker fallback', async () => {
+    const err = Object.assign(new Error('busy'), { code: 'busy' })
+    mocks.trySend.mockRejectedValue(err)
+    const handler = mocks.handlers.get('ipc:prompt.send')!
+    await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'busy' })
+    expect(mocks.bind).not.toHaveBeenCalled()
+    expect(mocks.sendPrompt).not.toHaveBeenCalled()
+  })
+
+  it('unknown_state propagates — worker send never attempted after a maybe-delivered prompt', async () => {
+    const err = Object.assign(new Error('outcome unknown'), { code: 'unknown_state' })
+    mocks.trySend.mockRejectedValue(err)
+    const handler = mocks.handlers.get('ipc:prompt.followUp')!
+    await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(mocks.followUp).not.toHaveBeenCalled()
+  })
+})
+
+describe('desktop IPC abort routing', () => {
+  it('routed abort → truthful tuiAbortAccepted, worker abort untouched', async () => {
+    mocks.tryAbort.mockResolvedValue({ routed: true })
+    const handler = mocks.handlers.get('ipc:prompt.abort')!
+    const result = await handler({ sessionFile: SESSION })
+    expect(result).toEqual({ aborted: false, tuiAbortAccepted: true, tuiOwned: true })
+    expect(mocks.abort).not.toHaveBeenCalled()
+  })
+
+  it('not routed → legacy worker abort', async () => {
+    mocks.tryAbort.mockResolvedValue({ routed: false })
+    const handler = mocks.handlers.get('ipc:prompt.abort')!
+    const result = await handler({ sessionFile: SESSION })
+    expect(result).toEqual({ aborted: true })
+    expect(mocks.abort).toHaveBeenCalledWith(SESSION)
+  })
+
+  it('missing sessionFile → legacy session_required (router not consulted)', async () => {
+    const handler = mocks.handlers.get('ipc:prompt.abort')!
+    const result = await handler({})
+    expect(result).toEqual({ aborted: false, ignored: true, reason: 'session_required' })
+    expect(mocks.tryAbort).not.toHaveBeenCalled()
+  })
+})
+
+describe('desktop IPC dequeue guard (Q2)', () => {
+  it('TUI-owned → rejects not_supported, worker queue untouched', async () => {
+    mocks.isTuiOwned.mockResolvedValue(true)
+    const handler = mocks.handlers.get('ipc:prompt.dequeueClearQueue')!
+    await expect(handler({ sessionFile: SESSION, currentText: 'draft' })).rejects.toMatchObject({ code: 'not_supported' })
+    expect(mocks.clearPromptQueue).not.toHaveBeenCalled()
+  })
+
+  it('not TUI-owned → legacy dequeue', async () => {
+    mocks.isTuiOwned.mockResolvedValue(false)
+    const handler = mocks.handlers.get('ipc:prompt.dequeueClearQueue')!
+    const result = (await handler({ sessionFile: SESSION, currentText: 'draft' })) as Record<string, unknown>
+    expect(result).toMatchObject({ restoredCount: 1, combinedText: 'q1\ndraft' })
+    expect(mocks.clearPromptQueue).toHaveBeenCalledWith(SESSION)
+  })
+})

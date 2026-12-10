@@ -33,6 +33,8 @@ export type FakeCalls = {
   terminalWritten?: Array<{ id: string; data: string }>
   terminalResized?: Array<{ id: string; cols: number; rows: number }>
   terminalClosed?: string[]
+  /** Destinations the Turn Router normalized bridge images into (rev6 store copies). */
+  bridgeAttachments?: string[]
 }
 
 export type FakeHostOptions = {
@@ -325,6 +327,13 @@ export class FakeHost implements RemoteHostPort {
   async readAttachment(path: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
     const bytes = this.attachments.get(path)
     return bytes ? { bytes, mime: 'image/jpeg' } : null
+  }
+  async writeAttachmentToDir(bytes: Uint8Array, name: string, dir: string): Promise<string> {
+    const safe = name.replace(/[\\/:*?"<>|\s]+/g, '_') || 'image'
+    const path = `${dir}/pi-clipboard-fake-${this.attachments.size + 1}-${safe}`
+    this.attachments.set(path, bytes)
+    ;(this.calls.bridgeAttachments ??= []).push(path)
+    return path
   }
   async createSession(projectId: string): Promise<string> {
     const file = this.addSession(projectId, '新会话')

@@ -105,6 +105,12 @@ export interface RemoteHostPort {
   saveAttachment(bytes: Uint8Array, name: string, mime: string): Promise<string>
   /** Bytes of a stored attachment, or null when `path` is not a `pi-clipboard-*` file in the attachment dir. */
   readAttachment(path: string): Promise<{ bytes: Uint8Array; mime: string } | null>
+  /**
+   * Copy bytes into an explicit directory (the TUI bridge attachment store, rev6) and resolve to
+   * the stored path. Optional: adapters without it make the Turn Router fall back to a plain
+   * file writer; the Electron adapter bridges to `writeRemoteAttachment(bytes, name, dir)`.
+   */
+  writeAttachmentToDir?(bytes: Uint8Array, name: string, dir: string): Promise<string>
 
   respondUi(response: UiResponse): void
   cancelUi(id: string): void

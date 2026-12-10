@@ -317,6 +317,11 @@ export function createElectronRemoteHost(
       return readRemoteAttachment(path)
     },
 
+    async writeAttachmentToDir(bytes: Uint8Array, name: string, dir: string): Promise<string> {
+      // TUI bridge attachment store (rev6): the bridge only reads refs inside its advertised dir.
+      return writeRemoteAttachment(bytes, name, dir)
+    },
+
     async setThinking(sessionFile: string, level: string): Promise<void> {
       await invokeHandler('ipc:thinkingLevel.set', { sessionFile, level })
     },
