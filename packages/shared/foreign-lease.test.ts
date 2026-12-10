@@ -73,6 +73,18 @@ describe('foreignLiveLeaseExists', () => {
     expect(fn).not.toHaveBeenCalled()
   })
 
+  it('handoff-pending without token/epoch is schema-invalid (SDK mirror) → fail closed', async () => {
+    await writeLease(validRecord({ writer_state: 'handoff-pending' }))
+    expect(foreignLiveLeaseExists({ pathHash: HASH, agentDir })).toBe(true)
+    // ...even for a different path's check (invalid records count before path filtering).
+    expect(foreignLiveLeaseExists({ pathHash: OTHER_HASH, agentDir })).toBe(true)
+  })
+
+  it('non-string heartbeat_utc is schema-invalid → fail closed', async () => {
+    await writeLease(validRecord({ heartbeat_utc: 12345 }))
+    expect(foreignLiveLeaseExists({ pathHash: HASH, agentDir })).toBe(true)
+  })
+
   it('own-pid lease is not foreign', async () => {
     await writeLease(validRecord({ pid: process.pid }))
     expect(foreignLiveLeaseExists({ pathHash: HASH, agentDir })).toBe(false)

@@ -37,9 +37,11 @@ export function leaseHolderAlive(pid: number, startUtc: string): boolean {
     // A malformed stored identity can never be death-proof: fail closed.
     if (!isValidIsoIdentity(startUtc)) return true
     try {
+      // -ErrorAction Stop + try/catch: a non-terminating CIM error must never masquerade
+      // as "process not found" (which would be mistaken for death-proof).
       const query =
-        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; ` +
-        `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") }`
+        `try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; ` +
+        `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") } } catch { '__PI_QUERY_ERROR__' }`
       const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
         encoding: 'utf8',
         windowsHide: true,
@@ -90,6 +92,15 @@ function isValidLeaseRecordShape(rec: unknown): boolean {
   if (r.owner_epoch !== undefined && (typeof r.owner_epoch !== 'number' || !Number.isInteger(r.owner_epoch) || r.owner_epoch < 1)) return false
   if (r.owner_kind !== undefined && r.owner_kind !== 'tui' && r.owner_kind !== 'lix-worker' && r.owner_kind !== 'protocol-test') return false
   if (r.writer_state !== undefined && r.writer_state !== 'idle' && r.writer_state !== 'running' && r.writer_state !== 'handoff-pending') return false
+  if (r.heartbeat_utc !== undefined && typeof r.heartbeat_utc !== 'string') return false
+  if (r.owner_protocol_version !== undefined && (typeof r.owner_protocol_version !== 'number' || !Number.isInteger(r.owner_protocol_version) || r.owner_protocol_version < 1)) return false
+  if (r.handoff_token !== undefined && (typeof r.handoff_token !== 'string' || r.handoff_token.length < 16)) return false
+  if (r.handoff_token_hash !== undefined && (typeof r.handoff_token_hash !== 'string' || !/^[a-f0-9]{32}$/.test(r.handoff_token_hash))) return false
+  if (r.handoff_token !== undefined && r.handoff_token_hash !== undefined) return false
+  if (r.handoff_epoch !== undefined && (typeof r.handoff_epoch !== 'number' || !Number.isInteger(r.handoff_epoch) || r.handoff_epoch < 1)) return false
+  const hasHandoffToken = r.handoff_token !== undefined || r.handoff_token_hash !== undefined
+  if (hasHandoffToken && r.writer_state !== 'handoff-pending') return false
+  if (r.writer_state === 'handoff-pending' && (!hasHandoffToken || r.handoff_epoch === undefined)) return false
   return true
 }
 
@@ -151,8 +162,8 @@ function ownStartUtc(): string {
   if (process.platform === 'win32') {
     try {
       const query =
-        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${process.pid}"; ` +
-        `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") }`
+        `try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=${process.pid}" -ErrorAction Stop; ` +
+        `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") } } catch { '__PI_QUERY_ERROR__' }`
       const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
         encoding: 'utf8',
         windowsHide: true,
@@ -160,7 +171,7 @@ function ownStartUtc(): string {
       })
       if (run.status === 0 && !run.error) {
         const line = String(run.stdout).split(/\r?\n/).find((c) => c.trim() !== '')?.trim()
-        if (line && line !== '__PI_PROCESS_NOT_FOUND__') result = line
+        if (line && line !== '__PI_PROCESS_NOT_FOUND__' && isValidIsoIdentity(line)) result = line
       }
     } catch { /* UNKNOWN stays */ }
   } else if (process.platform === 'linux') {
