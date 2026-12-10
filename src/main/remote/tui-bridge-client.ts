@@ -1,0 +1,1029 @@
+/**
+ * Host-side client for the Li TUI owner bridge (SPEC-2026-12-07-li-prompt-injection,
+ * tasks T3 / spec sections A1 + B0 + B3).
+ *
+ * The host is the exclusive bridge client (spec assumption 2): one JSONL
+ * loopback connection per TUI-owned session, authenticated with the per-session
+ * token file published next to the discovery advertisement.
+ *
+ * Wire contract (frozen, spec A1 — the SDK lane implements the server side):
+ * - Discovery: `<agentDir>/owner-bridge/<pathHash>.json` + `<pathHash>.token`.
+ *   Advertisement v2: `{pid, port, tokenFingerprint, sessionId, writerState,
+ *   protocolVersion: 2, pidStartIdentity, generation}` (+ optional rev6
+ *   `attachmentStoreDir`, passed through untouched).
+ * - Auth frame first: `{type:"auth", token}` →
+ *   `{type:"auth_result", success, sessionId?, ownerEpoch?, error?}`.
+ * - Requests: `{type:"owner.prompt", id, mode, text, source:"remote-inject",
+ *   binding:{sessionId, pathHash, leaseId, ownerEpoch, generation}, images?}`
+ *   and `{type:"owner.abort", id, binding}`.
+ * - Responses: `{type:"response", id, method, success, data?, error?{code,message}}`
+ *   matching the real bridge `writeResponse` envelope.
+ *
+ * Safety invariants implemented here (spec B0/B3 + T3 acceptance):
+ * - Probe has exactly four states: `absent` | `unsupported` | `unverified` |
+ *   `verified-owner`. `unknown` is NEVER returned as verified: any doubt
+ *   (identity mismatch/unprovable, malformed advertisement, auth failure,
+ *   probe deadline) collapses to `unverified`.
+ * - Probe deadline ≤ 2s covers identity lookup + connect + auth + status.
+ * - PID-reuse defence: the live process-start identity of the advertised pid
+ *   must match `pidStartIdentity` (Windows CIM creation time normalized like
+ *   the SDK inventory; Linux `linux-v1:{bootId}:{startTicks}` per T2b).
+ *   Verified cache keys on pid + start identity + discovery-file identity +
+ *   generation, with a TTL and revalidation at every mutation; a stale entry
+ *   is never trusted.
+ * - Authorization (injected callback) runs BEFORE the dedupe-cache lookup.
+ * - Dedupe state machine per spec: in-flight duplicate → `pending`,
+ *   admitted duplicate → cached ack, fingerprint mismatch → `invalid_request`.
+ *   Client fingerprint is sha256(mode + text + images): computable before
+ *   probing, which is required to honour authorize-before-cache without probe
+ *   side effects. The bridge still enforces its own binding-inclusive
+ *   fingerprint for every request actually sent.
+ * - Sent-but-unacknowledged is terminal `unknown_state`, retained ≥10 min and
+ *   NEVER resent — including across reconnect/resync after token rotation or
+ *   epoch change. Only a never-sent request (probe gate) may be retried by
+ *   the caller with the same id.
+ */
+
+import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile, realpath, stat } from 'node:fs/promises'
+import { Socket } from 'node:net'
+import { join } from 'node:path'
+import { resolveActiveAgentDir } from '../agent-dir'
+
+/** Bridge wire protocol this client speaks (spec A1 bumps the bridge 1 → 2). */
+export const OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION = 2
+/** Total probe budget: identity + connect + auth + status (spec B0: ≤2s). */
+export const PROBE_DEADLINE_MS = 2_000
+/** Per-request ack budget; exceeding it is `unknown_state`, never a retryguess. */
+export const ACK_DEADLINE_MS = 5_000
+/** How long a verified connection is trusted without live identity re-query. */
+export const VERIFIED_TTL_MS = 30_000
+/** Definitive bridge failures are replayed from cache for this long (spec A1). */
+export const FAILED_RETENTION_MS = 60_000
+/** Unknown-window retention floor (spec: min 10 minutes). */
+export const UNKNOWN_RETENTION_MS = 10 * 60_000
+/** Admitted acks retained for duplicate replay. */
+export const ADMITTED_RETENTION_MS = 10 * 60_000
+export const MAX_DEDUPE_ENTRIES = 500
+/** Mirrors the bridge: a line over 1 MiB destroys the socket. */
+const MAX_LINE_BYTES = 1024 * 1024
+export const PROCESS_START_UNKNOWN = 'UNKNOWN'
+const LINUX_IDENTITY_PREFIX = 'linux-v1:'
+
+export type ProbeState = 'absent' | 'unsupported' | 'unverified' | 'verified-owner'
+
+export interface BridgeBinding {
+  sessionId: string
+  pathHash: string
+  leaseId: string
+  ownerEpoch: number
+  generation: number
+}
+
+export interface ProbeResult {
+  state: ProbeState
+  sessionFile: string
+  pathHash: string
+  /** Human/machine-readable reason for non-verified states; never sent on the wire. */
+  reason?: string
+  pid?: number
+  port?: number
+  protocolVersion?: number
+  generation?: number
+  sessionId?: string
+  /** Present only when `state === 'verified-owner'`. */
+  binding?: BridgeBinding
+  /** Rev6 advertisement passthrough (host-owned attachment store dir), untouched. */
+  attachmentStoreDir?: string
+}
+
+export type OwnerPromptMode = 'prompt' | 'steer' | 'followUp'
+
+export interface BridgeImageRef {
+  path: string
+  sha256: string
+  mime: string
+  size: number
+}
+
+export interface OwnerPromptRequest {
+  sessionFile: string
+  /** Wire `id` and dedupe key: the host request id (= clientMessageId). */
+  requestId: string
+  mode: OwnerPromptMode
+  text: string
+  images?: BridgeImageRef[]
+  /** Dedupe namespace (spec B3 key); defaults to `'host'`. */
+  callerNamespace?: string
+}
+
+export type PromptOutcome =
+  | { kind: 'admitted'; requestId: string; admissionState: string; pendingWork?: Record<string, number | boolean> }
+  | { kind: 'pending'; requestId: string }
+
+export interface OwnerAbortRequest {
+  sessionFile: string
+  requestId?: string
+}
+
+export interface OwnerAbortOutcome {
+  accepted: true
+}
+
+/**
+ * Live process-start identity lookup. Returns the canonical identity string
+ * for `pid`, or `null` when the OS cannot prove one (dead, permission,
+ * unsupported platform) — `null` always fails closed to `unverified`.
+ */
+export interface ProcessIdentityProvider {
+  getStartIdentity(pid: number): Promise<string | null>
+}
+
+export interface BridgeClientOptions {
+  /** Override the discovery directory (default `<agentDir>/owner-bridge`). */
+  bridgeDir?: string
+  identityProvider?: ProcessIdentityProvider
+  /**
+   * Client-level authorization, checked BEFORE any dedupe-cache lookup
+   * (spec B3). Its errors propagate unchanged and touch neither cache nor wire.
+   */
+  authorizePrompt?: (req: OwnerPromptRequest) => void | Promise<void>
+  authorizeAbort?: (req: OwnerAbortRequest) => void | Promise<void>
+  probeDeadlineMs?: number
+  ackDeadlineMs?: number
+  verifiedTtlMs?: number
+  failedRetentionMs?: number
+  unknownRetentionMs?: number
+  admittedRetentionMs?: number
+  maxEntries?: number
+  /** Injectable clock for TTL/retention bookkeeping (deadlines stay real-time). */
+  now?: () => number
+}
+
+/** Coded client/bridge failure. `probeState` is set when the probe gate refused to send. */
+export class BridgeClientError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly probeState?: ProbeState,
+  ) {
+    super(message)
+    this.name = 'BridgeClientError'
+  }
+}
+
+interface BridgeResponseFrame {
+  type: 'response'
+  id?: unknown
+  method?: unknown
+  success?: unknown
+  data?: unknown
+  error?: unknown
+}
+
+interface PendingWireRequest {
+  id: string
+  timer: ReturnType<typeof setTimeout>
+  settled: boolean
+  resolve: (frame: BridgeResponseFrame) => void
+  reject: (err: Error) => void
+  /** Runs exactly once when the socket dies/times out before a response. */
+  onLost: () => void
+}
+
+interface LiveConnection {
+  pathHash: string
+  socket: Socket
+  binding: BridgeBinding
+  generation: number
+  pid: number
+  startIdentity: string
+  discoveryIdentity: string
+  verifiedAt: number
+  expiresAt: number
+  dead: boolean
+  buffer: string
+  pending: Map<string, PendingWireRequest>
+  authPhase: boolean
+  resolveAuth: ((ok: boolean) => void) | undefined
+}
+
+type DedupeEntry =
+  | { state: 'in-flight'; fingerprint: string }
+  | { state: 'admitted'; fingerprint: string; outcome: Extract<PromptOutcome, { kind: 'admitted' }>; expiresAt: number }
+  | { state: 'failed'; fingerprint: string; code: string; message: string; expiresAt: number }
+  | { state: 'unknown'; fingerprint: string; expiresAt: number }
+
+interface Advertisement {
+  pid?: unknown
+  port?: unknown
+  tokenFingerprint?: unknown
+  sessionId?: unknown
+  writerState?: unknown
+  protocolVersion?: unknown
+  pidStartIdentity?: unknown
+  generation?: unknown
+  attachmentStoreDir?: unknown
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for unit tests)
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical transcript identity string, replicating the SDK's
+ * `canonicalTranscriptIdentityPath` (session-open-lease.ts): realpath first
+ * (caller supplies the real path), Windows separator + case fold. The SDK
+ * helper is not exported from the package entry yet (spec A5); swap this to
+ * the SDK export when A5 lands — the algorithm is frozen by existing
+ * discovery files on disk, so the outputs must stay identical.
+ */
+export function canonicalTranscriptIdentityString(realPath: string): string {
+  return process.platform === 'win32' ? realPath.replace(/\//g, '\\').toLowerCase() : realPath
+}
+
+export function hashCanonicalIdentity(identity: string): string {
+  return createHash('sha256').update(identity, 'utf8').digest('hex')
+}
+
+/** pathHash for a session file: `<bridgeDir>/<pathHash>.json` discovery name. */
+export async function canonicalTranscriptPathHash(sessionFile: string): Promise<string> {
+  let real = sessionFile
+  try {
+    real = await realpath(sessionFile)
+  } catch {
+    // Missing file: the SDK falls back to the raw path, and so do we.
+  }
+  return hashCanonicalIdentity(canonicalTranscriptIdentityString(real))
+}
+
+/**
+ * Normalize a Windows process creation timestamp exactly like the SDK
+ * inventory (`normalizeProcessStartUtc`, session-open-lease.ts): accepts CIM
+ * DMTF (`20260105093000.123456+420`) and the fixed ISO form, returns
+ * `YYYY-MM-DDTHH:mm:ss.ffffffZ`, or `UNKNOWN` when unprovable.
+ */
+export function normalizeWindowsProcessStartUtc(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return PROCESS_START_UNKNOWN
+  const value = raw.trim()
+  if (!value) return PROCESS_START_UNKNOWN
+
+  const isoMatch = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/)
+  if (isoMatch) {
+    const [year, month, day, hour, minute, second] = isoMatch.slice(1, 7).map(Number)
+    if (!isValidProcessStartParts(year!, month!, day!, hour!, minute!, second!)) return PROCESS_START_UNKNOWN
+    return value
+  }
+
+  const dmtf = value.match(
+    /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{6})(?:([+-])(\d{3})|([+-])(\d{2})(\d{2})|Z)?$/,
+  )
+  if (dmtf) {
+    const [, y, mo, d, h, mi, s, micros, signMinutes, offsetMinutesRaw, signHours, offH, offM] = dmtf
+    const year = Number(y), month = Number(mo), day = Number(d)
+    const hour = Number(h), minute = Number(mi), second = Number(s)
+    if (!isValidProcessStartParts(year, month, day, hour, minute, second)) return PROCESS_START_UNKNOWN
+    let offsetMinutes = 0
+    if (signMinutes && offsetMinutesRaw) {
+      const offset = Number(offsetMinutesRaw)
+      if (offset > 999) return PROCESS_START_UNKNOWN
+      offsetMinutes = (signMinutes === '+' ? 1 : -1) * offset
+    } else if (signHours && offH && offM) {
+      const hours = Number(offH)
+      const minutes = Number(offM)
+      if (hours > 23 || minutes > 59) return PROCESS_START_UNKNOWN
+      offsetMinutes = (signHours === '+' ? 1 : -1) * (hours * 60 + minutes)
+    }
+    const localTime = new Date(0)
+    localTime.setUTCFullYear(year, month - 1, day)
+    localTime.setUTCHours(hour, minute, second, 0)
+    const instant = new Date(localTime.getTime() - offsetMinutes * 60_000)
+    if (Number.isNaN(instant.getTime()) || instant.getUTCFullYear() < 0 || instant.getUTCFullYear() > 9999) {
+      return PROCESS_START_UNKNOWN
+    }
+    return formatProcessStartUtc(instant, micros!)
+  }
+
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return PROCESS_START_UNKNOWN
+  return formatProcessStartUtc(parsed, '000000')
+}
+
+function isValidProcessStartParts(year: number, month: number, day: number, hour: number, minute: number, second: number): boolean {
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 30, 31, 30, 31][month - 1]!
+  return day >= 1 && day <= daysInMonth
+}
+
+function formatProcessStartUtc(date: Date, micros: string): string {
+  const pad = (input: number, width: number) => String(input).padStart(width, '0')
+  return (
+    `${pad(date.getUTCFullYear(), 4)}-${pad(date.getUTCMonth() + 1, 2)}-${pad(date.getUTCDate(), 2)}` +
+    `T${pad(date.getUTCHours(), 2)}:${pad(date.getUTCMinutes(), 2)}:${pad(date.getUTCSeconds(), 2)}` +
+    `.${micros}Z`
+  )
+}
+
+/** Parse field 22 (starttime) from `/proc/<pid>/stat`, `comm`-safe. */
+export function parseLinuxStartTicks(statContent: string): string | null {
+  const close = statContent.lastIndexOf(')')
+  if (close < 0) return null
+  const rest = statContent.slice(close + 2).trim().split(/\s+/)
+  // rest[0] is field 3 (state); starttime is field 22 → index 19.
+  const ticks = rest[19]
+  return ticks && /^\d+$/.test(ticks) ? ticks : null
+}
+
+/** Linux identity format frozen by spec A3/T2b: `linux-v1:{bootId}:{startTicks}`. */
+export function formatLinuxV1Identity(bootId: string, startTicks: string): string {
+  return `${LINUX_IDENTITY_PREFIX}${bootId}:${startTicks}`
+}
+
+/**
+ * True when the live identity proves the advertised one. Linux identities
+ * compare verbatim; Windows timestamps compare after SDK normalization so a
+ * raw DMTF advertisement and an ISO live value (or vice versa) still match,
+ * while any real difference (PID reuse) does not.
+ */
+export function processIdentitiesMatch(live: string | null, advertised: string): boolean {
+  if (!live || !advertised) return false
+  // Verbatim equality is proof for any format (linux-v1, future formats);
+  // the SDK `UNKNOWN` sentinel is explicitly never proof.
+  if (live === advertised && live !== PROCESS_START_UNKNOWN) return true
+  if (advertised.startsWith(LINUX_IDENTITY_PREFIX) || live.startsWith(LINUX_IDENTITY_PREFIX)) {
+    return false // verbatim check above already failed
+  }
+  const a = normalizeWindowsProcessStartUtc(advertised)
+  const b = normalizeWindowsProcessStartUtc(live)
+  return a !== PROCESS_START_UNKNOWN && a === b
+}
+
+/** Client-side dedupe fingerprint (see module doc for why binding is excluded). */
+export function computePromptFingerprint(req: { mode: OwnerPromptMode; text: string; images?: BridgeImageRef[] }): string {
+  const images = [...(req.images ?? [])]
+    .map((img) => ({ path: img.path, sha256: img.sha256, mime: img.mime, size: img.size }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  return createHash('sha256')
+    .update(JSON.stringify({ mode: req.mode, text: req.text, images }), 'utf8')
+    .digest('hex')
+}
+
+// ---------------------------------------------------------------------------
+// Platform identity providers
+// ---------------------------------------------------------------------------
+
+const win32CimProvider: ProcessIdentityProvider = {
+  getStartIdentity(pid: number): Promise<string | null> {
+    // Node exposes no process-creation-time API; mirror the SDK inventory's
+    // CIM query but asynchronously (never spawnSync — spec B0).
+    const query =
+      `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}"; ` +
+      `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { ` +
+      `$p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") }`
+    return new Promise((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', query],
+        { encoding: 'utf8', windowsHide: true, timeout: 10_000 },
+        (error, stdout) => {
+          if (error) return resolve(null)
+          const line = String(stdout).split(/\r?\n/).find((c) => c.trim() !== '')?.trim()
+          if (!line || line === '__PI_PROCESS_NOT_FOUND__') return resolve(null)
+          const normalized = normalizeWindowsProcessStartUtc(line)
+          resolve(normalized === PROCESS_START_UNKNOWN ? null : normalized)
+        },
+      )
+    })
+  },
+}
+
+const linuxProcProvider: ProcessIdentityProvider = {
+  async getStartIdentity(pid: number): Promise<string | null> {
+    try {
+      const [statContent, bootIdRaw] = await Promise.all([
+        readFile(`/proc/${Number(pid)}/stat`, 'utf8'),
+        readFile('/proc/sys/kernel/random/boot_id', 'utf8'),
+      ])
+      const bootId = bootIdRaw.trim()
+      const ticks = parseLinuxStartTicks(statContent)
+      if (!bootId || !ticks) return null
+      return formatLinuxV1Identity(bootId, ticks)
+    } catch {
+      // ENOENT (dead), permission, vanish-mid-read: all unprovable → fail closed.
+      return null
+    }
+  },
+}
+
+const nullProvider: ProcessIdentityProvider = {
+  getStartIdentity: () => Promise.resolve(null),
+}
+
+export function createPlatformIdentityProvider(): ProcessIdentityProvider {
+  if (process.platform === 'win32') return win32CimProvider
+  if (process.platform === 'linux') return linuxProcProvider
+  return nullProvider
+}
+
+// ---------------------------------------------------------------------------
+// BridgeClient
+// ---------------------------------------------------------------------------
+
+export class BridgeClient {
+  private readonly bridgeDir: string
+  private readonly identityProvider: ProcessIdentityProvider
+  private readonly authorizePrompt?: BridgeClientOptions['authorizePrompt']
+  private readonly authorizeAbort?: BridgeClientOptions['authorizeAbort']
+  private readonly probeDeadlineMs: number
+  private readonly ackDeadlineMs: number
+  private readonly verifiedTtlMs: number
+  private readonly failedRetentionMs: number
+  private readonly unknownRetentionMs: number
+  private readonly admittedRetentionMs: number
+  private readonly maxEntries: number
+  private readonly now: () => number
+
+  private readonly connections = new Map<string, LiveConnection>()
+  private readonly probing = new Map<string, Promise<ProbeResult>>()
+  private readonly dedupe = new Map<string, DedupeEntry>()
+
+  constructor(options: BridgeClientOptions = {}) {
+    this.bridgeDir = options.bridgeDir ?? join(resolveActiveAgentDir(), 'owner-bridge')
+    this.identityProvider = options.identityProvider ?? createPlatformIdentityProvider()
+    this.authorizePrompt = options.authorizePrompt
+    this.authorizeAbort = options.authorizeAbort
+    this.probeDeadlineMs = options.probeDeadlineMs ?? PROBE_DEADLINE_MS
+    this.ackDeadlineMs = options.ackDeadlineMs ?? ACK_DEADLINE_MS
+    this.verifiedTtlMs = options.verifiedTtlMs ?? VERIFIED_TTL_MS
+    this.failedRetentionMs = options.failedRetentionMs ?? FAILED_RETENTION_MS
+    this.unknownRetentionMs = options.unknownRetentionMs ?? UNKNOWN_RETENTION_MS
+    this.admittedRetentionMs = options.admittedRetentionMs ?? ADMITTED_RETENTION_MS
+    this.maxEntries = options.maxEntries ?? MAX_DEDUPE_ENTRIES
+    this.now = options.now ?? (() => Date.now())
+  }
+
+  /** Probe the TUI owner bridge for a session file (spec B0 four-state policy). */
+  probe(sessionFile: string): Promise<ProbeResult> {
+    return this.ensureVerified(sessionFile)
+  }
+
+  /**
+   * Send `owner.prompt` through the verified bridge connection, applying the
+   * spec dedupe state machine. Authorization runs first; only then is the
+   * dedupe cache consulted.
+   */
+  async prompt(req: OwnerPromptRequest): Promise<PromptOutcome> {
+    if (!req.requestId || typeof req.text !== 'string') {
+      throw new BridgeClientError('invalid_request', 'requestId and text are required')
+    }
+    if (req.mode !== 'prompt' && req.mode !== 'steer' && req.mode !== 'followUp') {
+      throw new BridgeClientError('invalid_request', `invalid mode: ${String(req.mode)}`)
+    }
+    // 1) Authorization BEFORE any dedupe-cache lookup (spec B3).
+    await this.authorizePrompt?.(req)
+
+    const namespace = req.callerNamespace ?? 'host'
+    const pathHash = await canonicalTranscriptPathHash(req.sessionFile)
+    const key = `${pathHash}\0${namespace}\0${req.requestId}`
+    const fingerprint = computePromptFingerprint(req)
+    this.pruneDedupe()
+    const prior = this.dedupe.get(key)
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) {
+        throw new BridgeClientError('invalid_request', 'requestId reused with a different payload fingerprint')
+      }
+      if (prior.state === 'in-flight') return { kind: 'pending', requestId: req.requestId }
+      if (prior.state === 'admitted') return { ...prior.outcome }
+      if (prior.state === 'failed') throw new BridgeClientError(prior.code, prior.message)
+      throw new BridgeClientError('unknown_state', 'request outcome is unknown; not resending')
+    }
+
+    this.makeRoomForNewEntry()
+    const entry: DedupeEntry = { state: 'in-flight', fingerprint }
+    this.dedupe.set(key, entry)
+
+    const probe = await this.ensureVerified(req.sessionFile)
+    const conn = probe.state === 'verified-owner' ? this.connections.get(pathHash) : undefined
+    if (probe.state !== 'verified-owner' || !conn || conn.dead) {
+      // Never sent: safe for the caller to retry later with the same id.
+      this.dedupe.delete(key)
+      throw new BridgeClientError(
+        'owner_unavailable',
+        `owner bridge not verified (probe=${probe.state}${probe.reason ? `: ${probe.reason}` : ''})`,
+        probe.state,
+      )
+    }
+
+    const payload = {
+      type: 'owner.prompt' as const,
+      id: req.requestId,
+      mode: req.mode,
+      text: req.text,
+      source: 'remote-inject' as const,
+      binding: { ...conn.binding },
+      ...(req.images && req.images.length > 0 ? { images: req.images } : {}),
+    }
+
+    let frame: BridgeResponseFrame
+    try {
+      frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => this.markUnknown(key, entry))
+    } catch (err) {
+      // sendRequest already transitioned the entry to unknown via onLost when
+      // the request had been handed to the socket; a timeout rejects here too
+      // AFTER onLost ran. Definitive bridge errors arrive as frames, not throws.
+      if (this.dedupe.get(key) === entry && (entry as DedupeEntry).state === 'in-flight') {
+        this.markUnknown(key, entry)
+      }
+      throw err
+    }
+
+    if (frame.success === true) {
+      const data = isRecord(frame.data) ? frame.data : undefined
+      const admissionState = typeof data?.admissionState === 'string' ? data.admissionState : undefined
+      if (!admissionState) {
+        // Malformed success ack violates the frozen wire: treat as unknown.
+        this.markUnknown(key, entry)
+        throw new BridgeClientError('unknown_state', 'malformed owner.prompt ack (missing admissionState)')
+      }
+      const outcome: Extract<PromptOutcome, { kind: 'admitted' }> = {
+        kind: 'admitted',
+        requestId: req.requestId,
+        admissionState,
+        ...(isRecord(data?.pendingWork) ? { pendingWork: data.pendingWork as Record<string, number | boolean> } : {}),
+      }
+      this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs })
+      return outcome
+    }
+
+    const { code, message } = bridgeError(frame)
+    this.dedupe.set(key, { state: 'failed', fingerprint, code, message, expiresAt: this.now() + this.failedRetentionMs })
+    if (code === 'generation_stale' || code === 'not_owner') {
+      // Binding snapshot is stale: force reconnect + resync on the next call.
+      this.invalidateConnection(pathHash)
+    }
+    throw new BridgeClientError(code, message)
+  }
+
+  /** Send `owner.abort` (signal-accepted semantics, spec A1). Never returns a fake accepted. */
+  async abort(req: OwnerAbortRequest): Promise<OwnerAbortOutcome> {
+    await this.authorizeAbort?.(req)
+    const pathHash = await canonicalTranscriptPathHash(req.sessionFile)
+    const probe = await this.ensureVerified(req.sessionFile)
+    const conn = probe.state === 'verified-owner' ? this.connections.get(pathHash) : undefined
+    if (probe.state !== 'verified-owner' || !conn || conn.dead) {
+      throw new BridgeClientError(
+        'owner_unavailable',
+        `owner bridge not verified (probe=${probe.state}${probe.reason ? `: ${probe.reason}` : ''})`,
+        probe.state,
+      )
+    }
+    const payload = {
+      type: 'owner.abort' as const,
+      id: req.requestId && req.requestId.length > 0 ? req.requestId : `abort-${randomUUID()}`,
+      binding: { ...conn.binding },
+    }
+    let frame: BridgeResponseFrame
+    try {
+      frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => {
+        // Abort has no dedupe entry; loss is surfaced by sendRequest's reject.
+      })
+    } catch (err) {
+      throw err // unknown_state on timeout/socket loss — never claim accepted
+    }
+    if (frame.success === true) {
+      const data = isRecord(frame.data) ? frame.data : undefined
+      if (data?.accepted !== true) {
+        throw new BridgeClientError('unknown_state', 'malformed owner.abort ack (accepted !== true)')
+      }
+      return { accepted: true }
+    }
+    const { code, message } = bridgeError(frame)
+    if (code === 'generation_stale' || code === 'not_owner') this.invalidateConnection(pathHash)
+    throw new BridgeClientError(code, message)
+  }
+
+  /** Destroy all sockets (shutdown/tests). Pending prompts settle as unknown. */
+  close(): void {
+    for (const conn of [...this.connections.values()]) this.destroyConnection(conn)
+    this.connections.clear()
+    this.probing.clear()
+  }
+
+  // -- probe / verify -------------------------------------------------------
+
+  private ensureVerified(sessionFile: string): Promise<ProbeResult> {
+    const inFlight = this.probing.get(sessionFile)
+    if (inFlight) return inFlight
+    const run = this.doProbe(sessionFile).finally(() => {
+      if (this.probing.get(sessionFile) === run) this.probing.delete(sessionFile)
+    })
+    this.probing.set(sessionFile, run)
+    return run
+  }
+
+  private async doProbe(sessionFile: string): Promise<ProbeResult> {
+    const startedAt = Date.now()
+    const pathHash = await canonicalTranscriptPathHash(sessionFile)
+    const base: Pick<ProbeResult, 'sessionFile' | 'pathHash'> = { sessionFile, pathHash }
+    const discoveryPath = join(this.bridgeDir, `${pathHash}.json`)
+
+    let raw: string
+    let discoveryIdentity: string
+    try {
+      const [content, st] = await Promise.all([
+        readFile(discoveryPath, 'utf8'),
+        stat(discoveryPath),
+      ])
+      raw = content
+      discoveryIdentity = `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`
+    } catch {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'absent', reason: 'no discovery file' }
+    }
+
+    let adv: Advertisement
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (!isRecord(parsed)) throw new Error('advertisement is not an object')
+      adv = parsed
+    } catch {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'malformed discovery advertisement' }
+    }
+
+    const protocolVersion = typeof adv.protocolVersion === 'number' ? adv.protocolVersion : 1
+    if (protocolVersion !== OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION) {
+      this.invalidateConnection(pathHash)
+      return {
+        ...base,
+        state: 'unsupported',
+        reason: `protocol ${protocolVersion} < ${OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION} (or newer than supported)`,
+        protocolVersion,
+        ...(typeof adv.pid === 'number' ? { pid: adv.pid } : {}),
+        ...(typeof adv.sessionId === 'string' ? { sessionId: adv.sessionId } : {}),
+      }
+    }
+
+    const pid = adv.pid
+    const port = adv.port
+    const generation = adv.generation
+    const sessionId = adv.sessionId
+    const pidStartIdentity = adv.pidStartIdentity
+    const tokenFingerprint = adv.tokenFingerprint
+    if (
+      typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 ||
+      typeof port !== 'number' || !Number.isInteger(port) || port <= 0 ||
+      typeof generation !== 'number' || !Number.isInteger(generation) || generation < 0 ||
+      typeof sessionId !== 'string' || sessionId.length === 0 ||
+      typeof pidStartIdentity !== 'string' || pidStartIdentity.length === 0 ||
+      typeof tokenFingerprint !== 'string' || tokenFingerprint.length === 0
+    ) {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'advertisement missing v2 fields', protocolVersion }
+    }
+    const attachmentStoreDir = typeof adv.attachmentStoreDir === 'string' ? adv.attachmentStoreDir : undefined
+    const partial = {
+      pid,
+      port,
+      protocolVersion,
+      generation,
+      sessionId,
+      ...(attachmentStoreDir ? { attachmentStoreDir } : {}),
+    }
+
+    // Fast path: live connection whose discovery identity + generation still
+    // match and whose verified TTL has not lapsed. Any drift (rotate rewrites
+    // the file; PID changes rewrite it too) falls through to a full reprobe.
+    const existing = this.connections.get(pathHash)
+    if (
+      existing && !existing.dead && !existing.socket.destroyed &&
+      existing.generation === generation &&
+      existing.discoveryIdentity === discoveryIdentity &&
+      existing.pid === pid &&
+      this.now() < existing.expiresAt
+    ) {
+      return { ...base, state: 'verified-owner', binding: { ...existing.binding }, ...partial }
+    }
+
+    const remainingMs = () => this.probeDeadlineMs - (Date.now() - startedAt)
+    if (remainingMs() <= 0) {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'probe deadline exceeded before identity check', ...partial }
+    }
+
+    // Identity: live process start must prove the advertised identity.
+    let liveIdentity: string | null
+    try {
+      liveIdentity = await raceDeadline(this.identityProvider.getStartIdentity(pid), remainingMs())
+    } catch {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'probe deadline exceeded during identity check', ...partial }
+    }
+    if (!liveIdentity || !processIdentitiesMatch(liveIdentity, pidStartIdentity)) {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'pid start identity mismatch (dead or PID reuse)', ...partial }
+    }
+
+    // Token file must match the advertised fingerprint (stale/race guard).
+    let token: string
+    try {
+      token = (await readFile(join(this.bridgeDir, `${pathHash}.token`), 'utf8')).trim()
+    } catch {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'token file unreadable', ...partial }
+    }
+    if (!token || createHash('sha256').update(token, 'utf8').digest('hex').slice(0, 32) !== tokenFingerprint) {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'token fingerprint mismatch', ...partial }
+    }
+
+    if (remainingMs() <= 0) {
+      this.invalidateConnection(pathHash)
+      return { ...base, state: 'unverified', reason: 'probe deadline exceeded before connect', ...partial }
+    }
+
+    // Connect + auth + status inside the same 2s budget.
+    const conn = this.createConnection(pathHash)
+    try {
+      await raceDeadline(
+        new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => reject(err)
+          conn.socket.once('error', onError)
+          conn.socket.connect(port, '127.0.0.1', () => {
+            conn.socket.off('error', onError)
+            resolve()
+          })
+        }),
+        remainingMs(),
+      )
+      conn.socket.write(`${JSON.stringify({ type: 'auth', token })}\n`)
+      const authed = await raceDeadline(waitForAuth(conn), remainingMs())
+      if (!authed) throw new Error('bridge auth refused')
+
+      const statusId = `__probe_status_${randomUUID()}`
+      const statusFrame = await this.sendRequest(
+        conn,
+        { type: 'owner.status', id: statusId },
+        Math.max(remainingMs(), 1),
+        () => {},
+        true,
+      )
+      if (statusFrame.success !== true || !isRecord(statusFrame.data)) throw new Error('owner.status failed')
+      const status = statusFrame.data
+      if (typeof status.protocolVersion === 'number' && status.protocolVersion !== OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION) {
+        throw new Error('status protocol mismatch')
+      }
+      const leaseId = status.leaseId
+      const ownerEpoch = status.ownerEpoch
+      const statusSessionId = status.sessionId
+      if (
+        typeof leaseId !== 'string' || leaseId.length === 0 ||
+        typeof ownerEpoch !== 'number' || !Number.isInteger(ownerEpoch) ||
+        statusSessionId !== sessionId
+      ) {
+        throw new Error('owner.status binding incomplete/mismatched')
+      }
+
+      const binding: BridgeBinding = { sessionId, pathHash, leaseId, ownerEpoch, generation }
+      conn.binding = binding
+      conn.generation = generation
+      conn.pid = pid
+      conn.startIdentity = liveIdentity
+      conn.discoveryIdentity = discoveryIdentity
+      conn.verifiedAt = this.now()
+      conn.expiresAt = this.now() + this.verifiedTtlMs
+      conn.authPhase = false
+      return { ...base, state: 'verified-owner', binding: { ...binding }, ...partial }
+    } catch {
+      this.destroyConnection(conn)
+      if (this.connections.get(pathHash) === conn) this.connections.delete(pathHash)
+      return { ...base, state: 'unverified', reason: 'connect/auth/status failed or probe deadline exceeded', ...partial }
+    }
+  }
+
+  // -- connection bookkeeping ----------------------------------------------
+
+  private createConnection(pathHash: string): LiveConnection {
+    const previous = this.connections.get(pathHash)
+    if (previous) this.destroyConnection(previous)
+    const socket = new Socket()
+    socket.setEncoding('utf8')
+    const conn: LiveConnection = {
+      pathHash,
+      socket,
+      binding: { sessionId: '', pathHash, leaseId: '', ownerEpoch: 0, generation: -1 },
+      generation: -1,
+      pid: 0,
+      startIdentity: '',
+      discoveryIdentity: '',
+      verifiedAt: 0,
+      expiresAt: 0,
+      dead: false,
+      buffer: '',
+      pending: new Map(),
+      authPhase: true,
+      resolveAuth: undefined,
+    }
+    this.connections.set(pathHash, conn)
+    socket.on('data', (chunk: string) => this.onSocketData(conn, chunk))
+    socket.on('error', () => this.onSocketLost(conn))
+    socket.on('close', () => this.onSocketLost(conn))
+    return conn
+  }
+
+  private onSocketData(conn: LiveConnection, chunk: string): void {
+    conn.buffer += chunk
+    if (Buffer.byteLength(conn.buffer, 'utf8') > MAX_LINE_BYTES) {
+      // Frame too large: the bridge destroys oversized sockets; mirror that.
+      this.destroyConnection(conn)
+      return
+    }
+    let newline = conn.buffer.indexOf('\n')
+    while (newline !== -1) {
+      const line = conn.buffer.slice(0, newline).replace(/\r$/, '')
+      conn.buffer = conn.buffer.slice(newline + 1)
+      if (line.length > 0) this.onSocketLine(conn, line)
+      newline = conn.buffer.indexOf('\n')
+    }
+  }
+
+  private onSocketLine(conn: LiveConnection, line: string): void {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return // garbled line: ignore, pending requests keep their deadlines
+    }
+    if (!isRecord(parsed)) return
+    if (conn.authPhase && parsed.type === 'auth_result') {
+      const resolve = conn.resolveAuth
+      conn.resolveAuth = undefined
+      resolve?.(parsed.success === true)
+      return
+    }
+    if (parsed.type !== 'response' || typeof parsed.id !== 'string') return
+    const pending = conn.pending.get(parsed.id)
+    if (!pending) return
+    conn.pending.delete(parsed.id)
+    clearTimeout(pending.timer)
+    if (!pending.settled) {
+      pending.settled = true
+      pending.resolve(parsed as unknown as BridgeResponseFrame)
+    }
+  }
+
+  private onSocketLost(conn: LiveConnection): void {
+    if (conn.dead) return
+    conn.dead = true
+    conn.resolveAuth?.(false)
+    conn.resolveAuth = undefined
+    for (const pending of conn.pending.values()) {
+      clearTimeout(pending.timer)
+      if (!pending.settled) {
+        pending.settled = true
+        pending.onLost()
+        pending.reject(new BridgeClientError('unknown_state', 'bridge connection lost with request in flight'))
+      }
+    }
+    conn.pending.clear()
+  }
+
+  private destroyConnection(conn: LiveConnection): void {
+    try {
+      conn.socket.destroy()
+    } catch {
+      // already gone
+    }
+    this.onSocketLost(conn)
+  }
+
+  private invalidateConnection(pathHash: string): void {
+    const conn = this.connections.get(pathHash)
+    if (!conn) return
+    this.connections.delete(pathHash)
+    this.destroyConnection(conn)
+  }
+
+  // -- wire send ------------------------------------------------------------
+
+  private sendRequest(
+    conn: LiveConnection,
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    onLost: () => void,
+    internal = false,
+  ): Promise<BridgeResponseFrame> {
+    const id = String(payload.id ?? '')
+    return new Promise<BridgeResponseFrame>((resolve, reject) => {
+      if (conn.dead || conn.socket.destroyed) {
+        onLost()
+        reject(internal
+          ? new Error('connection dead')
+          : new BridgeClientError('unknown_state', 'bridge connection lost before send'))
+        return
+      }
+      const entry: PendingWireRequest = {
+        id,
+        settled: false,
+        resolve,
+        reject,
+        onLost,
+        timer: setTimeout(() => {
+          if (entry.settled) return
+          entry.settled = true
+          conn.pending.delete(id)
+          onLost()
+          reject(internal
+            ? new Error('probe deadline exceeded during owner.status')
+            : new BridgeClientError('unknown_state', 'owner bridge ack timeout; outcome unknown, not resending'))
+        }, Math.max(timeoutMs, 1)),
+      }
+      entry.timer.unref?.()
+      conn.pending.set(id, entry)
+      try {
+        conn.socket.write(`${JSON.stringify(payload)}\n`)
+      } catch {
+        clearTimeout(entry.timer)
+        conn.pending.delete(id)
+        if (!entry.settled) {
+          entry.settled = true
+          onLost()
+          reject(internal
+            ? new Error('connection dead')
+            : new BridgeClientError('unknown_state', 'bridge connection lost during send; outcome unknown'))
+        }
+      }
+    })
+  }
+
+  // -- dedupe bookkeeping ---------------------------------------------------
+
+  private markUnknown(key: string, expected: DedupeEntry): void {
+    const current = this.dedupe.get(key)
+    if (current !== expected || current.state !== 'in-flight') return
+    this.dedupe.set(key, {
+      state: 'unknown',
+      fingerprint: current.fingerprint,
+      expiresAt: this.now() + this.unknownRetentionMs,
+    })
+  }
+
+  private pruneDedupe(): void {
+    const now = this.now()
+    for (const [key, entry] of this.dedupe) {
+      if (entry.state !== 'in-flight' && entry.expiresAt <= now) this.dedupe.delete(key)
+    }
+  }
+
+  private makeRoomForNewEntry(): void {
+    this.pruneDedupe()
+    if (this.dedupe.size < this.maxEntries) return
+    // Evict oldest non-pinned entries; in-flight entries are pinned to settle.
+    for (const [key, entry] of this.dedupe) {
+      if (this.dedupe.size < this.maxEntries) break
+      if (entry.state !== 'in-flight') this.dedupe.delete(key)
+    }
+    if (this.dedupe.size >= this.maxEntries) {
+      throw new BridgeClientError('rate_limited', 'bridge client dedupe cache is full of in-flight requests')
+    }
+  }
+}
+
+function waitForAuth(conn: LiveConnection): Promise<boolean> {
+  return new Promise((resolve) => {
+    conn.resolveAuth = resolve
+  })
+}
+
+function raceDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('deadline')), Math.max(ms, 1))
+    timer.unref?.()
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      },
+    )
+  })
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function bridgeError(frame: BridgeResponseFrame): { code: string; message: string } {
+  if (isRecord(frame.error) && typeof frame.error.code === 'string') {
+    return {
+      code: frame.error.code,
+      message: typeof frame.error.message === 'string' && frame.error.message ? frame.error.message : frame.error.code,
+    }
+  }
+  return { code: 'owner_unavailable', message: 'owner bridge request failed' }
+}
