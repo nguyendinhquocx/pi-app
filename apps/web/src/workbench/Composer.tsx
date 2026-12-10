@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ArrowUp, ChevronDown, ChevronRight, Paperclip } from 'lucide-react'
+import { ArrowUp, ChevronDown, Paperclip } from 'lucide-react'
 import type { CommandInfo } from '@shared/remote'
 import type { ContextStats, SessionUsage } from '@shared/remote'
 import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
@@ -26,30 +26,35 @@ function messageId(): string {
   return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
 
-const RECENT_MODELS_KEY = 'li-web-recent-models'
-
-/** Device-local recent models (spec T2: device-local prefs never reach the host). */
-export function readRecentModels(): string[] {
-  try {
-    const raw = localStorage.getItem(RECENT_MODELS_KEY)
-    const parsed = raw ? (JSON.parse(raw) as unknown) : []
-    return Array.isArray(parsed) ? parsed.filter((m): m is string => typeof m === 'string').slice(0, 5) : []
-  } catch {
-    return []
-  }
-}
-
-function rememberRecentModel(id: string): void {
-  try {
-    const next = [id, ...readRecentModels().filter((m) => m !== id)].slice(0, 5)
-    localStorage.setItem(RECENT_MODELS_KEY, JSON.stringify(next))
-  } catch { /* private mode */ }
-}
-
 const MODE_LABEL: Record<'prompt' | 'steer' | 'followUp', string> = { prompt: 'Gửi', steer: 'Steer', followUp: 'Follow-up' }
 
-/** Searchable model popover (spec T4 UX contract): recents first, provider groups collapsed
- * except the active one — mirrors the LiX desktop picker instead of dumping the whole catalog. */
+/**
+ * Models the owner actually runs — the picker shows exactly these flat rows when the
+ * host catalog reports them (add an id here when a new model joins the rotation).
+ * Hosts without any curated model fall back to the full catalog, still flat.
+ */
+const CURATED_MODEL_IDS = [
+  'openai-codex/gpt-6-luna',
+  'openai-codex/gpt-6.1-terra',
+  'openai-codex/gpt-6.2-sol',
+  'zai/glm-5.3-flash',
+  'meta/muse-ember-1.1',
+  'deepseek/deepseek-flash',
+] as const
+
+/** `gpt-6.2-sol [openai-codex]` — short id plus provider, mirroring the Li TUI picker. */
+function modelRowLabel(m: ModelOption): string {
+  const slash = m.id.indexOf('/')
+  const short = slash > 0 ? m.id.slice(slash + 1) : m.id
+  const provider = m.provider || (slash > 0 ? m.id.slice(0, slash) : '')
+  return provider ? `${short} [${provider}]` : short
+}
+
+function syntheticModel(id: string): ModelOption {
+  const slash = id.indexOf('/')
+  return { id, name: id, provider: slash > 0 ? id.slice(0, slash) : undefined }
+}
+
 function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   models: ModelOption[]
   current: string | null
@@ -58,15 +63,13 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   onError(message: string): void
 }) {
   const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  // Optimistic selection (spec T4): reflect the picked model immediately, never let the last
+  // Optimistic selection: reflect the picked model immediately, never let the last
   // turn's meta.model overwrite it before the next turn arrives.
   const [pending, setPending] = useState<string | null>(null)
   const [modelChangeInFlight, setModelChangeInFlight] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
-  const inputRef = useRef<HTMLInputElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     // Session switch resets the optimistic override; the host truth takes over again.
@@ -79,7 +82,7 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   }, [current, pending])
   useEffect(() => {
     if (!open) return
-    inputRef.current?.focus()
+    popoverRef.current?.focus()
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Element && !event.target.closest('.model-picker')) setOpen(false)
     }
@@ -88,81 +91,25 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   }, [open])
 
   const effective = pending ?? current
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return models
-    return models.filter((m) => `${m.id} ${m.name} ${m.provider ?? ''}`.toLowerCase().includes(q))
-  }, [models, query])
-  const searching = query.trim().length > 0
-  const recentModels = useMemo(() => {
-    if (searching) return []
-    const recents = readRecentModels()
-    const seen = new Set<string>()
-    const rows: ModelOption[] = []
-    for (const id of recents) {
-      const m = filtered.find((item) => item.id === id)
-      if (m && !seen.has(m.id)) { rows.push(m); seen.add(m.id) }
+  const rows = useMemo(() => {
+    const byId = new Map(models.map((m) => [m.id, m]))
+    const curated = CURATED_MODEL_IDS.filter((id) => byId.has(id))
+    const baseIds = curated.length > 0 ? [...curated] : models.map((m) => m.id)
+    const list = baseIds.map((id) => byId.get(id) ?? syntheticModel(id))
+    if (effective && !list.some((m) => m.id === effective)) {
+      list.unshift(byId.get(effective) ?? syntheticModel(effective))
     }
-    return rows
-  }, [filtered, searching])
-  const grouped = useMemo(() => {
-    const map = new Map<string, ModelOption[]>()
-    for (const m of filtered) {
-      if (!searching && recentModels.some((r) => r.id === m.id)) continue
-      const key = m.provider || 'Khác'
-      const list = map.get(key) ?? []
-      list.push(m)
-      map.set(key, list)
-    }
-    return [...map.entries()]
-  }, [filtered, recentModels, searching])
-  const visibleGroups = useMemo(
-    () => grouped.map(([provider, list]) => ({
-      provider,
-      list,
-      open: searching || collapsed[provider] === undefined ? provider === (models.find((m) => m.id === effective)?.provider || 'Khác') || searching : !collapsed[provider],
-    })),
-    [grouped, collapsed, effective, models, searching],
-  )
-  const flat = useMemo(
-    () => [...recentModels, ...visibleGroups.flatMap((g) => (g.open ? g.list : []))],
-    [recentModels, visibleGroups],
-  )
+    return list
+  }, [models, effective])
   const currentName = models.find((m) => m.id === effective)?.name ?? effective
-
-  const renderOption = (m: ModelOption) => {
-    const index = flat.indexOf(m)
-    const selected = m.id === effective
-    return (
-      <li key={m.id}>
-        <button
-          id={`model-opt-${index}`}
-          role="option"
-          aria-selected={selected}
-          data-model-id={m.id}
-          className={`model-option ${index === active ? 'active' : ''}`}
-          onMouseEnter={() => setActive(index)}
-          onClick={() => void pick(m.id)}
-        >
-          <span className="model-option-name">{m.name || m.id}</span>
-          {m.group && <span className="model-option-group">{m.group}</span>}
-          {selected && <span className="model-option-check" aria-hidden="true">✓</span>}
-          {selected && <span className="sr-only">đang dùng</span>}
-        </button>
-      </li>
-    )
-  }
 
   const close = (): void => {
     setOpen(false)
-    setQuery('')
     triggerRef.current?.focus()
   }
 
   const pick = async (id: string): Promise<void> => {
     setOpen(false)
-    setQuery('')
-    rememberRecentModel(id)
     setPending(id)
     setModelChangeInFlight(true)
     triggerRef.current?.focus()
@@ -177,8 +124,8 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   }
 
   const move = (delta: number): void => {
-    if (flat.length === 0) return
-    setActive((i) => (i + delta + flat.length) % flat.length)
+    if (rows.length === 0) return
+    setActive((i) => (i + delta + rows.length) % rows.length)
   }
 
   return (
@@ -193,8 +140,7 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
         onClick={() => {
           if (open) { close(); return }
           setOpen(true)
-          setQuery('')
-          setActive(Math.max(0, models.findIndex((m) => m.id === effective)))
+          setActive(Math.max(0, rows.findIndex((m) => m.id === effective)))
         }}
       >
         <span className="model-trigger-label">{currentName ?? 'Model'}</span>
@@ -207,59 +153,51 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
         <ChevronDown size={14} aria-hidden="true" />
       </button>
       {open && (
-        <div className="model-popover" role="group" aria-label="Chọn model">
-          <input
-            ref={inputRef}
-            value={query}
-            onChange={(e) => { setQuery(e.target.value); setActive(0) }}
-            placeholder="Tìm model hoặc provider…"
-            aria-label="Tìm model"
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="model-option-list"
-            aria-activedescendant={flat[active] ? `model-opt-${active}` : undefined}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') { e.preventDefault(); move(1) }
-              else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1) }
-              else if (e.key === 'Home') { e.preventDefault(); setActive(0) }
-              else if (e.key === 'End') { e.preventDefault(); setActive(flat.length - 1) }
-              else if (e.key === 'Enter') {
-                e.preventDefault()
-                const target = flat[active]
-                if (target) void pick(target.id)
-              } else if (e.key === 'Escape') {
-                e.preventDefault()
-                close()
-              }
-            }}
-          />
-          {flat.length === 0 ? (
-            <p className="picker-empty" role="status">Không có model khớp “{query}”.</p>
+        <div
+          ref={popoverRef}
+          tabIndex={-1}
+          className="model-popover"
+          role="group"
+          aria-label="Chọn model"
+          aria-activedescendant={rows[active] ? `model-opt-${active}` : undefined}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown') { e.preventDefault(); move(1) }
+            else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1) }
+            else if (e.key === 'Home') { e.preventDefault(); setActive(0) }
+            else if (e.key === 'End') { e.preventDefault(); setActive(rows.length - 1) }
+            else if (e.key === 'Enter') {
+              e.preventDefault()
+              const target = rows[active]
+              if (target) void pick(target.id)
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              close()
+            }
+          }}
+        >
+          {rows.length === 0 ? (
+            <p className="picker-empty" role="status">Chưa có model nào khả dụng.</p>
           ) : (
             <ul id="model-option-list" role="listbox" aria-label="Models" className="model-list">
-              {recentModels.length > 0 && (
-                <li className="model-group model-group-recent">
-                  <div className="model-group-label">Gần đây</div>
-                  <ul role="presentation">
-                    {recentModels.map((m) => renderOption(m))}
-                  </ul>
-                </li>
-              )}
-              {visibleGroups.map(({ provider, list, open }) => (
-                <li key={provider} className={`model-group ${open ? '' : 'model-group-collapsed'}`}>
-                  <button
-                    type="button"
-                    className="model-group-label model-group-toggle"
-                    aria-expanded={open}
-                    onClick={() => setCollapsed((c) => ({ ...c, [provider]: open }))}
-                  >
-                    {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-                    {provider}
-                    <span className="model-group-count">{list.length}</span>
-                  </button>
-                  {open && <ul role="presentation">{list.map((m) => renderOption(m))}</ul>}
-                </li>
-              ))}
+              {rows.map((m, index) => {
+                const selected = m.id === effective
+                return (
+                  <li key={m.id}>
+                    <button
+                      id={`model-opt-${index}`}
+                      role="option"
+                      aria-selected={selected}
+                      data-model-id={m.id}
+                      className="model-option"
+                      onMouseEnter={() => setActive(index)}
+                      onClick={() => void pick(m.id)}
+                    >
+                      <span className="model-option-name">{modelRowLabel(m)}</span>
+                      {selected && <span className="sr-only">đang dùng</span>}
+                    </button>
+                  </li>
+                )
+              })}
             </ul>
           )}
         </div>

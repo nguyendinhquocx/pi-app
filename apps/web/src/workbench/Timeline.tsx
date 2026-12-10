@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Bot, Check, Copy } from 'lucide-react'
+import { Check, Copy } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkBreaks from 'remark-breaks'
@@ -109,7 +109,6 @@ function TurnView({ turn, sessionKey, actions }: { turn: Turn; sessionKey: strin
         <CopyButton getText={() => turn.user.text} label="Sao chép tin nhắn" />
       </div>
       <div className="turn-assistant">
-        <div className="assistant-avatar" aria-hidden="true"><Bot size={17} /></div>
         <div className="assistant-content">
           {turn.steps.map((step) => {
             // Owner UAT 2026-12-07: thinking/prose stream LIVE while the turn runs —
@@ -247,7 +246,6 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
   }, [triggerLoadOlder, setFollowState])
 
   const hasOlder = timeline.hasOlder
-  const endOfHistory = !hasOlder && olderStatus === 'idle' && timeline.turns.length > 0
   const isRunning = timeline.state.running || timeline.turns.some((turn) => turn.status === 'running')
 
   return (
@@ -280,7 +278,6 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
             </ul>
           </section>
         )}
-        {endOfHistory && <div className="older-end" aria-hidden="true">Đầu phiên</div>}
         {timeline.turns.map((turn: Turn) => (
           <TurnView key={turn.id} turn={turn} sessionKey={sessionKey} actions={actions} />
         ))}

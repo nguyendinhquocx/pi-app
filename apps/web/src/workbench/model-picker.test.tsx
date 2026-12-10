@@ -4,9 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Composer, type ModelOption } from './Composer'
 
 /**
- * Spec T4 acceptance: searchable model popover grouped by provider; every model the host
- * reports stays selectable; optimistic current model after `model.set`; keyboard combobox
- * (Arrow/Enter/Escape/Home/End) with focus return; concise no-result recovery.
+ * Flat model picker (owner UAT 2026-12-10): no search, no groups, no recents — one row
+ * per curated model the host reports, labelled `short-id [provider]`, the current model
+ * marked by aria-selected (bold via CSS). A current model outside the curated set still
+ * gets its own row so the selection is never invisible.
  */
 
 afterEach(cleanup)
@@ -19,11 +20,6 @@ const MODELS: ModelOption[] = [
   { id: 'antigravity/gemini-4-argon', name: 'Gemini 4 Argon', provider: 'antigravity', group: 'login' },
 ]
 
-afterEach(() => {
-  cleanup()
-  localStorage.clear()
-})
-
 const baseActions = {
   onSend: vi.fn(async () => undefined),
   onAbort: vi.fn(async () => ({ aborted: true })),
@@ -32,7 +28,7 @@ const baseActions = {
   onAttach: vi.fn(async () => ({ path: 'a', name: 'a', size: 1 })),
 }
 
-function renderComposer(models: ModelOption[], onSetModel: (id: string) => Promise<void>) {
+function renderComposer(models: ModelOption[], onSetModel: (id: string) => Promise<void>, current: string | null = MODELS[0].id) {
   render(
     <Composer
       sessionKey={sessionKey}
@@ -41,7 +37,7 @@ function renderComposer(models: ModelOption[], onSetModel: (id: string) => Promi
       commands={[]}
       context={null}
       usage={null}
-      model={MODELS[0].id}
+      model={current}
       thinking={null}
       thinkingLevels={[]}
       models={models}
@@ -56,36 +52,32 @@ function openPicker(): void {
   fireEvent.click(screen.getByRole('button', { name: /^Model:/ }))
 }
 
-describe('Model picker (spec T4, LiX-style recents + collapsed groups)', () => {
-  it('current provider group opens by default; every model stays reachable via group toggles', () => {
+describe('Model picker (flat curated rows)', () => {
+  it('shows only the curated models the host reports, labelled short-id [provider], current selected', () => {
     renderComposer(MODELS, vi.fn(async () => undefined))
     openPicker()
-    expect(document.activeElement).toBe(screen.getByLabelText('Tìm model'))
+    expect(screen.queryByLabelText('Tìm model')).toBeNull()
     const listbox = screen.getByRole('listbox', { name: 'Models' })
-    // Only the current model's provider group is expanded at first.
-    const visible = within(listbox).getAllByRole('option')
-    expect(visible).toHaveLength(1)
-    expect(visible[0].getAttribute('data-model-id')).toBe('openai-codex/gpt-6-luna')
-    expect(visible[0].getAttribute('aria-selected')).toBe('true')
-    const text = listbox.textContent ?? ''
-    for (const provider of ['openai-codex', 'zai', 'deepseek', 'antigravity']) expect(text).toContain(provider)
-    // Expanding the remaining groups exposes the full catalog — none dropped.
-    for (const toggle of within(listbox).getAllByRole('button', { name: /zai|deepseek|antigravity/ })) fireEvent.click(toggle)
-    expect(within(listbox).getAllByRole('option')).toHaveLength(MODELS.length)
+    const options = within(listbox).getAllByRole('option')
+    expect(options.map((o) => o.getAttribute('data-model-id'))).toEqual([
+      'openai-codex/gpt-6-luna',
+      'zai/glm-5.3-flash',
+      'deepseek/deepseek-flash',
+    ])
+    expect(options[0].textContent).toContain('gpt-6-luna [openai-codex]')
+    expect(options[0].getAttribute('aria-selected')).toBe('true')
+    expect(options[1].textContent).toContain('glm-5.3-flash [zai]')
+    expect(listbox.textContent).not.toContain('Gần đây')
+    expect(screen.getByRole('group', { name: 'Chọn model' })).toBeTruthy()
   })
 
-  it('search filters by id/name/provider; no-result offers a concise recovery message', () => {
-    renderComposer(MODELS, vi.fn(async () => undefined))
+  it('a current model outside the curated set gets its own selected row on top', () => {
+    renderComposer(MODELS, vi.fn(async () => undefined), 'antigravity/gemini-4-argon')
     openPicker()
-    const input = screen.getByLabelText('Tìm model') as HTMLInputElement
-    fireEvent.change(input, { target: { value: 'deepseek' } })
     const options = within(screen.getByRole('listbox', { name: 'Models' })).getAllByRole('option')
-    expect(options).toHaveLength(1)
-    expect(options[0].textContent).toContain('DeepSeek Flash')
-
-    fireEvent.change(input, { target: { value: 'zzz-nothing' } })
-    expect(screen.queryByRole('listbox', { name: 'Models' })).toBeNull()
-    expect(screen.getByRole('status').textContent).toContain('Không có model khớp')
+    expect(options[0].getAttribute('data-model-id')).toBe('antigravity/gemini-4-argon')
+    expect(options[0].getAttribute('aria-selected')).toBe('true')
+    expect(options[0].textContent).toContain('gemini-4-argon [antigravity]')
   })
 
   it('selection is optimistic: the trigger reflects the pick immediately, before the RPC resolves', async () => {
@@ -93,11 +85,8 @@ describe('Model picker (spec T4, LiX-style recents + collapsed groups)', () => {
     const onSetModel = vi.fn((id: string) => new Promise<void>((resolve) => { resolveSet = resolve }))
     renderComposer(MODELS, onSetModel)
     openPicker()
-    // Non-current provider groups start collapsed — search exposes the target directly.
-    fireEvent.change(screen.getByLabelText('Tìm model'), { target: { value: 'glm' } })
-    fireEvent.click(screen.getByRole('option', { name: /GLM 5.3 Flash/ }))
+    fireEvent.click(screen.getByRole('option', { name: /glm-5\.3-flash \[zai\]/ }))
 
-    // Popover closed, trigger already shows the new model while model.set is still pending.
     expect(screen.queryByRole('listbox', { name: 'Models' })).toBeNull()
     const trigger = screen.getByRole('button', { name: /^Model:/ })
     expect(trigger.textContent).toContain('GLM 5.3 Flash')
@@ -106,52 +95,36 @@ describe('Model picker (spec T4, LiX-style recents + collapsed groups)', () => {
 
     resolveSet()
     await waitFor(() => expect(trigger.getAttribute('aria-busy')).toBe('false'))
-    // Successful selection remains optimistic even after the model.set request settles.
     expect(trigger.textContent).toContain('GLM 5.3 Flash')
   })
 
   it('Escape closes the popover and returns focus to the trigger', () => {
     renderComposer(MODELS, vi.fn(async () => undefined))
     openPicker()
-    const input = screen.getByLabelText('Tìm model')
-    input.focus()
-    fireEvent.keyDown(input, { key: 'Escape' })
+    const popover = screen.getByRole('group', { name: 'Chọn model' })
+    popover.focus()
+    fireEvent.keyDown(popover, { key: 'Escape' })
     expect(screen.queryByRole('listbox', { name: 'Models' })).toBeNull()
     expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Model:/ }))
   })
 
-  it('keyboard combobox: expanding a group then ArrowDown/Enter picks the highlighted model', async () => {
+  it('keyboard: ArrowDown moves the active row, Enter picks it', async () => {
     const onSetModel = vi.fn(async () => undefined)
     renderComposer(MODELS, onSetModel)
     openPicker()
-    fireEvent.click(screen.getByRole('button', { name: /zai/ }))
-    const input = screen.getByLabelText('Tìm model')
-    fireEvent.keyDown(input, { key: 'ArrowDown' })
-    expect(input.getAttribute('aria-activedescendant')).toBeTruthy()
-    fireEvent.keyDown(input, { key: 'Enter' })
+    const popover = screen.getByRole('group', { name: 'Chọn model' })
+    fireEvent.keyDown(popover, { key: 'ArrowDown' })
+    expect(popover.getAttribute('aria-activedescendant')).toBe('model-opt-1')
+    fireEvent.keyDown(popover, { key: 'Enter' })
     await waitFor(() => expect(onSetModel).toHaveBeenCalledWith('zai/glm-5.3-flash'))
-  })
-
-  it('a picked model joins the recents group on reopen and is not duplicated in its provider group', async () => {
-    renderComposer(MODELS, vi.fn(async () => undefined))
-    openPicker()
-    fireEvent.change(screen.getByLabelText('Tìm model'), { target: { value: 'glm' } })
-    fireEvent.click(screen.getByRole('option', { name: /GLM 5.3 Flash/ }))
-    await waitFor(() => expect(screen.queryByRole('listbox', { name: 'Models' })).toBeNull())
-    openPicker()
-    const listbox = screen.getByRole('listbox', { name: 'Models' })
-    expect(within(listbox).getByText('Gần đây')).toBeTruthy()
-    expect(within(listbox).getAllByRole('option', { name: /GLM 5.3 Flash/ })).toHaveLength(1)
   })
 
   it('a failed model.set rolls the optimistic pick back and surfaces the error', async () => {
     const onSetModel = vi.fn(async () => { throw new Error('host từ chối') })
     renderComposer(MODELS, onSetModel)
     openPicker()
-    fireEvent.change(screen.getByLabelText('Tìm model'), { target: { value: 'deepseek' } })
-    fireEvent.click(screen.getByRole('option', { name: /DeepSeek Flash/ }))
+    fireEvent.click(screen.getByRole('option', { name: /deepseek-flash \[deepseek\]/ }))
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('host từ chối'))
-    // Trigger falls back to the previous model.
     expect(screen.getByRole('button', { name: /^Model:/ }).textContent).toContain('GPT-6 Luna')
   })
 })

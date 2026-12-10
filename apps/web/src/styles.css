@@ -386,8 +386,7 @@ video.qr-preview {
 .turn { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 0 auto; width: 100%; }
 .turn-user { position: relative; align-self: flex-end; width: fit-content; max-width: min(86%, 620px); min-width: min(96px, 100%); background: var(--message-user-bg); border-radius: 12px; padding: 10px 14px; overflow-wrap: anywhere; }
 .turn-user p { margin: 0; white-space: pre-wrap; font-size: 13px; line-height: 1.55; }
-.turn-assistant { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: start; gap: 10px; min-width: 0; }
-.assistant-avatar { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--bg-2); color: var(--text-secondary); }
+.turn-assistant { min-width: 0; }
 .assistant-content { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .thinking-block { border: 0; padding: 0; }
 .thinking-block summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-size: 11px; color: var(--text-secondary); }
@@ -451,7 +450,6 @@ button.tool-head:hover { background: transparent; }
 }
 .older-state { align-self: center; display: flex; gap: 8px; align-items: center; color: var(--text-secondary); font-size: 12px; padding: 4px 0; }
 .older-state.error { color: var(--text-secondary); }
-.older-end { align-self: center; color: var(--text-secondary); font-size: 11px; letter-spacing: 0.02em; }
 .jump-latest {
   position: absolute;
   bottom: 12px;
@@ -512,20 +510,10 @@ button.tool-head:hover { background: transparent; }
 .mode-popover, .thinking-popover { display: flex; flex-direction: column; min-width: 150px; }
 .mode-popover button, .thinking-popover button, .context-menu button { min-height: 44px; border: 0; background: transparent; text-align: left; padding: 0 12px; color: var(--text-primary); }
 .model-option[aria-selected='true'], .mode-popover button[aria-checked='true'], .thinking-popover button[aria-checked='true'] { background: var(--bg-active); }
-.model-popover input { width: 100%; padding: 6px 8px; border: 0; border-radius: 7px; background: var(--bg-1); color: var(--text-primary); font: inherit; font-size: 12px; }
-.model-popover input:focus-visible { outline: none; background: var(--bg-2); font-weight: 600; }
-.model-list { list-style: none; margin: 6px 0 0; padding: 0; max-height: 280px; overflow-y: auto; }
-.model-group-label { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-secondary); padding: 6px 8px 2px; }
-.model-group-toggle { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 32px; border: 0; background: transparent; text-align: left; font: inherit; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-secondary); cursor: pointer; border-radius: 6px; }
-.model-group-toggle:hover { background: var(--bg-hover); }
-.model-group-count { margin-left: auto; color: var(--text-disabled); font-weight: 500; }
-.model-group-recent .model-group-label { font-weight: 600; }
-.model-group ul, .model-group ul ul { list-style: none; margin: 0; padding: 0; }
+.model-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow-y: auto; }
 .model-option { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: none; text-align: left; padding: 6px 8px; border-radius: 6px; font-size: 12px; }
-.model-option.active { background: var(--brand-light); box-shadow: inset 3px 0 var(--brand); font-weight: 600; }
+.model-popover .model-option[aria-selected='true'] { background: none; font-weight: 700; }
 .model-option-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-option-group { color: var(--text-secondary); font-size: 10px; }
-.model-option-check { color: var(--brand); }
 .picker-empty { color: var(--text-secondary); font-size: 12px; padding: 10px 8px; margin: 0; }
 .composer-queue { position: relative; font-size: 12px; }
 .composer-queue summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text-secondary); }

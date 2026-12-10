@@ -13,7 +13,7 @@ import { Inspector, downloadExport, type InspectorTab } from './Inspector'
 import { ExtensionDialogs } from './ExtensionDialogs'
 import { SettingsPanel, loadSettings, type SettingsData } from './SettingsPanel'
 import type { PreparedAttachment } from '../features/upload'
-import { Menu, Moon, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react'
+import { Menu, Moon, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react'
 
 /**
  * Workbench shell (spec T4 UX contract): host rail → session rail → timeline/composer →
@@ -603,7 +603,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           title={layout.railOpen ? 'Thu gọn danh sách phiên' : 'Mở danh sách phiên'}
           onClick={() => setLayout((l) => ({ ...l, railOpen: !l.railOpen }))}
         >
-          {layout.railOpen ? <PanelLeftClose size={18} aria-hidden="true" /> : <PanelLeftOpen size={18} aria-hidden="true" />}
+          <Menu size={18} aria-hidden="true" />
         </button>
         <div className="topbar-spacer" />
         <button

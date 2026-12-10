@@ -120,7 +120,7 @@ describe('Timeline auto-page + states (spec T3 UX contract)', () => {
     scrollable(el, 0, 2000, 600)
     fireEvent.scroll(el)
     expect(onLoadOlder).not.toHaveBeenCalled()
-    expect(document.body.textContent).toContain('Đầu phiên')
+    expect(document.body.textContent).not.toContain('Đầu phiên')
   })
 
   it('older-load failure shows a retry state; retry succeeds', async () => {

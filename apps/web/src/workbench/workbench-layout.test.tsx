@@ -191,9 +191,7 @@ describe('Workbench layout (spec T2: rails collapse/resize/persist)', () => {
     render(<Workbench connections={[{ hostId: 'h1', conn: modelConn }]} />)
     await waitFor(() => expect(screen.getByRole('button', { name: /Model:/ })).toBeTruthy())
     fireEvent.click(screen.getByRole('button', { name: /Model:/ }))
-    const search = await screen.findByLabelText('Tìm model')
-    fireEvent.change(search, { target: { value: 'Model X' } })
-    const option = await screen.findByRole('option', { name: /Model X/ })
+    const option = await screen.findByRole('option', { name: /model-x \[test\]/ })
     fireEvent.click(option)
     // Selection shows on the trigger (applied to the session created by the first message).
     await waitFor(() => expect(screen.getByRole('button', { name: /Model: Model X/ })).toBeTruthy())
@@ -374,8 +372,7 @@ describe('Workbench layout (spec T2: rails collapse/resize/persist)', () => {
     render(<Workbench connections={[{ hostId: 'h1', conn: sendConn }]} />)
     await waitFor(() => expect(screen.getByRole('button', { name: /Model:/ })).toBeTruthy())
     fireEvent.click(screen.getByRole('button', { name: /Model:/ }))
-    fireEvent.change(await screen.findByLabelText('Tìm model'), { target: { value: 'Model X' } })
-    fireEvent.click(await screen.findByRole('option', { name: /Model X/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /model-x \[test\]/ }))
     await waitFor(() => expect(screen.getByRole('button', { name: /Model: Model X/ })).toBeTruthy())
 
     fireEvent.change(screen.getByLabelText('Tin nhắn'), { target: { value: 'hello first' } })

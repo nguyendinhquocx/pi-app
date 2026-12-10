@@ -149,12 +149,9 @@ describe('landing parallel (SPEC T5 web)', () => {
 
     render(<Workbench connections={[{ hostId: 'h1', conn }]} />)
 
-    // Open the picker; the borrowed catalog lands async. With no effective model yet every
-    // provider group starts collapsed — type in the search to expand all groups.
+    // Open the picker; the borrowed catalog lands async as flat rows.
     fireEvent.click(screen.getByRole('button', { name: /^Model:/ }))
-    const search = await screen.findByLabelText('Tìm model')
-    fireEvent.change(search, { target: { value: 'User' } })
-    const option = await screen.findByRole('option', { name: /User Picked/ }, { timeout: 3000 })
+    const option = await screen.findByRole('option', { name: /picked \[zai\]/ }, { timeout: 3000 })
     fireEvent.click(option)
 
     const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
