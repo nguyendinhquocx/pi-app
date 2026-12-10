@@ -215,6 +215,32 @@ describe('routing decisions', () => {
     expect(bridge.prompts).toHaveLength(1)
   })
 
+  it('in-flight duplicate settle-waits via peek even after discovery vanishes (no legacy fallthrough)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    bridge.promptDelayMs = 200
+    const router = makeRouter()
+    const first = router.trySend(sendInput())
+    // Wait until the first prompt is actually on the wire, then yank discovery.
+    const started = Date.now()
+    while (bridge.prompts.length === 0 && Date.now() - started < 5_000) await new Promise((r) => setTimeout(r, 10))
+    expect(bridge.prompts).toHaveLength(1)
+    await bridge.removeDiscovery(bridgeDir, pathHash)
+    const second = await router.trySend(sendInput())
+    expect(second.routed).toBe(true)
+    if (!second.routed) throw new Error('unreachable')
+    expect(second.outcome).toMatchObject({ kind: 'admitted', duplicate: true })
+    await first
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
+  it('peek replay with a different payload is invalid_request, not a cached success', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const router = makeRouter()
+    await router.trySend(sendInput({ text: 'original text' }))
+    await expect(router.trySend(sendInput({ text: 'tampered text' }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(1)
+  })
+
   it('ownership vanishing mid-operation (between router probe and bridge send) → not routed, nothing sent', async () => {
     await bridge.writeDiscovery(bridgeDir, pathHash)
     const imgPath = join(tmpDir, 'shot.png')
@@ -376,6 +402,49 @@ describe('image normalization (rev6)', () => {
     const router = makeRouter()
     await expect(router.trySend(sendInput({ text: `see @${fake}` }))).rejects.toMatchObject({ code: 'invalid_request' })
     expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('non-clipboard absolute path before a spaced clipboard path does not merge candidates', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const plainPath = join(tmpDir, 'a.png')
+    await writeFile(plainPath, pngBytes('plain-a'))
+    const spacedDir = join(tmpDir, 'John Smith', 'clipboard-images')
+    await mkdir(spacedDir, { recursive: true })
+    const spacedPath = join(spacedDir, 'pi-clipboard-zz99-b.png')
+    await writeFile(spacedPath, pngBytes('spaced-b'))
+    const win = (p: string): string => p.split('/').join('\\')
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ text: `compare ${win(plainPath)} then ${win(spacedPath)}` }))
+    expect(result.routed).toBe(true)
+    if (!result.routed) throw new Error('unreachable')
+    expect(result.images).toHaveLength(2)
+  })
+
+  it('explicit @heic with real ftyp brands normalizes as image/heic', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const heicPath = join(tmpDir, 'photo.heic')
+    const size = Buffer.alloc(4); size.writeUInt32BE(24, 0)
+    const heicBytes = Buffer.concat([size, Buffer.from('ftyp'), Buffer.from('heic'), Buffer.from([0, 0, 0, 0]), Buffer.from('mif1'), Buffer.from('heic')])
+    await writeFile(heicPath, heicBytes)
+    const router = makeRouter()
+    const result = await router.trySend(sendInput({ text: `see @${heicPath}` }))
+    expect(result.routed).toBe(true)
+    if (!result.routed) throw new Error('unreachable')
+    expect(result.images[0].mime).toBe('image/heic')
+  })
+
+  it('concurrent sends sharing one image reuse a single store destination', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const imgPath = join(tmpDir, 'shared.png')
+    await writeFile(imgPath, pngBytes('shared'))
+    const router = makeRouter()
+    const [a, b] = await Promise.all([
+      router.trySend(sendInput({ requestId: 'req-A', text: `see @${imgPath}` })),
+      router.trySend(sendInput({ requestId: 'req-B', text: `see @${imgPath}` })),
+    ])
+    expect(a.routed && b.routed).toBe(true)
+    if (!a.routed || !b.routed) throw new Error('unreachable')
+    expect(a.images[0].path).toBe(b.images[0].path)
   })
 
   it('more than 4 images is rejected before sending', async () => {

@@ -33,7 +33,6 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
 import type { RemoteHostPort } from './host-port'
@@ -47,6 +46,7 @@ import {
   type ProbeResult,
   type PromptOutcome,
   type PromptPeek,
+  type PromptSnapshot,
 } from './tui-bridge-client'
 
 /** Feature string negotiated through `host.hello` (spec B2). */
@@ -118,7 +118,7 @@ export interface TryAbortInput {
 
 export type TryAbortResult = { routed: false } | { routed: true }
 
-const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif|bmp|avif)$/i
+const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heix|heif|tiff?)$/i
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -127,6 +127,11 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   gif: 'image/gif',
   bmp: 'image/bmp',
   avif: 'image/avif',
+  heic: 'image/heic',
+  heix: 'image/heic',
+  heif: 'image/heic',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
 }
 
 export function guessImageMime(nameOrPath: string): string | undefined {
@@ -179,12 +184,28 @@ export function extractImageReferences(text: string): ImageReferences {
   for (const match of text.matchAll(/@"([^"]+)"/g)) {
     found.push({ candidate: match[1], index: match.index, explicit: true })
   }
-  // Bare clipboard paths may contain spaces (userData under "John Smith"); match minimal-to-extension.
-  // Quoted spans are masked out first so a spaced quoted path plus a later clipboard path on the
-  // same line can never merge into one bogus candidate.
+  // Bare clipboard paths may contain spaces (userData under "John Smith"). Anchor on each
+  // `pi-clipboard-….<ext>` occurrence in the quote-masked text, then extend left to the last
+  // path-start marker (drive letter / UNC / leading slash right after whitespace or a quote)
+  // at or before the anchor — so a preceding absolute path on the same line can never be
+  // swallowed into the clipboard candidate.
   const masked = text.replace(/@"[^"]+"/g, (span) => span.replace(/[^\r\n]/g, ' '))
-  for (const match of masked.matchAll(/(?<=[\s"'(]|^)(?:[A-Za-z]:[\\/]|\\\\|\/)\S*[^\r\n]*?pi-clipboard-[^\r\n]*?\.(?:png|jpe?g|webp|gif|bmp|avif)(?![\w])/gi)) {
-    found.push({ candidate: match[0], index: match.index, explicit: false })
+  const pathStarts: number[] = []
+  for (const marker of masked.matchAll(/(?:[A-Za-z]:[\\/]|\\\\|\/|$)/g)) {
+    const idx = marker.index
+    if (idx === 0 || /[\s"'(]/.test(masked[idx - 1])) pathStarts.push(idx)
+  }
+  for (const anchor of masked.matchAll(/pi-clipboard-[^\r\n]*?\.(?:png|jpe?g|webp|gif|bmp|avif|heic|heix|heif|tiff?)(?![\w])/gi)) {
+    const extEnd = anchor.index + anchor[0].length
+    let start: number | undefined
+    for (const candidate of pathStarts) {
+      if (candidate <= anchor.index) start = candidate
+      else break
+    }
+    if (start === undefined) continue
+    const candidate = text.slice(start, extEnd)
+    if (candidate.includes('"') || candidate.includes('\n')) continue
+    found.push({ candidate, index: start, explicit: false })
   }
   for (const match of text.matchAll(/\S+/g)) {
     const token = match[0]
@@ -218,12 +239,22 @@ export function extractImagePaths(text: string): string[] {
 /** Magic-byte image sniff: the declared extension alone is not proof the bytes are an image. */
 export function sniffImageMime(bytes: Uint8Array): string | undefined {
   const ascii = (from: number, to: number): string => Buffer.from(bytes.subarray(from, to)).toString('ascii')
-  if (bytes.length >= 8 && bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return 'image/png'
+  const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+  if (bytes.length >= 8 && PNG_SIGNATURE.every((b, i) => bytes[i] === b)) return 'image/png'
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
-  if (bytes.length >= 6 && (ascii(0, 4) === 'GIF8')) return 'image/gif'
+  if (bytes.length >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) return 'image/gif'
   if (bytes.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image/webp'
-  if (bytes.length >= 2 && ascii(0, 2) === 'BM') return 'image/bmp'
-  if (bytes.length >= 12 && ascii(4, 8) === 'ftyp' && ['avif', 'avis'].includes(ascii(8, 12))) return 'image/avif'
+  if (bytes.length >= 4 && ascii(0, 2) === 'BM') return 'image/bmp'
+  if (bytes.length >= 4 && ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) || (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a))) return 'image/tiff'
+  if (bytes.length >= 12 && ascii(4, 8) === 'ftyp') {
+    // ISO-BMFF: major brand at 8..12, compatible brands follow the 4-byte minor version.
+    const boxSize = bytes[0] * 2 ** 24 + bytes[1] * 2 ** 16 + bytes[2] * 2 ** 8 + bytes[3]
+    const brands: string[] = []
+    const limit = Math.min(bytes.length, boxSize > 0 ? boxSize : bytes.length)
+    for (let off = 8; off + 4 <= limit; off += 4) brands.push(ascii(off, off + 4))
+    if (brands.some((b) => b === 'avif' || b === 'avis')) return 'image/avif'
+    if (brands.some((b) => b === 'heic' || b === 'heix' || b === 'heif' || b === 'mif1' || b === 'mif2' || b === 'msf1')) return 'image/heic'
+  }
   return undefined
 }
 
@@ -271,8 +302,8 @@ export function resetSharedBridgeClientForTest(): void {
 
 export class TurnRouter {
   private readonly deps: TurnRouterDeps
-  /** source+sha → stored ref, so a duplicate request reuses the same store path (bridge fingerprint stability). */
-  private readonly imageDestCache = new Map<string, BridgeImageRef>()
+  /** source+sha → in-flight/resolved stored ref, so concurrent duplicates share one store path (bridge fingerprint stability). */
+  private readonly imageDestCache = new Map<string, Promise<BridgeImageRef>>()
   /** Per-session mutation serialization: guard checks for one session never interleave. */
   private readonly mutationLocks = new Map<string, Promise<void>>()
 
@@ -304,11 +335,13 @@ export class TurnRouter {
    *
    * Residual (stated plainly): the port operation itself is async, so a TUI
    * taking ownership *during* the operation cannot be fenced by this guard
-   * alone. The second fence is downstream: worker-bound operations re-enter
-   * the SDK open-lease (`writer_conflict`) when the TUI owns the session,
-   * and `session.rename` surfaces the same typed conflict. The file-level
-   * `fork` read is the known theoretical residue (snapshot read while the
-   * TUI appends); it never writes the owned transcript.
+   * alone. The second fence is downstream, per operation: worker-bound
+   * operations re-enter the SDK open-lease (`writer_conflict`) when the TUI
+   * owns the session; `renamePiSessionOnDisk` and the Electron `fork` adapter
+   * re-check ownership at the point of mutation (their SessionManager writes
+   * bypass the lease). The remaining window is the probe-to-append gap inside
+   * those point guards — no await sits between the final check and the sync
+   * append there.
    */
   async runMutation<T>(sessionFile: string, op: () => Promise<T>): Promise<T> {
     if (!this.enabled()) return op()
@@ -372,21 +405,25 @@ export class TurnRouter {
       }
       const sha256 = createHash('sha256').update(got.bytes).digest('hex')
       const cacheKey = `${attachmentStoreDir}|${resolve(sourcePath)}|${sha256}`
-      const cached = this.imageDestCache.get(cacheKey)
-      if (cached && existsSync(cached.path)) {
-        out.push(cached)
-        continue
+      let pending = this.imageDestCache.get(cacheKey)
+      if (!pending) {
+        pending = (async (): Promise<BridgeImageRef> => {
+          const storedPath = isInsideDir(sourcePath, attachmentStoreDir)
+            ? resolve(sourcePath)
+            : await this.deps.writeAttachment(got.bytes, got.name || basename(sourcePath), attachmentStoreDir)
+          return { path: storedPath, sha256, mime: sniffed, size: got.bytes.length }
+        })()
+        this.imageDestCache.set(cacheKey, pending)
+        if (this.imageDestCache.size > 64) {
+          for (const oldest of this.imageDestCache.keys()) {
+            if (oldest !== cacheKey) { this.imageDestCache.delete(oldest); break }
+          }
+        }
+        pending.catch(() => {
+          if (this.imageDestCache.get(cacheKey) === pending) this.imageDestCache.delete(cacheKey)
+        })
       }
-      const storedPath = isInsideDir(sourcePath, attachmentStoreDir)
-        ? resolve(sourcePath)
-        : await this.deps.writeAttachment(got.bytes, got.name || basename(sourcePath), attachmentStoreDir)
-      const ref: BridgeImageRef = { path: storedPath, sha256, mime: sniffed, size: got.bytes.length }
-      this.imageDestCache.set(cacheKey, ref)
-      if (this.imageDestCache.size > 64) {
-        const oldest = this.imageDestCache.keys().next().value as string
-        this.imageDestCache.delete(oldest)
-      }
-      out.push(ref)
+      out.push(await pending)
     }
     return out
   }
@@ -404,14 +441,23 @@ export class TurnRouter {
     const namespace = input.callerNamespace ?? 'host'
     // A request id we already SENT must never fall back to the worker path, even if the
     // bridge has since vanished (probe would say absent): the TUI may have committed it.
-    const prior = await this.bridge().peekPrompt?.(input.sessionFile, namespace, input.requestId).catch(() => undefined)
+    // In-flight duplicates settle-wait here too — falling through to the probe gate before
+    // the first call settles could re-send the same turn into the worker.
+    let prior = await this.bridge().peekPrompt?.(input.sessionFile, namespace, input.requestId).catch(() => undefined)
+    if (prior?.state === 'in-flight') prior = await this.settlePeek(input.sessionFile, namespace, input.requestId)
     if (prior) {
       if (prior.state === 'unknown') {
         throw new BridgeClientError('unknown_state', 'request outcome is unknown (already sent once); not resending')
       }
+      if (prior.state === 'in-flight') {
+        // settlePeek only returns settled states (it throws past budget); defensive guard.
+        throw new BridgeClientError('unknown_state', 'duplicate request still in flight; outcome not yet knowable, not resending')
+      }
+      // Replay only for the SAME payload: peek shortcuts must not bypass the fingerprint
+      // check BridgeClient.prompt would do (spec B3). Mode/text/sha list must match.
+      await this.assertPeekMatches(input, prior.snapshot)
       if (prior.state === 'admitted') return { routed: true, outcome: prior.outcome, images: [] }
-      if (prior.state === 'failed') throw new BridgeClientError(prior.code, prior.message)
-      // in-flight: fall through — bridge.prompt settle-waits on the first call's outcome.
+      throw new BridgeClientError(prior.code, prior.message)
     }
     const probe = await this.bridge().probeForMutation(input.sessionFile)
     if (probe.state !== 'verified-owner') return { routed: false }
@@ -435,6 +481,45 @@ export class TurnRouter {
       }
       throw err
     }
+  }
+
+  /** Poll peek until an in-flight duplicate settles (bounded); still in-flight at budget = unknown. */
+  private async settlePeek(sessionFile: string, namespace: string, requestId: string): Promise<PromptPeek | undefined> {
+    const deadline = Date.now() + 20_000
+    for (;;) {
+      const current = await this.bridge().peekPrompt?.(sessionFile, namespace, requestId).catch(() => undefined)
+      if (!current || current.state !== 'in-flight') return current
+      if (Date.now() >= deadline) {
+        throw new BridgeClientError('unknown_state', 'duplicate request still in flight; outcome not yet knowable, not resending')
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }
+
+  /** Verify a peeked prior entry describes THIS payload (mode + text + ordered image shas). */
+  private async assertPeekMatches(input: TrySendInput, snapshot: PromptSnapshot): Promise<void> {
+    const mismatch = (): BridgeClientError =>
+      new BridgeClientError('invalid_request', 'requestId reused with a different payload fingerprint')
+    if (input.mode !== snapshot.mode || input.text !== snapshot.text) throw mismatch()
+    const newShas = await this.sourceImageShas(input)
+    const oldShas = snapshot.images.map((img) => img.sha256)
+    if (JSON.stringify(newShas) !== JSON.stringify(oldShas)) throw mismatch()
+  }
+
+  /** Ordered sha256 list of the images this text references (read-only; resolves relatives like normalizeImages). */
+  private async sourceImageShas(input: TrySendInput): Promise<Array<string | null>> {
+    const refs = extractImageReferences(input.text)
+    const paths: string[] = [...refs.absolute]
+    if (refs.explicitRelative.length > 0) {
+      if (!input.imageBaseDir) return refs.explicitRelative.map(() => null)
+      for (const rel of refs.explicitRelative) paths.push(resolve(input.imageBaseDir, rel))
+    }
+    const shas: Array<string | null> = []
+    for (const path of paths) {
+      const got = await this.deps.readImageBytes(path).catch(() => null)
+      shas.push(got ? createHash('sha256').update(got.bytes).digest('hex') : null)
+    }
+    return shas
   }
 
   /** Try to route one abort signal to the TUI owner. Same never-sent fallback rule as trySend. */

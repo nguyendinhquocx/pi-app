@@ -187,7 +187,16 @@ export function registerPromptHandlers(): void {
       return { aborted: false, ignored: true, reason: 'session_mismatch' }
     }
     try {
-      await workerManager.abort(sessionFile)
+      const r = await workerManager.abort(sessionFile)
+      // Truthful: the worker abort resolves {wasRunning:false} when no slot is bound —
+      // that is "nothing stopped", not a successful abort.
+      if (!r?.wasRunning) {
+        return { aborted: false, ignored: true, reason: 'no_worker' }
+      }
+      if (r.stopped !== true) {
+        return { aborted: false, ignored: true, reason: 'not_stopped' }
+      }
+      return { aborted: true }
     } catch (e) {
       // No worker bound for this session: nothing was stopped — report that truthfully
       // (the legacy `aborted:true` here claimed a stop that never happened).

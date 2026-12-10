@@ -139,10 +139,17 @@ export type PromptOutcome =
  * Non-sending dedupe peek (see {@link BridgeClient.peekPrompt}): what the host
  * already knows about one request id, without touching the wire.
  */
+/** Payload snapshot kept with a dedupe entry so peek-based replays can verify fingerprint equivalence. */
+export interface PromptSnapshot {
+  mode: OwnerPromptMode
+  text: string
+  images: BridgeImageRef[]
+}
+
 export type PromptPeek =
   | { state: 'in-flight' }
-  | { state: 'admitted'; outcome: Extract<PromptOutcome, { kind: 'admitted' } | { kind: 'aborted-before-start' }> }
-  | { state: 'failed'; code: string; message: string }
+  | { state: 'admitted'; outcome: Extract<PromptOutcome, { kind: 'admitted' } | { kind: 'aborted-before-start' }>; snapshot: PromptSnapshot }
+  | { state: 'failed'; code: string; message: string; snapshot: PromptSnapshot }
   | { state: 'unknown' }
 
 export interface OwnerAbortRequest {
@@ -238,10 +245,10 @@ interface LiveConnection {
 }
 
 type DedupeEntry =
-  | { state: 'in-flight'; fingerprint: string }
-  | { state: 'admitted'; fingerprint: string; outcome: Extract<PromptOutcome, { kind: 'admitted' } | { kind: 'aborted-before-start' }>; expiresAt: number }
-  | { state: 'failed'; fingerprint: string; code: string; message: string; expiresAt: number }
-  | { state: 'unknown'; fingerprint: string; expiresAt: number }
+  | { state: 'in-flight'; fingerprint: string; snapshot: PromptSnapshot }
+  | { state: 'admitted'; fingerprint: string; outcome: Extract<PromptOutcome, { kind: 'admitted' } | { kind: 'aborted-before-start' }>; expiresAt: number; snapshot: PromptSnapshot }
+  | { state: 'failed'; fingerprint: string; code: string; message: string; expiresAt: number; snapshot: PromptSnapshot }
+  | { state: 'unknown'; fingerprint: string; expiresAt: number; snapshot: PromptSnapshot }
 
 interface Advertisement {
   pid?: unknown
@@ -546,8 +553,8 @@ export class BridgeClient {
     if (!entry) return undefined
     switch (entry.state) {
       case 'in-flight': return { state: 'in-flight' }
-      case 'admitted': return { state: 'admitted', outcome: { ...entry.outcome, duplicate: true } }
-      case 'failed': return { state: 'failed', code: entry.code, message: entry.message }
+      case 'admitted': return { state: 'admitted', outcome: { ...entry.outcome, duplicate: true }, snapshot: entry.snapshot }
+      case 'failed': return { state: 'failed', code: entry.code, message: entry.message, snapshot: entry.snapshot }
       case 'unknown': return { state: 'unknown' }
     }
   }
@@ -612,7 +619,11 @@ export class BridgeClient {
     }
 
     this.makeRoomForNewEntry()
-    const entry: DedupeEntry = { state: 'in-flight', fingerprint }
+    const entry: DedupeEntry = {
+      state: 'in-flight',
+      fingerprint,
+      snapshot: { mode: req.mode, text: req.text, images: req.images ? [...req.images] : [] },
+    }
     this.dedupe.set(key, entry)
 
     try {
@@ -685,7 +696,7 @@ export class BridgeClient {
       const admissionState = typeof data?.admissionState === 'string' ? data.admissionState : undefined
       if (admissionState === 'aborted_before_start') {
         const outcome: Extract<PromptOutcome, { kind: 'aborted-before-start' }> = { kind: 'aborted-before-start', requestId }
-        this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs })
+        this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs, snapshot: entry.snapshot })
         return outcome
       }
       if (!admissionState || !ADMITTED_STATES.has(admissionState)) {
@@ -698,7 +709,7 @@ export class BridgeClient {
         admissionState,
         ...(isRecord(data?.pendingWork) ? { pendingWork: data.pendingWork as Record<string, number | boolean> } : {}),
       }
-      this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs })
+      this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs, snapshot: entry.snapshot })
       return outcome
     }
     if (frame.success !== false) return failAsUnknown('malformed owner.prompt response (success not boolean)')
@@ -711,7 +722,7 @@ export class BridgeClient {
       this.markUnknown(key, entry)
       throw new BridgeClientError('unknown_state', message)
     }
-    this.dedupe.set(key, { state: 'failed', fingerprint, code, message, expiresAt: this.now() + this.failedRetentionMs })
+    this.dedupe.set(key, { state: 'failed', fingerprint, code, message, expiresAt: this.now() + this.failedRetentionMs, snapshot: entry.snapshot })
     if (code === 'generation_stale' || code === 'not_owner') {
       // Binding snapshot is stale: force reconnect + resync on the next call.
       this.invalidateConnection(pathHash)
@@ -1244,6 +1255,7 @@ export class BridgeClient {
       state: 'unknown',
       fingerprint: current.fingerprint,
       expiresAt: this.now() + this.unknownRetentionMs,
+      snapshot: current.snapshot,
     })
   }
 

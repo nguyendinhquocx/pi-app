@@ -51,6 +51,7 @@ import { workerManager } from './worker-manager'
 import { perfLog } from './perf-trace'
 import { remoteTerminals } from './terminal/remote-terminal-bridge'
 import { getAgentRuntimeConfig } from './wsl/runtime-config'
+import { getDesktopTurnRouter } from './remote/desktop-turn-router'
 import { noteBrowserTarget } from './browser/targets'
 
 /**
@@ -233,6 +234,12 @@ export function createElectronRemoteHost(
     },
 
     async fork(sessionFile: string, anchor: string, projectId: string) {
+      // Point-of-mutation fence (T4): SessionManager reads/writes below bypass the open-lease,
+      // so re-check TUI ownership here as the last gate before touching the transcript.
+      const tuiRouter = getDesktopTurnRouter()
+      if (tuiRouter.enabled() && (await tuiRouter.isTuiOwned(sessionFile))) {
+        throw new Error('not_supported: session is owned by the Li TUI')
+      }
       // File-level branch (pi SessionManager), not the desktop fork: that one re-focuses the
       // foreground worker onto the fork, which would pull the desktop's view away.
       const { SessionManager } = await import('@earendil-works/pi-coding-agent')

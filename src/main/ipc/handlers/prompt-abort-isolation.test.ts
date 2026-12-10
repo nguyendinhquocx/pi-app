@@ -56,6 +56,7 @@ describe('prompt.abort session isolation', () => {
       sessionFile: '/sessions/current.jsonl',
       isStreaming: true,
     })
+    mocks.abort.mockResolvedValue({ wasRunning: true, stopped: true })
 
     const result = await handler({
       sessionId: 'current',

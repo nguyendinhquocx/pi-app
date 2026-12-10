@@ -111,18 +111,26 @@ export const workspaceSandboxDeleteSchema = z.object({
   path: z.string().min(1),
 })
 
-export const promptTextSchema = z.object({
-  text: z.string(),
-  sessionFile: z.string().optional(),
-  /** Session capabilities switched on in the composer; omitted = leave the worker's set unchanged. */
-  capabilities: z.array(z.enum(CAPABILITY_IDS)).max(8).optional(),
-  /**
-   * Idempotency id for the TUI-inject router (SPEC-2026-12-07 B1/B3). The desktop composer now
-   * sends a stable per-action id; the field stays optional for schema backward compatibility
-   * (other/older callers), and the host router mints a per-call id when it is absent.
-   */
-  requestId: z.string().min(1).max(128).optional(),
-})
+export const promptTextSchema = z
+  .object({
+    text: z.string(),
+    sessionFile: z.string().optional(),
+    /** Session capabilities switched on in the composer; omitted = leave the worker's set unchanged. */
+    capabilities: z.array(z.enum(CAPABILITY_IDS)).max(8).optional(),
+    /**
+     * Idempotency id for the TUI-inject router (SPEC-2026-12-07 B1/B3): REQUIRED while
+     * `LI_TUI_PROMPT_INJECT` is on (the desktop composer always sends a stable per-action id);
+     * optional with the flag off so legacy callers keep working byte-for-byte.
+     */
+    requestId: z.string().min(1).max(128).optional(),
+  })
+  .superRefine((req, ctx) => {
+    const flag = process.env.LI_TUI_PROMPT_INJECT?.toLowerCase()
+    const on = flag === '1' || flag === 'true' || flag === 'yes' || flag === 'on'
+    if (on && !req.requestId) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'requestId is required when LI_TUI_PROMPT_INJECT is enabled', path: ['requestId'] })
+    }
+  })
 
 const CLIPBOARD_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
