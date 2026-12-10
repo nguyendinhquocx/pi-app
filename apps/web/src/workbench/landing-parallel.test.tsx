@@ -169,4 +169,25 @@ describe('landing parallel (SPEC T5 web)', () => {
       { timeout: 3000 },
     )
   })
+
+  it('reload restores the last session used on this host (owner UAT 2026-12-10)', async () => {
+    seedStore(null, [
+      { sessionKey: 'p1/a.jsonl', projectId: 'p1', title: 'A', status: 'idle', updatedAt: 2 },
+      { sessionKey: 'p1/b.jsonl', projectId: 'p1', title: 'B', status: 'idle', updatedAt: 1 },
+    ])
+    vi.spyOn(window.localStorage.__proto__, 'getItem').mockImplementation((k: unknown) => (k === 'li-web-last-sessions' ? JSON.stringify({ h1: 'p1/b.jsonl' }) : null))
+    render(<Workbench connections={[{ hostId: 'h1', conn: makeConn() }]} />)
+    await waitFor(() => expect(useWorkbench.getState().slices.h1?.selectedSessionKey).toBe('p1/b.jsonl'))
+  })
+
+  it('a remembered session that no longer exists is forgotten and the landing view stays', async () => {
+    seedStore(null, [
+      { sessionKey: 'p1/a.jsonl', projectId: 'p1', title: 'A', status: 'idle', updatedAt: 2 },
+    ])
+    vi.spyOn(window.localStorage.__proto__, 'getItem').mockImplementation((k: unknown) => (k === 'li-web-last-sessions' ? JSON.stringify({ h1: 'p1/gone.jsonl' }) : null))
+    const setItem = vi.spyOn(window.localStorage.__proto__, 'setItem')
+    render(<Workbench connections={[{ hostId: 'h1', conn: makeConn() }]} />)
+    await waitFor(() => expect(setItem).toHaveBeenCalledWith('li-web-last-sessions', '{}'))
+    expect(useWorkbench.getState().slices.h1?.selectedSessionKey).toBeNull()
+  })
 })

@@ -7,6 +7,41 @@ import { addUi, removeUi, prependOlder, applyAll, type SessionTimeline } from '.
 
 /** Device-local memory of the deliberately chosen host (auto-selection never writes it). */
 export const LAST_HOST_KEY = 'li-web-last-host'
+
+/** Device-local map hostId → last opened sessionKey, restored on reload (owner UAT 2026-12-10). */
+export const LAST_SESSIONS_KEY = 'li-web-last-sessions'
+
+export function loadLastSessions(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LAST_SESSIONS_KEY)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) out[k] = v
+    }
+    return out
+  } catch { return {} }
+}
+
+function saveLastSessions(map: Record<string, string>): void {
+  try { localStorage.setItem(LAST_SESSIONS_KEY, JSON.stringify(map)) } catch { /* private mode */ }
+}
+
+export function rememberLastSession(hostId: string, sessionKey: string): void {
+  const map = loadLastSessions()
+  if (map[hostId] === sessionKey) return
+  map[hostId] = sessionKey
+  saveLastSessions(map)
+}
+
+/** Forget the remembered session for a host (optionally only when it still points at `sessionKey`). */
+export function forgetLastSession(hostId: string, sessionKey?: string): void {
+  const map = loadLastSessions()
+  if (!(hostId in map) || (sessionKey !== undefined && map[hostId] !== sessionKey)) return
+  delete map[hostId]
+  saveLastSessions(map)
+}
 import type { OpenResult } from '@shared/remote'
 import type { BackoffOptions } from '../transport/reconnect'
 import type { DeviceKeyRecord } from '../transport/device-keys'
@@ -134,6 +169,7 @@ export const useWorkbench = create<WorkbenchStore>((set, get) => ({
   },
   selectSession(hostId, sessionKey) {
     get().ensureSlice(hostId)
+    if (sessionKey) rememberLastSession(hostId, sessionKey)
     set((s) => ({ slices: { ...s.slices, [hostId]: { ...s.slices[hostId], selectedSessionKey: sessionKey } } }))
   },
   setTimeline(hostId, sessionKey, timeline) {

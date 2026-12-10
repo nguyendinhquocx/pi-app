@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { CommandInfo, BranchInfo, ContextStats, SessionUsage, MethodResult } from '@shared/remote'
-import { useWorkbench, activeSlice, activeTimeline, connectStore } from './workbench-store'
+import { useWorkbench, activeSlice, activeTimeline, connectStore, forgetLastSession, loadLastSessions } from './workbench-store'
 import { openSessionInStore } from './workbench-store'
 import { fetchOlderPageIfCurrent } from './timeline-store'
 import { latestTurnMeta, mergeModelList } from './session-context'
@@ -79,6 +79,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   const mobileToggleRef = useRef<HTMLButtonElement | null>(null)
   const inspectorToggleRef = useRef<HTMLButtonElement | null>(null)
   const historyGeneration = useRef(0)
+  const restoreAttemptedRef = useRef<Set<string>>(new Set())
   const sessionContextGeneration = useRef(0)
   const wiredHosts = useRef(new Set<string>())
   const hostStatusLoading = useRef(new Set<string>())
@@ -348,6 +349,25 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     void refreshFiles(active.conn, sessionKey).catch(() => setFiles([]))
   }, [active, sessionKey, refreshFiles])
 
+  // Restore the last session used on this host after a reload (owner UAT 2026-12-10):
+  // once per host per mount, only when that session still exists in the loaded list;
+  // a remembered session that no longer exists is forgotten, leaving the landing view.
+  useEffect(() => {
+    if (!active || sessionKey) return
+    const hostId = active.hostId
+    if (restoreAttemptedRef.current.has(hostId)) return
+    const sliceNow = useWorkbench.getState().slices[hostId]
+    if (sliceNow?.state !== 'online' || sliceNow.sessions.length === 0) return
+    restoreAttemptedRef.current.add(hostId)
+    const last = loadLastSessions()[hostId]
+    if (!last) return
+    if (sliceNow.sessions.some((s) => s.sessionKey === last)) {
+      void openSession(active.conn, hostId, last)
+    } else {
+      forgetLastSession(hostId, last)
+    }
+  }, [active, sessionKey, slice?.state, slice?.sessions, openSession])
+
   const railActions: SessionRailActions = useMemo(
     () => ({
       onOpen: (sk) => {
@@ -361,6 +381,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       onDelete: async (sk) => {
         if (!active) return
         await rpc(active.conn, 'session.delete', { sessionKey: sk })
+        forgetLastSession(active.hostId, sk)
         if (sessionKey === sk) useWorkbench.getState().selectSession(active.hostId, null)
         await refreshSessions(active.conn)
       },
