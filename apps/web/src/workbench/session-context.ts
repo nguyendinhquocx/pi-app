@@ -52,9 +52,14 @@ export function mergeModelList<T extends { model: string | null; thinking: strin
 export function latestTurnMeta(
   turns: readonly { meta?: { model?: string; thinking?: string } }[],
 ): { model?: string; thinking?: string } {
-  for (let i = turns.length - 1; i >= 0; i--) {
+  // Model and thinking scan independently: a newer turn carrying only thinking must
+  // not hide the model recorded on an older turn (and vice versa).
+  let model: string | undefined
+  let thinking: string | undefined
+  for (let i = turns.length - 1; i >= 0 && (model === undefined || thinking === undefined); i--) {
     const meta = turns[i]?.meta
-    if (meta?.model || meta?.thinking) return { model: meta.model, thinking: meta.thinking }
+    if (model === undefined && meta?.model) model = meta.model
+    if (thinking === undefined && meta?.thinking) thinking = meta.thinking
   }
-  return {}
+  return { model, thinking }
 }

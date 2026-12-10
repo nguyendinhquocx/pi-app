@@ -112,11 +112,34 @@ describe('Model picker (flat curated rows)', () => {
     const onSetModel = vi.fn(async () => undefined)
     renderComposer(MODELS, onSetModel)
     openPicker()
-    const popover = screen.getByRole('group', { name: 'Chọn model' })
-    fireEvent.keyDown(popover, { key: 'ArrowDown' })
-    expect(popover.getAttribute('aria-activedescendant')).toBe('model-opt-1')
-    fireEvent.keyDown(popover, { key: 'Enter' })
+    const listbox = screen.getByRole('listbox', { name: 'Models' })
+    fireEvent.keyDown(listbox, { key: 'ArrowDown' })
+    expect(listbox.getAttribute('aria-activedescendant')).toBe('model-opt-1')
+    fireEvent.keyDown(listbox, { key: 'Enter' })
     await waitFor(() => expect(onSetModel).toHaveBeenCalledWith('zai/glm-5.3-flash'))
+  })
+
+  it('Enter on a focused option picks that option, not the stale active row', async () => {
+    const onSetModel = vi.fn(async () => undefined)
+    renderComposer(MODELS, onSetModel)
+    openPicker()
+    const option = screen.getByRole('option', { name: /deepseek-flash \[deepseek\]/ })
+    fireEvent.focus(option)
+    fireEvent.keyDown(screen.getByRole('listbox', { name: 'Models' }), { key: 'Enter' })
+    await waitFor(() => expect(onSetModel).toHaveBeenCalledWith('deepseek/deepseek-flash'))
+  })
+
+  it('a second pick is ignored while the first model.set is in flight', async () => {
+    let resolveSet: () => void = () => {}
+    const onSetModel = vi.fn((id: string) => new Promise<void>((resolve) => { resolveSet = resolve }))
+    renderComposer(MODELS, onSetModel)
+    openPicker()
+    fireEvent.click(screen.getByRole('option', { name: /glm-5\.3-flash/ }))
+    openPicker()
+    fireEvent.click(screen.getByRole('option', { name: /deepseek-flash/ }))
+    expect(onSetModel).toHaveBeenCalledTimes(1)
+    expect(onSetModel).toHaveBeenCalledWith('zai/glm-5.3-flash')
+    resolveSet()
   })
 
   it('a failed model.set rolls the optimistic pick back and surfaces the error', async () => {

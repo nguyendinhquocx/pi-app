@@ -500,7 +500,6 @@ button.tool-head:hover { background: transparent; }
 .composer .send-btn { width: 44px; min-width: 44px; height: 44px; padding: 0; border-radius: 50%; }
 .composer .send-btn:hover:not(:disabled) { background: var(--bg-active); color: var(--text-primary); }
 .composer-context-cue { font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); }
-.composer-context-cue { font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); }
 .composer .danger { border-color: transparent; color: var(--text-primary); }
 .model-trigger-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-popover, .mode-popover, .thinking-popover {
@@ -518,8 +517,8 @@ button.tool-head:hover { background: transparent; }
 }
 .mode-popover, .thinking-popover { display: flex; flex-direction: column; min-width: 150px; }
 .mode-popover button, .thinking-popover button, .context-menu button { min-height: 44px; border: 0; background: transparent; text-align: left; padding: 0 12px; color: var(--text-primary); }
-.model-option[aria-selected='true'], .mode-popover button[aria-checked='true'], .thinking-popover button[aria-checked='true'] { background: var(--bg-active); }
 .mode-popover button[aria-checked='true'], .thinking-popover button[aria-checked='true'] { background: none; font-weight: 700; }
+.model-option:not(:disabled):hover { background: none; }
 .mode-popover button:hover, .thinking-popover button:hover { background: none; }
 .model-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow-y: auto; }
 .model-option { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: none; text-align: left; padding: 6px 8px; border-radius: 6px; font-size: 12px; }
@@ -691,8 +690,9 @@ button.tool-head:hover { background: transparent; }
   .composer { padding: 9px 10px max(10px, env(safe-area-inset-bottom)); }
   .composer-footer { flex-wrap: nowrap; }
   .composer-controls, .composer-actions { width: auto; flex-wrap: nowrap; }
-  .composer-controls { justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
-  .composer-controls::-webkit-scrollbar { display: none; }
+  .composer-controls { justify-content: flex-start; min-width: 0; }
+  .composer-controls .model-trigger, .composer-controls .thinking-trigger, .composer-controls .mode-menu > button { min-width: 0; }
+  .composer-controls .thinking-trigger span, .composer-controls .mode-menu > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .composer-actions { margin-left: auto; flex: none; }
   .turn-user { max-width: min(94%, 620px); }
 }

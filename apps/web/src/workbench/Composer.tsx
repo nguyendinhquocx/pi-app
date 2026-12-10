@@ -5,11 +5,11 @@ import type { ContextStats, SessionUsage } from '@shared/remote'
 import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
 
 /**
- * Composer (spec T4): send/steer/followUp modes behind a compact menu, searchable model popover
- * grouped by provider (never filters a model the host reports as available), optimistic current
- * model after `model.set`, @file mention search, prompt-only attachment ≤10 MiB, and a single
- * context cue that only appears near the window limit — cost/token noise lives in Inspector →
- * Context.
+ * Composer (spec T4): send/steer/followUp modes behind a compact menu (mode menu only
+ * while a turn runs), flat curated model popover (`short-id [provider]`, selected = bold),
+ * optimistic current model after `model.set`, @file mention search, prompt-only attachment
+ * ≤10 MiB via picker/paste/drop, and a single context cue that only appears near the
+ * window limit — cost/token noise lives in Inspector → Context.
  */
 
 export type ModelOption = { id: string; name: string; provider?: string; group?: string }
@@ -69,7 +69,7 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   const [pending, setPending] = useState<string | null>(null)
   const [modelChangeInFlight, setModelChangeInFlight] = useState(false)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
-  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const popoverRef = useRef<HTMLUListElement | null>(null)
 
   useEffect(() => {
     // Session switch resets the optimistic override; the host truth takes over again.
@@ -109,6 +109,9 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   }
 
   const pick = async (id: string): Promise<void> => {
+    // Serialize picks: a second pick while model.set is in flight could resolve out of
+    // order and roll back the newer optimistic selection.
+    if (modelChangeInFlight) return
     setOpen(false)
     setPending(id)
     setModelChangeInFlight(true)
@@ -154,12 +157,9 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
       </button>
       {open && (
         <div
-          ref={popoverRef}
-          tabIndex={-1}
           className="model-popover"
           role="group"
           aria-label="Chọn model"
-          aria-activedescendant={rows[active] ? `model-opt-${active}` : undefined}
           onKeyDown={(e) => {
             if (e.key === 'ArrowDown') { e.preventDefault(); move(1) }
             else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1) }
@@ -178,7 +178,7 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
           {rows.length === 0 ? (
             <p className="picker-empty" role="status">Chưa có model nào khả dụng.</p>
           ) : (
-            <ul id="model-option-list" role="listbox" aria-label="Models" className="model-list">
+            <ul id="model-option-list" ref={popoverRef} tabIndex={-1} role="listbox" aria-label="Models" className="model-list" aria-activedescendant={rows[active] ? `model-opt-${active}` : undefined}>
               {rows.map((m, index) => {
                 const selected = m.id === effective
                 return (
@@ -188,8 +188,10 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
                       role="option"
                       aria-selected={selected}
                       data-model-id={m.id}
+                      tabIndex={-1}
                       className="model-option"
                       onMouseEnter={() => setActive(index)}
+                      onFocus={() => setActive(index)}
                       onClick={() => void pick(m.id)}
                     >
                       <span className="model-option-name">{modelRowLabel(m)}</span>
@@ -244,7 +246,7 @@ function ModeMenu({ mode, running, onMode }: { mode: 'prompt' | 'steer' | 'follo
   return (
     <div className="mode-menu">
       <button type="button" ref={triggerRef} aria-label={`Chế độ gửi: ${MODE_LABEL[effectiveMode]}`} aria-haspopup="menu" aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>
-        {MODE_LABEL[effectiveMode]} <ChevronDown size={14} aria-hidden="true" />
+        <span>{MODE_LABEL[effectiveMode]}</span> <ChevronDown size={14} aria-hidden="true" />
       </button>
       {open && (
         <div ref={menuRef} className="mode-popover" role="menu" aria-label="Chế độ gửi" onKeyDown={onMenuKeyDown}>

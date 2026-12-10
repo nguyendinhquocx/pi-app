@@ -61,6 +61,8 @@ export type HostSlice = {
   projects: ProjectInfo[]
   selectedProjectId: string | null
   sessions: SessionSummary[]
+  /** True once a full `session.watchList` snapshot landed (incremental deltas don't count). */
+  sessionsLoaded?: boolean
   selectedSessionKey: string | null
   timelines: Record<string, SessionTimeline>
 }
@@ -105,6 +107,7 @@ const emptySlice = (): HostSlice => ({
   projects: [],
   selectedProjectId: null,
   sessions: [],
+  sessionsLoaded: false,
   selectedSessionKey: null,
   timelines: {},
 })
@@ -146,7 +149,7 @@ export const useWorkbench = create<WorkbenchStore>((set, get) => ({
       for (const key of removed ?? []) {
         if (timelines[key] && key !== slice.selectedSessionKey) delete timelines[key]
       }
-      return { slices: { ...s.slices, [hostId]: { ...slice, sessions, timelines } } }
+      return { slices: { ...s.slices, [hostId]: { ...slice, sessions, sessionsLoaded: true, timelines } } }
     })
   },
   mergeSessionDeltas(hostId, sessions, removed) {

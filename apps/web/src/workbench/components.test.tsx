@@ -312,6 +312,17 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     await waitFor(() => expect(onAttach).toHaveBeenCalled())
     expect(textarea.value).toContain('@/tmp/shot.png')
   })
+
+  it('paste into the focused textarea attaches files too', async () => {
+    const onAttach = vi.fn(async () => ({ path: '/tmp/focus.png', name: 'focus.png', size: 3 }))
+    const actions = { ...baseActions, onAttach }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const textarea = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    const img = new File([new Uint8Array([1, 2, 3])], 'focus.png', { type: 'image/png' })
+    fireEvent.paste(textarea, { clipboardData: { files: [img], items: [], getData: () => '' } })
+    await waitFor(() => expect(onAttach).toHaveBeenCalled())
+    expect(textarea.value).toContain('@/tmp/focus.png')
+  })
 })
 
 describe('SessionRail (spec T4: search, context menu rename/delete/clone, agents grouping)', () => {

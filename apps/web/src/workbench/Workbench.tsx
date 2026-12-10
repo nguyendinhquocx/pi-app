@@ -68,6 +68,9 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // not overwrite it. Session-scoped so the landing session-selection effect (which resets
   // transient state) cannot clear the pick before the late context response lands.
   const modelUserOverrideRef = useRef<{ sk: string; modelId: string } | null>(null)
+  // Monotonic sequence for model picks: late/stale model.set|list responses (session or
+  // host switched mid-flight, two picks racing) must not write into the current view.
+  const modelPickSeqRef = useRef(0)
   const [mobileSessionListOpen, setMobileSessionListOpen] = useState(false)
   const [layout, setLayout] = useState<WorkbenchLayout>(loadLayout)
   // Mount the Inspector lazily the first time it is opened, then keep it in the tree while
@@ -242,6 +245,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       // SPEC T5: the four landing RPCs run in parallel — the first turn must not wait for
       // the slowest one (command.list walks the fs on the host). Per-section failures stay
       // empty; the rail shows the error banner.
+      const pickSeqAtStart = modelPickSeqRef.current
       const [statsR, cmdsR, modelsR, branchesR] = await Promise.allSettled([
         rpc(conn, 'session.stats', { sessionKey: sk }),
         rpc(conn, 'command.list', { sessionKey: sk }),
@@ -265,11 +269,16 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         const modelsResult = modelsR.value
         // A late model.list must not stomp a model the user just picked (Gemini P2-5):
         // any context response for THIS session arriving after the explicit pick keeps the
-        // pick; only the thinking-level catalog refreshes.
+        // pick. If the pick happened AFTER this landing request started, its response
+        // predates the post-pick refresh — skip the merge entirely so stale thinking
+        // levels cannot overwrite the new model's catalog.
         const override = modelUserOverrideRef.current
-        setSessionMeta((m) =>
-          mergeModelList(m, modelsResult, override && override.sk === sk ? { modelId: override.modelId } : null),
-        )
+        const pickMovedDuringLanding = Boolean(override && override.sk === sk && modelPickSeqRef.current !== pickSeqAtStart)
+        if (!pickMovedDuringLanding) {
+          setSessionMeta((m) =>
+            mergeModelList(m, modelsResult, override && override.sk === sk ? { modelId: override.modelId } : null),
+          )
+        }
         setModels(modelsResult.models.map((m) => ({ id: m.id, name: m.name ?? m.id, provider: m.provider, group: m.group })))
       }
       if (branchesR.status === 'fulfilled') {
@@ -357,7 +366,9 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     const hostId = active.hostId
     if (restoreAttemptedRef.current.has(hostId)) return
     const sliceNow = useWorkbench.getState().slices[hostId]
-    if (sliceNow?.state !== 'online' || sliceNow.sessions.length === 0) return
+    // Only a completed watchList snapshot proves anything about existence: incremental
+    // sessions.update deltas may arrive first and must not trigger restore-or-forget.
+    if (sliceNow?.state !== 'online' || !sliceNow.sessionsLoaded) return
     restoreAttemptedRef.current.add(hostId)
     const last = loadLastSessions()[hostId]
     if (!last) return
@@ -752,16 +763,25 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 models={models}
                 onSetModel={async (modelId) => {
                   if (!active || !sessionKey) return
-                  await rpc(active.conn, 'model.set', { sessionKey, modelId })
+                  const hostId = active.hostId
+                  const sk = sessionKey
+                  const seq = ++modelPickSeqRef.current
+                  const stillCurrent = (): boolean => {
+                    const s = useWorkbench.getState()
+                    return modelPickSeqRef.current === seq && s.activeHostId === hostId && s.slices[hostId]?.selectedSessionKey === sk
+                  }
+                  await rpc(active.conn, 'model.set', { sessionKey: sk, modelId })
+                  if (!stillCurrent()) return
                   // SPEC T5 P2-5: remember the explicit pick so a late context model.list
                   // cannot overwrite it (scoped to this session).
-                  modelUserOverrideRef.current = { sk: sessionKey, modelId }
+                  modelUserOverrideRef.current = { sk, modelId }
                   setSessionMeta((m) => ({ ...m, model: modelId }))
                   // Thinking levels and the effective level are per-model (the TUI keeps
                   // the session level, clamped to what the new model supports): refresh
                   // from the host so the thinking picker mirrors the TUI after a switch.
                   try {
-                    const list = await rpc(active.conn, 'model.list', { sessionKey })
+                    const list = await rpc(active.conn, 'model.list', { sessionKey: sk })
+                    if (!stillCurrent()) return
                     setSessionMeta((m) => {
                       const merged = mergeModelList(m, list, { modelId })
                       return { ...merged, thinking: list.thinking ?? merged.thinking }

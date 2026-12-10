@@ -51,6 +51,7 @@ function seedStore(selectedSessionKey: string | null, sessions: Array<Record<str
         state: 'online', detail: null, role: 'operator', ownerProtocol: 1,
         projects: [], selectedProjectId: null,
         sessions: sessions as never,
+        sessionsLoaded: true,
         selectedSessionKey,
         timelines: selectedSessionKey ? { [selectedSessionKey]: emptyTimeline() } : {},
       },
@@ -189,5 +190,74 @@ describe('landing parallel (SPEC T5 web)', () => {
     render(<Workbench connections={[{ hostId: 'h1', conn: makeConn() }]} />)
     await waitFor(() => expect(setItem).toHaveBeenCalledWith('li-web-last-sessions', '{}'))
     expect(useWorkbench.getState().slices.h1?.selectedSessionKey).toBeNull()
+  })
+
+  it('an incremental delta before the watchList snapshot does not forget a still-existing session', async () => {
+    seedStore(null, [
+      { sessionKey: 'p1/a.jsonl', projectId: 'p1', title: 'A', status: 'idle', updatedAt: 2 },
+    ])
+    useWorkbench.setState((s) => ({ slices: { ...s.slices, h1: { ...s.slices.h1, sessionsLoaded: false } } }) as never)
+    // The mount-time watchList snapshot never lands in this test: only the manual
+    // setSessions below may mark the snapshot loaded.
+    responses = {
+      'project.list': () => ({ projects: [] }),
+      'session.watchList': () => new Promise(() => {}),
+    }
+    vi.spyOn(window.localStorage.__proto__, 'getItem').mockImplementation((k: unknown) => (k === 'li-web-last-sessions' ? JSON.stringify({ h1: 'p1/b.jsonl' }) : null))
+    const setItem = vi.spyOn(window.localStorage.__proto__, 'setItem')
+    render(<Workbench connections={[{ hostId: 'h1', conn: makeConn() }]} />)
+    // Give effects a chance to (incorrectly) run: nothing may be forgotten or restored yet.
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Model:/ })).toBeTruthy())
+    expect(useWorkbench.getState().slices.h1?.selectedSessionKey).toBeNull()
+    expect(setItem).not.toHaveBeenCalledWith('li-web-last-sessions', '{}')
+    // The full snapshot lands with the remembered session present -> restore fires.
+    useWorkbench.getState().setSessions('h1', [
+      { sessionKey: 'p1/a.jsonl', projectId: 'p1', title: 'A', status: 'idle', updatedAt: 2 },
+      { sessionKey: 'p1/b.jsonl', projectId: 'p1', title: 'B', status: 'idle', updatedAt: 1 },
+    ] as never)
+    await waitFor(() => expect(useWorkbench.getState().slices.h1?.selectedSessionKey).toBe('p1/b.jsonl'))
+  })
+
+  it('a model pick resolving after the user switched sessions does not stomp the new session', async () => {
+    seedStore(null, [
+      { sessionKey: 'p1/a.jsonl', projectId: 'p1', title: 'Alpha', status: 'idle', updatedAt: 2 },
+      { sessionKey: 'p1/b.jsonl', projectId: 'p1', title: 'Beta', status: 'idle', updatedAt: 1 },
+    ])
+    let resolveSet: () => void = () => {}
+    responses = {
+      'project.list': () => ({ projects: [{ id: 'p1', name: 'P1' }] }),
+      'session.watchList': () => ({
+        sessions: [
+          { sessionKey: 'p1/a.jsonl', projectId: 'p1', title: 'Alpha', status: 'idle', updatedAt: 2 },
+          { sessionKey: 'p1/b.jsonl', projectId: 'p1', title: 'Beta', status: 'idle', updatedAt: 1 },
+        ],
+      }),
+      'model.list': () => ({
+        models: [
+          { id: 'openai-codex/gpt-6-luna', name: 'GPT-6 Luna', provider: 'openai-codex', group: 'custom' },
+          { id: 'zai/glm-5.3-flash', name: 'GLM 5.3 Flash', provider: 'zai', group: 'apiKey' },
+        ],
+        current: 'openai-codex/gpt-6-luna',
+        thinking: 'low',
+        availableThinking: ['low', 'high'],
+      }),
+      'model.set': () => new Promise<void>((resolve) => { resolveSet = resolve }),
+      'session.stats': () => ({ context: null, usage: null }),
+      'command.list': () => ({ commands: [] }),
+      'session.branches': () => ({ branches: [] }),
+    }
+    render(<Workbench connections={[{ hostId: 'h1', conn: makeConn() }]} />)
+    // Open session A through the rail so its landing context (model.list) runs.
+    fireEvent.click(screen.getByText('Alpha').closest('button') as HTMLElement)
+    await waitFor(() => expect(screen.getByRole('button', { name: /Model: GPT-6 Luna/ })).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: /Model: GPT-6 Luna/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /glm-5\.3-flash \[zai\]/ }))
+    // User switches to session B (full open + landing) while model.set is in flight.
+    fireEvent.click(screen.getByText('Beta').closest('button') as HTMLElement)
+    await waitFor(() => expect(screen.getByRole('button', { name: /Model: GPT-6 Luna/ })).toBeTruthy())
+    resolveSet()
+    // The stale pick must not overwrite B's model after its landing completed.
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Model:/ }).getAttribute('aria-label') || '').toContain('GPT-6 Luna'))
+    expect(screen.getByRole('button', { name: /^Model:/ }).getAttribute('aria-label') || '').not.toContain('GLM 5.3 Flash')
   })
 })

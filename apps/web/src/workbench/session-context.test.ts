@@ -76,6 +76,15 @@ describe('latestTurnMeta', () => {
     expect(latestTurnMeta(turns).model).toBe('new/m')
   })
 
+  it('model and thinking scan independently: a thinking-only newer turn does not hide the older model', () => {
+    const turns = [
+      { meta: { model: 'meta/glm' } },
+      { meta: { thinking: 'max' } },
+      {},
+    ]
+    expect(latestTurnMeta(turns)).toEqual({ model: 'meta/glm', thinking: 'max' })
+  })
+
   it('returns empty when no turn carries meta', () => {
     expect(latestTurnMeta([])).toEqual({})
     expect(latestTurnMeta([{}, {}])).toEqual({})
