@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mergeModelList } from './session-context'
+import { latestTurnMeta, mergeModelList } from './session-context'
 
 const base = {
   model: null as string | null,
@@ -54,5 +54,30 @@ describe('mergeModelList (SPEC T5 P2-5 guard)', () => {
     const input = { ...base, model: 'a/b' }
     mergeModelList(input, { models: [], current: 'x/y', availableThinking: [] }, null)
     expect(input.model).toBe('a/b')
+  })
+})
+
+describe('latestTurnMeta', () => {
+  it('reads meta from the last turn when present', () => {
+    expect(latestTurnMeta([{ meta: { model: 'a/b' } }])).toEqual({ model: 'a/b', thinking: undefined })
+  })
+
+  it('scans past live turns without meta to the newest turn carrying it (external-session regression)', () => {
+    const turns = [
+      { meta: { model: 'meta/glm', thinking: 'max' } },
+      {},
+      {},
+    ]
+    expect(latestTurnMeta(turns)).toEqual({ model: 'meta/glm', thinking: 'max' })
+  })
+
+  it('prefers the newest meta over older ones', () => {
+    const turns = [{ meta: { model: 'old/m' } }, { meta: { model: 'new/m' } }]
+    expect(latestTurnMeta(turns).model).toBe('new/m')
+  })
+
+  it('returns empty when no turn carries meta', () => {
+    expect(latestTurnMeta([])).toEqual({})
+    expect(latestTurnMeta([{}, {}])).toEqual({})
   })
 })

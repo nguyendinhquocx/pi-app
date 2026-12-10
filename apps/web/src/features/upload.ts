@@ -2,7 +2,8 @@ import { ATTACHMENT_MAX_BYTES } from '@shared/remote'
 
 /**
  * Attachment upload (spec T4 / spec global): prompt-only, ≤ 10 MiB, base64 over the typed RPC.
- * No clipboard drop-parsing, no filesystem picker — the user selects one file at a time.
+ * The picker, clipboard paste, and drag-drop all funnel through `prepareAttachment`
+ * (Composer handlers); this module only validates + encodes one File at a time.
  */
 
 export type PreparedAttachment = {
@@ -73,4 +74,25 @@ export async function pickAndPrepare(): Promise<PreparedAttachment | null> {
     }
     input.click()
   })
+}
+
+/**
+ * Extract files from a clipboard/drop DataTransfer: the `files` list first,
+ * then `items` (some browsers leave `files` empty for clipboard images).
+ * Empty files are dropped (zero-byte clipboard placeholders). Order preserved.
+ */
+export function extractTransferFiles(data: { files?: ArrayLike<File> | null; items?: ArrayLike<{ kind?: string; getAsFile?: () => File | null }> | null } | null | undefined): File[] {
+  if (!data) return []
+  const out: File[] = []
+  if (data.files) {
+    for (const file of Array.from(data.files)) if (file && file.size > 0) out.push(file)
+  }
+  if (out.length === 0 && data.items) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind !== undefined && item.kind !== 'file') continue
+      const file = item.getAsFile?.()
+      if (file && file.size > 0) out.push(file)
+    }
+  }
+  return out
 }

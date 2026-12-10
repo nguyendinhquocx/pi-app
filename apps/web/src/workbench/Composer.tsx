@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ArrowUp, ChevronDown, ChevronRight, Paperclip } from 'lucide-react'
 import type { CommandInfo } from '@shared/remote'
 import type { ContextStats, SessionUsage } from '@shared/remote'
-import { prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
+import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
 
 /**
  * Composer (spec T4): send/steer/followUp modes behind a compact menu, searchable model popover
@@ -528,6 +528,36 @@ export function Composer({
     slashOptionRefs.current.get(activeSlashIndex)?.scrollIntoView?.({ block: 'nearest' })
   }, [activeSlashIndex, activeSlashName, slashPickerOpen])
 
+  /** Upload one file and append its @file reference to the prompt text (never starts a turn). */
+  const attachFile = useCallback(async (file: File): Promise<void> => {
+    const att = await prepareAttachment(file)
+    const uploaded = await actions.onAttach(att)
+    // The host saves the bytes locally and returns the host-local path.
+    const normalized = uploaded.path.replace(/\\/g, '/')
+    const escaped = normalized.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    const reference = /\s/.test(normalized) ? `@"${escaped}"` : `@${escaped}`
+    setText((current) => `${current}${current && !/\s$/.test(current) ? ' ' : ''}${reference} `)
+  }, [actions])
+
+  /** Attach several files sequentially (paste/drop): one failure reports but does not stop the rest. */
+  const attachFiles = async (files: File[]): Promise<void> => {
+    if (files.length === 0) return
+    setAttaching(true)
+    setError(null)
+    try {
+      for (const file of files) {
+        try {
+          await attachFile(file)
+        } catch (e) {
+          setError(e instanceof AttachmentTooLargeError ? 'Tệp vượt 10 MiB — giới hạn prompt-only' : e instanceof Error ? e.message : String(e))
+        }
+      }
+      inputRef.current?.focus()
+    } finally {
+      setAttaching(false)
+    }
+  }
+
   const pickAttachment = async (): Promise<void> => {
     setAttaching(true)
     setError(null)
@@ -539,19 +569,8 @@ export function Composer({
         if (!file) {
           setAttaching(false)
           return
-        }        void prepareAttachment(file)
-          .then((att) => actions.onAttach(att))
-          .then((uploaded) => {
-            // The host saves the bytes locally and returns the host-local path. Add the @file
-            // reference to the prompt; the upload itself never starts a turn.
-            const normalized = uploaded.path.replace(/\\/g, '/')
-            const escaped = normalized.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
-            const reference = /\s/.test(normalized) ? `@"${escaped}"` : `@${escaped}`
-            setText((current) => `${current}${current && !/\s$/.test(current) ? ' ' : ''}${reference} `)
-            inputRef.current?.focus()
-          })
-          .catch((e) => setError(e instanceof AttachmentTooLargeError ? 'Tệp vượt 10 MiB — giới hạn prompt-only' : e.message))
-          .finally(() => setAttaching(false))
+        }
+        void attachFiles([file])
       }
       // Cancelling the native picker fires only 'cancel' (no change event) — without this
       // reset the attach button stays disabled for the rest of the session (owner UAT R3).
@@ -563,13 +582,27 @@ export function Composer({
     }
   }
 
+  const handlePasteFiles = (e: React.ClipboardEvent): void => {
+    const files = extractTransferFiles(e.clipboardData)
+    if (files.length === 0) return
+    e.preventDefault()
+    void attachFiles(files)
+  }
+
+  const handleDropFiles = (e: React.DragEvent): void => {
+    const files = extractTransferFiles(e.dataTransfer)
+    if (files.length === 0) return
+    e.preventDefault()
+    void attachFiles(files)
+  }
+
   const tokens = context?.tokens ?? 0
   const windowTokens = context?.window ?? 0
   const pct = windowTokens > 0 ? Math.round((tokens / windowTokens) * 100) : 0
   const nearWindowLimit = pct >= 80
 
   return (
-    <section className="composer" aria-label="Composer">
+    <section className="composer" aria-label="Composer" onDrop={handleDropFiles} onDragOver={(e) => { if (extractTransferFiles(e.dataTransfer).length > 0) e.preventDefault() }}>
       {slashMatches.length > 0 && (
         <div id={slashListboxId} className="slash-popover" role="listbox" aria-label="Slash commands">
           {slashMatches.map((c, i) => (
@@ -610,6 +643,7 @@ export function Composer({
           ref={inputRef}
           value={text}
           onChange={(e) => onTextChange(e.target.value)}
+          onPaste={handlePasteFiles}
           onKeyDown={(e) => {
             if (slashPickerOpen) {
               if (e.key === 'ArrowDown') { e.preventDefault(); setSlashIndex((i) => (i + 1) % slashMatches.length); return }

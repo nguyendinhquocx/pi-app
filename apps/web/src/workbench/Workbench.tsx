@@ -3,7 +3,7 @@ import type { CommandInfo, BranchInfo, ContextStats, SessionUsage, MethodResult 
 import { useWorkbench, activeSlice, activeTimeline, connectStore } from './workbench-store'
 import { openSessionInStore } from './workbench-store'
 import { fetchOlderPageIfCurrent } from './timeline-store'
-import { mergeModelList } from './session-context'
+import { latestTurnMeta, mergeModelList } from './session-context'
 import type { HostConnection } from '../transport/host-connection'
 import { rpc } from './workbench-store'
 import { SessionRail, type SessionRailActions } from './SessionRail'
@@ -734,8 +734,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 commands={commands}
                 context={sessionMeta.context}
                 usage={sessionMeta.usage}
-                model={selectedSummary ? (timeline.turns.at(-1)?.meta?.model ?? sessionMeta.model) : null}
-                thinking={sessionMeta.thinking}
+                model={selectedSummary ? (latestTurnMeta(timeline.turns).model ?? sessionMeta.model) : null}
+                thinking={sessionMeta.thinking ?? latestTurnMeta(timeline.turns).thinking ?? null}
                 thinkingLevels={sessionMeta.thinkingLevels}
                 models={models}
                 onSetModel={async (modelId) => {

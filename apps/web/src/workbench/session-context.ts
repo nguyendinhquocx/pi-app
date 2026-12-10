@@ -40,3 +40,21 @@ export function mergeModelList<T extends { model: string | null; thinking: strin
     thinkingLevels: result.availableThinking,
   }
 }
+
+/**
+ * Latest model/thinking recorded on any timeline turn, scanning newest-first.
+ * The host projector stamps meta only on the LAST turn of a history snapshot
+ * (projector.ts); live turns appended by watcher deltas carry no meta. Reading
+ * only `turns.at(-1)` therefore loses the model name as soon as a live turn
+ * lands — the flaky "Model" placeholder on TUI-owned (external) sessions,
+ * whose model.list `current` is also empty (no bound worker to report it).
+ */
+export function latestTurnMeta(
+  turns: readonly { meta?: { model?: string; thinking?: string } }[],
+): { model?: string; thinking?: string } {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const meta = turns[i]?.meta
+    if (meta?.model || meta?.thinking) return { model: meta.model, thinking: meta.thinking }
+  }
+  return {}
+}

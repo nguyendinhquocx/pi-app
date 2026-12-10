@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { ATTACHMENT_MAX_BYTES } from '@shared/remote'
-import { prepareAttachment, AttachmentTooLargeError, bytesToBase64, sha256Hex } from './upload'
+import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, bytesToBase64, sha256Hex } from './upload'
 
 /**
  * Spec T4 acceptance: attachment upload stays prompt-only and ≤ 10 MiB (shared constant).
@@ -46,5 +46,31 @@ describe('attachment upload (spec: ≤10 MiB, prompt-only)', () => {
     const file = new File([new Uint8Array(4).fill(1)], 'blob')
     const prepared = await prepareAttachment(file)
     expect(prepared.mime).toBe('application/octet-stream')
+  })
+})
+
+describe('extractTransferFiles (paste/drop)', () => {
+  it('reads files from the files list, dropping zero-byte entries', () => {
+    const img = makeFile(12, 'shot.png', 'image/png')
+    const empty = makeFile(0, 'empty.png', 'image/png')
+    expect(extractTransferFiles({ files: [img, empty] })).toEqual([img])
+  })
+
+  it('falls back to items.getAsFile when the files list is empty (clipboard images)', () => {
+    const img = makeFile(12, 'clip.png', 'image/png')
+    const data = {
+      files: [] as File[],
+      items: [
+        { kind: 'string', getAsFile: () => null },
+        { kind: 'file', getAsFile: () => img },
+      ],
+    }
+    expect(extractTransferFiles(data)).toEqual([img])
+  })
+
+  it('plain text paste yields no files (text path untouched)', () => {
+    expect(extractTransferFiles({ files: [], items: [{ kind: 'string', getAsFile: () => null }] })).toEqual([])
+    expect(extractTransferFiles(null)).toEqual([])
+    expect(extractTransferFiles(undefined)).toEqual([])
   })
 })
