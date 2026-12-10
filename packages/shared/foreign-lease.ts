@@ -15,7 +15,8 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** Liveness with SDK death-proof semantics: only proven death returns false. */
@@ -81,13 +82,179 @@ export function foreignLiveLeaseExists(input: ForeignLeaseCheckInput): boolean {
         return true
       }
       if (record?.path_hash !== input.pathHash || record?.lease_state !== 'open') continue
-      const pid = Number(record.pid)
-      if (!Number.isInteger(pid) || pid <= 0) return true
-      if (pid === process.pid) continue
-      if (leaseHolderAlive(pid, String(record.process_start_utc ?? 'UNKNOWN'))) return true
+      // Malformed pid (wrong type/value) fails closed — never coerced into an own-lease match.
+      if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) return true
+      if (record.pid === process.pid) continue
+      if (leaseHolderAlive(record.pid, String(record.process_start_utc ?? 'UNKNOWN'))) return true
     }
     return false
   } catch {
     return true
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Identity guard: short inter-process mutex mirroring the SDK registry's
+// withIdentityGuard protocol (session-open-lease.ts @ pinned SDK revision):
+// guard record at `<agentDir>/session-open-leases/guards/<pathHash>.lock`,
+// published by atomic hard-link of a fully-written temp file, reclaimed only
+// on OS death-proof of the recorded owner. Lease acquisition on the SDK side
+// runs under this same guard for its claim/update transactions, so holding it
+// across check+append serializes us against a concurrent TUI lease claim.
+// ---------------------------------------------------------------------------
+
+let ownStartCache: string | undefined
+
+function ownStartUtc(): string {
+  if (ownStartCache) return ownStartCache
+  let result = 'UNKNOWN'
+  if (process.platform === 'win32') {
+    try {
+      const query =
+        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${process.pid}"; ` +
+        `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") }`
+      const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 30_000,
+      })
+      if (run.status === 0 && !run.error) {
+        const line = String(run.stdout).split(/\r?\n/).find((c) => c.trim() !== '')?.trim()
+        if (line && line !== '__PI_PROCESS_NOT_FOUND__') result = line
+      }
+    } catch { /* UNKNOWN stays */ }
+  } else if (process.platform === 'linux') {
+    try {
+      const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+      const stat = readFileSync(`/proc/${process.pid}/stat`, 'utf8')
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19]
+      if (bootId && ticks) result = `linux-v1:${bootId}:${ticks}`
+    } catch { /* UNKNOWN stays */ }
+  }
+  if (result !== 'UNKNOWN') ownStartCache = result
+  return result
+}
+
+interface GuardRecord {
+  guard_id: string
+  path_hash: string
+  owner_pid: number
+  owner_start_utc: string
+  started_at: string
+}
+
+type AcquireResult =
+  | { ok: true; guardPath: string; guardId: string }
+  | { ok: false; message: string }
+
+function readGuardRecord(guardPath: string): GuardRecord | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(guardPath, 'utf8')) as Partial<GuardRecord>
+    if (typeof parsed?.guard_id !== 'string' || typeof parsed?.path_hash !== 'string') return undefined
+    return parsed as GuardRecord
+  } catch {
+    return undefined
+  }
+}
+
+function acquireIdentityGuard(agentDir: string, pathHash: string): AcquireResult {
+  const guardsDir = join(agentDir, 'session-open-leases', 'guards')
+  try {
+    mkdirSync(guardsDir, { recursive: true })
+  } catch (e) {
+    return { ok: false, message: `cannot create identity guard dir: ${String(e)}` }
+  }
+  const guardPath = join(guardsDir, `${pathHash}.lock`)
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const guardId = randomUUID().replace(/-/g, '')
+    const record: GuardRecord = {
+      guard_id: guardId,
+      path_hash: pathHash,
+      owner_pid: process.pid,
+      owner_start_utc: ownStartUtc(),
+      started_at: new Date().toISOString(),
+    }
+    const tmpPath = `${guardPath}.${process.pid}.${process.hrtime.bigint()}.tmp`
+    let fd: number | undefined
+    try {
+      fd = openSync(tmpPath, 'wx')
+      writeSync(fd, `${JSON.stringify(record, null, 2)}\n`, 0, 'utf8')
+      fsyncSync(fd)
+      closeSync(fd)
+      fd = undefined
+    } catch (e) {
+      if (fd !== undefined) closeSync(fd)
+      try { rmSync(tmpPath, { force: true }) } catch { /* best effort */ }
+      return { ok: false, message: `failed to write identity guard: ${String(e)}` }
+    }
+    try {
+      linkSync(tmpPath, guardPath)
+      rmSync(tmpPath, { force: true })
+      return { ok: true, guardPath, guardId }
+    } catch (e) {
+      try { rmSync(tmpPath, { force: true }) } catch { /* best effort */ }
+      if ((e as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST') {
+        return { ok: false, message: `failed to acquire identity guard: ${String(e)}` }
+      }
+    }
+    // Contention: reclaim only with OS death-proof of the recorded owner.
+    const existing = readGuardRecord(guardPath)
+    if (!existing) return { ok: false, message: 'identity guard record exists but is unreadable' }
+    if (existing.owner_pid === process.pid) return { ok: false, message: 'identity guard is already held by this process' }
+    if (leaseHolderAlive(Number(existing.owner_pid), String(existing.owner_start_utc ?? 'UNKNOWN'))) {
+      return { ok: false, message: `identity guard held by live owner (pid ${existing.owner_pid})` }
+    }
+    const stalePath = `${guardPath}.${existing.guard_id}.stale-${process.hrtime.bigint()}`
+    try {
+      renameSync(guardPath, stalePath)
+    } catch (e) {
+      return { ok: false, message: `failed to reclaim stale identity guard: ${String(e)}` }
+    }
+    const quarantined = readGuardRecord(stalePath)
+    if (!quarantined || quarantined.guard_id !== existing.guard_id || quarantined.path_hash !== pathHash) {
+      try { renameSync(stalePath, guardPath) } catch { /* successor already re-published */ }
+      return { ok: false, message: 'identity guard was replaced during stale-owner reclaim' }
+    }
+    try {
+      unlinkSync(stalePath)
+    } catch {
+      return { ok: false, message: 'failed to remove quarantined dead identity guard' }
+    }
+    // Dead owner reclaimed: loop once to publish our own record.
+  }
+  return { ok: false, message: 'identity guard acquisition exhausted' }
+}
+
+function releaseIdentityGuard(guardPath: string, guardId: string): void {
+  try {
+    const current = readGuardRecord(guardPath)
+    if (current && current.guard_id === guardId) rmSync(guardPath, { force: true })
+  } catch { /* never crash the caller on release */ }
+}
+
+export type LeaseGuardResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; code: 'writer_conflict' | 'io_error'; message: string }
+
+/**
+ * Run `fn` (synchronous) while holding the per-transcript identity guard and
+ * no foreign live lease exists. This is the point-of-mutation fence for
+ * SessionManager writes that bypass the open-lease: lease acquisition on the
+ * SDK side serializes on the same guard, so a TUI claim cannot interleave
+ * between the lease check inside and the sync append in `fn`.
+ */
+export function withForeignLeaseGuard<T>(
+  input: ForeignLeaseCheckInput,
+  fn: () => T,
+): LeaseGuardResult<T> {
+  const acquired = acquireIdentityGuard(input.agentDir, input.pathHash)
+  if (!acquired.ok) return { ok: false, code: 'writer_conflict', message: acquired.message }
+  try {
+    if (foreignLiveLeaseExists(input)) {
+      return { ok: false, code: 'writer_conflict', message: 'another live writer owns this session' }
+    }
+    return { ok: true, value: fn() }
+  } finally {
+    releaseIdentityGuard(acquired.guardPath, acquired.guardId)
   }
 }

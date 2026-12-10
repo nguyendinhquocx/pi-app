@@ -223,18 +223,19 @@ export function extractImageReferences(text: string): ImageReferences {
   for (const { candidate: raw, explicit, index, spanEnd } of found) {
     const candidate = cleanCandidate(raw)
     if (!candidate || !isImagePath(candidate)) continue
+    // Suppress fragments inside an already-accepted quoted/spaced span — by position, not
+    // substring, so a legitimately nested path elsewhere survives. Applies to BOTH branches:
+    // a token inside @"/tmp/my @frag.png" must not become a spurious relative attachment.
+    if (acceptedSpans.some((span) => index >= span.start && index < span.end && candidate !== span.path)) continue
     if (isAbsoluteHostPath(candidate)) {
-      // Suppress token fragments that fall inside an already-accepted quoted/spaced span
-      // ("Smith\\pi-clipboard-x.png") — by position, not substring, so a legitimately
-      // nested path elsewhere in the text ("/tmp/nested/tmp/a.png /tmp/a.png") survives.
-      const covered = acceptedSpans.some((span) => index >= span.start && index < span.end && candidate !== span.path)
-      if (seenAbsolute.has(candidate) || covered) continue
+      if (seenAbsolute.has(candidate)) continue
       seenAbsolute.add(candidate)
       absolute.push(candidate)
       if (spanEnd !== undefined) acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
     } else if (explicit && !seenRelative.has(candidate)) {
       seenRelative.add(candidate)
       explicitRelative.push(candidate)
+      if (spanEnd !== undefined) acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
     }
   }
   return { absolute, explicitRelative }
@@ -295,7 +296,8 @@ export async function readImageFileBytes(path: string): Promise<ImageBytes | nul
 export async function writeAttachmentFile(bytes: Uint8Array, name: string, dir: string): Promise<string> {
   const safe = (name || 'image').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-80) || 'image'
   await mkdir(dir, { recursive: true })
-  const filePath = join(dir, `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
+  // Names already carrying the pi-clipboard- prefix are used verbatim (deterministic dest).
+  const filePath = join(dir, safe.startsWith('pi-clipboard-') ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
   await writeFile(filePath, bytes)
   return filePath
 }
@@ -425,9 +427,15 @@ export class TurnRouter {
       }
       if (!entry) {
         const promise = (async (): Promise<BridgeImageRef> => {
-          const storedPath = isInsideDir(sourcePath, attachmentStoreDir)
-            ? resolve(sourcePath)
-            : await this.deps.writeAttachment(got.bytes, got.name || basename(sourcePath), attachmentStoreDir)
+          if (isInsideDir(sourcePath, attachmentStoreDir)) {
+            return { path: resolve(sourcePath), sha256, mime: sniffed, size: got.bytes.length }
+          }
+          // Deterministic dest name from the content hash: even if the in-process cache entry
+          // was evicted, a later copy lands on the same path (bridge fingerprint stability).
+          const safeBase = (got.name || basename(sourcePath)).normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-60) || 'image'
+          const destName = `pi-clipboard-${sha256.slice(0, 16)}-${safeBase}`
+          const destPath = join(attachmentStoreDir, destName)
+          const storedPath = existsSync(destPath) ? destPath : await this.deps.writeAttachment(got.bytes, destName, attachmentStoreDir)
           return { path: storedPath, sha256, mime: sniffed, size: got.bytes.length }
         })()
         entry = { promise, settled: false }

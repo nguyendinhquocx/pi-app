@@ -4,7 +4,7 @@ import { getActiveSdkModule } from './ipc/sdk-session'
 import { workerManager } from './worker-manager'
 import { getDesktopTurnRouter } from './remote/desktop-turn-router'
 import { resolveActiveAgentDir } from './agent-dir'
-import { foreignLiveLeaseExists } from '@shared/foreign-lease'
+import { withForeignLeaseGuard } from '@shared/foreign-lease'
 
 /** 与 pi TUI `/name`、session selector rename 一致：追加 JSONL `session_info`。 */
 export async function renamePiSessionOnDisk(
@@ -43,13 +43,14 @@ export async function renamePiSessionOnDisk(
     if (tuiRouter.enabled() && (await tuiRouter.isTuiOwned(sessionFile))) {
       return { ok: false, error: 'not_supported: session is owned by the Li TUI' }
     }
-    // Sync lease fence in the same turn as the append (covers bridge-unverifiable cases
-    // where a live lease exists but the probe cannot prove it).
+    // Identity-guard fence in the same sync turn as the append (covers bridge-unverifiable
+    // cases where a live lease exists but the probe cannot prove it, and serializes against
+    // a concurrent TUI lease acquisition on the SDK side).
     const pathHash = sdkModule.canonicalTranscriptIdentity(sessionFile).pathHash
-    if (foreignLiveLeaseExists({ pathHash, agentDir: resolveActiveAgentDir() })) {
-      return { ok: false, error: 'not_supported: session is owned by another live writer' }
+    const guarded = withForeignLeaseGuard({ pathHash, agentDir: resolveActiveAgentDir() }, () => sm.appendSessionInfo(name))
+    if (!guarded.ok) {
+      return { ok: false, error: `not_supported: ${guarded.message}` }
     }
-    sm.appendSessionInfo(name)
     return { ok: true }
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e)

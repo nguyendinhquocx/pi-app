@@ -21,7 +21,7 @@ import { scanStaticSlashCommands } from './commands-catalog'
 import { buildCommandsStamp, getCachedCommands, getInflightCommands, invalidateCommandsCache, putCachedCommands, setInflightCommands, type CommandRow } from './commands-list-cache'
 import { probeExtensionsShared } from './extension-probe-cache'
 import { getDesktopSkillOverrides, isSkillEnabled, setSkillEnabledInGlobal } from './pi-skill-overrides'
-import { resolveActiveAgentSettingsFile } from './agent-dir'
+import { resolveActiveAgentDir, resolveActiveAgentSettingsFile } from './agent-dir'
 import { readBuiltinSdkVersion, resolveActiveSdk } from './sdk-loader'
 import { getActiveAgentDir } from '../extension-compat/active-dirs'
 
@@ -52,6 +52,7 @@ import { perfLog } from './perf-trace'
 import { remoteTerminals } from './terminal/remote-terminal-bridge'
 import { getAgentRuntimeConfig } from './wsl/runtime-config'
 import { getDesktopTurnRouter } from './remote/desktop-turn-router'
+import { withForeignLeaseGuard } from '@shared/foreign-lease'
 import { noteBrowserTarget } from './browser/targets'
 
 /**
@@ -242,18 +243,26 @@ export function createElectronRemoteHost(
       }
       // File-level branch (pi SessionManager), not the desktop fork: that one re-focuses the
       // foreground worker onto the fork, which would pull the desktop's view away.
-      const { SessionManager } = await import('@earendil-works/pi-coding-agent')
+      const { SessionManager, canonicalTranscriptIdentity } = await import('@earendil-works/pi-coding-agent')
       const sm = SessionManager.open(sessionFile, dirname(sessionFile), projectId)
       const entry = sm.getEntry(anchor) as { parentId?: string | null; message?: { role?: string; content?: unknown } } | undefined
       if (!entry || entry.message?.role !== 'user') throw new Error('entry not found')
       const content = entry.message.content
       const editorText = typeof content === 'string' ? content : Array.isArray(content) ? content.map((c: { type?: string; text?: string }) => (c?.type === 'text' ? c.text ?? '' : '')).join('') : ''
       // Forking before the first message is just a new session with that message to edit.
-      // Late fence: re-check ownership as the last await before the sync createBranchedSession.
+      // Late fence (probe): re-check ownership as the last await before the sync segment.
       if (tuiRouter.enabled() && (await tuiRouter.isTuiOwned(sessionFile))) {
         throw new Error('not_supported: session is owned by the Li TUI')
       }
-      const forked = entry.parentId ? sm.createBranchedSession(entry.parentId) : undefined
+      let forked: string | undefined
+      if (entry.parentId) {
+        const guarded = withForeignLeaseGuard(
+          { pathHash: canonicalTranscriptIdentity(sessionFile).pathHash, agentDir: resolveActiveAgentDir() },
+          () => sm.createBranchedSession(entry.parentId!),
+        )
+        if (!guarded.ok) throw new Error(`not_supported: ${guarded.message}`)
+        forked = guarded.value
+      }
       const file = forked ?? (await this.createSession(projectId))
       void sessionPreviewProcess.invalidateListSessions(projectId).catch(() => {})
       return { sessionFile: file, ...(editorText ? { editorText } : {}) }

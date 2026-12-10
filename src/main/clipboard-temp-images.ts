@@ -30,7 +30,9 @@ export function writeRemoteAttachment(data: Uint8Array, name: string, dir?: stri
   const safe = (name || 'file').normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-80) || 'file'
   const targetDir = dir || resolveClipboardImageDir()
   if (dir) mkdirSync(dir, { recursive: true })
-  const filePath = join(targetDir, `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
+  // Names already carrying the pi-clipboard- prefix are used verbatim (deterministic dest,
+  // e.g. the TUI router's content-hash names); other names keep the random prefix.
+  const filePath = join(targetDir, safe.startsWith('pi-clipboard-') ? safe : `pi-clipboard-${randomUUID().slice(0, 8)}-${safe}`)
   writeFileSync(filePath, data)
   trackClipboardTempImage(filePath)
   return filePath

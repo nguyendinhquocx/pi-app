@@ -1,5 +1,5 @@
 import { refreshAgentContext } from '../session-context-refresh.js'
-import { foreignLiveLeaseExists } from '@shared/foreign-lease'
+import { withForeignLeaseGuard } from '@shared/foreign-lease'
 import { sessionTreePreview, type PiSessionMessage } from '@shared/worker-message'
 import { buildTimelinePageFromSessionFile, sessionTimelineError } from '@shared/session-jsonl-timeline'
 import { projectTimelineItems } from '@shared/timeline-projection'
@@ -252,19 +252,6 @@ export async function handleLoadsession(msg: WorkerIncomingMessage, reply: Worke
 }
 
 
-/**
- * Worker-side lease fence inputs via the loaded SDK (canonical hash + agent
- * dir); the sync check itself lives in @shared/foreign-lease so main and
- * worker fence identically. Missing helpers fail closed (refuse).
- */
-function foreignLiveLeaseExistsForFile(file: string): boolean {
-  const sdkAny = st.sdk as unknown as Record<string, unknown> | undefined
-  const canonical = sdkAny?.canonicalTranscriptIdentity as ((p: string) => { pathHash: string }) | undefined
-  const getAgentDir = sdkAny?.getAgentDir as (() => string) | undefined
-  if (!canonical || !getAgentDir) return true
-  return foreignLiveLeaseExists({ pathHash: canonical(file).pathHash, agentDir: getAgentDir() })
-}
-
 export async function handleSessionrenamefile(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
         try {
           const file = msg.sessionFile as string
@@ -277,13 +264,24 @@ export async function handleSessionrenamefile(msg: WorkerIncomingMessage, reply:
             st.session.setSessionName(title)
           } else {
             const sm = st.sdk!.SessionManager.open(file, undefined, st.currentCwd)
-            // Point-of-mutation fence (T4): refuse while a foreign live lease owns this
-            // transcript — checked synchronously in the same turn as the append below.
-            if (foreignLiveLeaseExistsForFile(file)) {
-              reply({ type: 'sessionRenameFile-done', ok: false, error: 'not_supported: session is owned by another live writer' })
+            // Point-of-mutation fence (T4): identity guard + foreign-lease check and the
+            // append run in one synchronous segment — a TUI lease claim on the SDK side
+            // serializes on the same guard, so it cannot interleave between check and write.
+            const sdkAny = st.sdk as unknown as Record<string, unknown> | undefined
+            const canonical = sdkAny?.canonicalTranscriptIdentity as ((p: string) => { pathHash: string }) | undefined
+            const getAgentDir = sdkAny?.getAgentDir as (() => string) | undefined
+            if (!canonical || !getAgentDir) {
+              reply({ type: 'sessionRenameFile-done', ok: false, error: 'not_supported: cannot verify session ownership' })
               return
             }
-            sm.appendSessionInfo(title)
+            const guarded = withForeignLeaseGuard(
+              { pathHash: canonical(file).pathHash, agentDir: getAgentDir() },
+              () => sm.appendSessionInfo(title),
+            )
+            if (!guarded.ok) {
+              reply({ type: 'sessionRenameFile-done', ok: false, error: `not_supported: ${guarded.message}` })
+              return
+            }
           }
           reply({ type: 'sessionRenameFile-done', ok: true, title })
         } catch (e: unknown) {
