@@ -81,7 +81,8 @@ describe('HostManager → mounted Workbench integration (T3/T4 seam)', () => {
 
     // Temporary disconnect from the host dialog never deletes the device key (spec T1).
     fireEvent.click(screen.getByRole('button', { name: /Host: Laptop/ }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Quản lý host' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Cài đặt' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Đã ghép nối' }))
     fireEvent.click(screen.getByRole('button', { name: 'Đóng tạm' }))
     await waitFor(() => expect(screen.getByText('Đã ngắt')).toBeTruthy())
     expect(await keyStore.get('host_laptop')).not.toBeNull()

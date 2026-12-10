@@ -42,7 +42,8 @@ async function openDialog(tab: 'hosts' | 'pair' = 'pair'): Promise<void> {
   if (tab === 'hosts') {
     const hostPicker = picker ?? await screen.findByRole('button', { name: /^Host:/ })
     fireEvent.click(hostPicker)
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Quản lý host' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Cài đặt' }))
+    fireEvent.click(await screen.findByRole('tab', { name: 'Đã ghép nối' }))
     return
   }
   if (picker) {

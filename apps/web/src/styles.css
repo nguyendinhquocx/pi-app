@@ -381,6 +381,7 @@ video.qr-preview {
 .settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
 .settings-theme-choice { display: flex; gap: 14px; }
 .settings-theme-choice button { border: 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; padding: 4px 2px; cursor: pointer; }
+.settings-theme-choice button:hover { background: transparent; }
 .settings-theme-choice button[aria-checked='true'] { color: var(--text-primary); font-weight: 700; }
 
 .workbench-center { display: flex; flex-direction: column; min-width: 0; min-height: 0; }

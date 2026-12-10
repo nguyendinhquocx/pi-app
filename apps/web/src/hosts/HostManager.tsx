@@ -470,14 +470,11 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
               </button>
             )
           })}
-          <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('hosts') }}>
-            Quản lý host
+          <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('settings') }}>
+            Cài đặt
           </button>
           <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('pair') }}>
             + Thêm host
-          </button>
-          <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('settings') }}>
-            Cài đặt
           </button>
         </div>
       )}
