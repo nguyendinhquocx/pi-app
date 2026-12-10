@@ -13,7 +13,7 @@ import { Inspector, downloadExport, type InspectorTab } from './Inspector'
 import { ExtensionDialogs } from './ExtensionDialogs'
 import { SettingsPanel, loadSettings, type SettingsData } from './SettingsPanel'
 import type { PreparedAttachment } from '../features/upload'
-import { Menu, Moon, PanelRightClose, PanelRightOpen, SquarePen, Sun } from 'lucide-react'
+import { Menu, PanelRightClose, PanelRightOpen, SquarePen } from 'lucide-react'
 
 /**
  * Workbench shell (spec T4 UX contract): host rail → session rail → timeline/composer →
@@ -74,20 +74,6 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // collapsed. CSS hides the closed panel; preserving the component preserves its remote PTY.
   const [inspectorMounted, setInspectorMounted] = useState(layout.inspectorOpen)
   const [viewportWidth, setViewportWidth] = useState(() => typeof window === 'undefined' ? 1280 : window.innerWidth)
-  const [theme, setTheme] = useState<'light' | 'dark'>(loadTheme)
-
-  const toggleTheme = useCallback(() => {
-    setTheme((current) => {
-      const next = current === 'dark' ? 'light' : 'dark'
-      document.documentElement.classList.toggle('dark', next === 'dark')
-      try {
-        const raw = localStorage.getItem('lix-web-ui')
-        const parsed = raw ? (JSON.parse(raw) as { state?: Record<string, unknown> }) : {}
-        localStorage.setItem('lix-web-ui', JSON.stringify({ ...parsed, state: { ...(parsed.state ?? {}), theme: next } }))
-      } catch { /* private mode */ }
-      return next
-    })
-  }, [])
   const layoutWidths = useMemo(() => resolveWorkbenchWidths(layout, viewportWidth), [layout, viewportWidth])
   const inspectorIsModal = viewportWidth <= MOBILE_BREAKPOINT || (viewportWidth < TABLET_WIDE_BREAKPOINT && layout.railOpen)
   const mobileToggleRef = useRef<HTMLButtonElement | null>(null)
@@ -620,14 +606,6 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         </button>
         <div className="topbar-spacer" />
         <button
-          className="inspector-toggle"
-          aria-label={theme === 'dark' ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'}
-          title={theme === 'dark' ? 'Giao diện sáng' : 'Giao diện tối'}
-          onClick={toggleTheme}
-        >
-          {theme === 'dark' ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
-        </button>
-        <button
           ref={inspectorToggleRef}
           className="inspector-toggle"
           aria-label={layout.inspectorOpen ? 'Đóng Inspector' : 'Mở Inspector'}
@@ -950,11 +928,21 @@ export function ResizeSeparator({ className, label, min, max, value, onChange, i
 type SessionSummaryFor = import('@shared/remote').SessionSummary
 
 /** Device-local theme (same key the anti-FOUC bootstrap in main.tsx reads). */
-function loadTheme(): 'light' | 'dark' {
+export function loadTheme(): 'light' | 'dark' {
   try {
     const raw = localStorage.getItem('lix-web-ui')
     const theme = raw ? ((JSON.parse(raw).state ?? {}) as { theme?: unknown }).theme : null
     if (theme === 'light' || theme === 'dark') return theme
   } catch { /* first run */ }
   return typeof document !== 'undefined' && document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+}
+
+/** Apply + persist the device-local theme (owned by HostManager's Cài đặt panel). */
+export function applyTheme(next: 'light' | 'dark'): void {
+  document.documentElement.classList.toggle('dark', next === 'dark')
+  try {
+    const raw = localStorage.getItem('lix-web-ui')
+    const parsed = raw ? (JSON.parse(raw) as { state?: Record<string, unknown> }) : {}
+    localStorage.setItem('lix-web-ui', JSON.stringify({ ...parsed, state: { ...(parsed.state ?? {}), theme: next } }))
+  } catch { /* private mode */ }
 }

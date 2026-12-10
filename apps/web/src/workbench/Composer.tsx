@@ -320,7 +320,7 @@ function ThinkingPicker({ level, levels, onSet, onError }: {
   return (
     <div className="thinking-picker">
       <button ref={triggerRef} type="button" className="thinking-trigger" aria-label={`Thinking: ${level ?? 'mặc định'}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-        <span>Thinking{level ? ` · ${level}` : ''}</span><ChevronDown size={14} aria-hidden="true" />
+        <span>{level ?? 'Thinking'}</span><ChevronDown size={14} aria-hidden="true" />
       </button>
       {open && (
         <div ref={menuRef} className="thinking-popover" role="menu" aria-label="Mức thinking" onKeyDown={onMenuKeyDown}>

@@ -64,12 +64,14 @@ describe('Workbench text and status contrast', () => {
   it('uses neutral readable copy for status labels; semantic hues stay on markers/actions', () => {
     const selectors = [
       '.running-badge', '.tool-status.error', '.turn-error',
-      '.turn.aborted .turn-error', '.stream-indicator', '.older-state.error', '.composer-context-cue',
+      '.turn.aborted .turn-error', '.older-state.error', '.composer-context-cue',
       '.fallback-notice',
     ]
     for (const selector of selectors) {
       expect(ruleBody(selector), `${selector} should use secondary text`).toContain('color: var(--text-secondary)')
     }
+    // Owner UAT 2026-12-10: the transient "Đang chạy…" indicator is deliberately de-emphasized.
+    expect(ruleBody('.stream-indicator')).toContain('color: var(--text-disabled)')
     expect(css.match(/\.notice\.error,\s*\.notice\.success\s*\{([^}]+)\}/)?.[1] ?? '').toContain('color: var(--text-secondary)')
     expect(css.match(/\.agent-state\.running,\s*\.agent-state\.failed\s*\{([^}]+)\}/)?.[1] ?? '').toContain('color: var(--text-secondary)')
   })

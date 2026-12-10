@@ -377,6 +377,11 @@ video.qr-preview {
 .host-dialog-section > .notice { margin: 10px 0 0; }
 .host-dialog-section textarea { font: 11px/1.5 var(--font-mono); background: var(--bg-1); border: 0; border-radius: 9px; resize: none; }
 .dialog-tabs button:focus-visible { background: var(--bg-hover); }
+.host-settings { display: flex; flex-direction: column; gap: 6px; }
+.settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
+.settings-theme-choice { display: flex; gap: 14px; }
+.settings-theme-choice button { border: 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; padding: 4px 2px; cursor: pointer; }
+.settings-theme-choice button[aria-checked='true'] { color: var(--text-primary); font-weight: 700; }
 
 .workbench-center { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .empty-session { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 12px clamp(14px, 3vw, 30px) 14px; }
@@ -442,9 +447,9 @@ button.tool-head:hover { background: transparent; }
   max-width: 760px;
   margin: 0 auto;
   width: 100%;
-  color: var(--text-secondary);
+  color: var(--text-disabled);
   font-size: 12px;
-  padding: 6px 0 6px 38px;
+  padding: 6px 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -667,7 +672,10 @@ button.tool-head:hover { background: transparent; }
 .settings-panel section { margin-bottom: 10px; }
 .settings-actions { display: flex; gap: 8px; }
 .session-rename, .session-delete-confirm { display: flex; gap: 5px; align-items: center; width: 100%; padding: 4px; flex-wrap: wrap; }
-.session-rename input { min-width: 0; flex: 1; padding: 4px 6px; border: 1px solid var(--border-base); border-radius: 6px; background: var(--bg-base); color: var(--text-primary); font: inherit; }
+.session-rename input { min-width: 0; flex: 1; height: 40px; padding: 0 9px; border: 0; border-radius: 9px; background: var(--bg-1); color: var(--text-primary); font: inherit; font-size: 12px; }
+.session-rename input:focus-visible { outline: none; background: var(--bg-2); }
+.session-rename button { background: transparent; border: 0; color: var(--text-secondary); padding: 0 6px; }
+.session-rename button.primary { background: transparent; color: var(--text-primary); font-weight: 600; }
 .session-delete-confirm { font-size: 11px; }
 .session-delete-confirm span { flex: 1; }
 

@@ -9,7 +9,7 @@ import { HostStore } from './host-store'
 import { pairFromFragment, parsePairLink } from './pair'
 import { QrScanner, qrScanSupported } from './QrScanner'
 import { useWorkbench } from '../workbench/workbench-store'
-import { Workbench, type WorkbenchConnection } from '../workbench/Workbench'
+import { Workbench, applyTheme, loadTheme, type WorkbenchConnection } from '../workbench/Workbench'
 
 /**
  * Host management keeps the real HostStore/connection/pairing behavior while presenting the
@@ -89,7 +89,12 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
   const [pairSuccess, setPairSuccess] = useState<string | null>(null)
   const [connections, setConnections] = useState<WorkbenchConnection[]>([])
   const [dialogOpen, setDialogOpen] = useState(initialDialogOpen)
-  const [dialogTab, setDialogTab] = useState<'hosts' | 'pair'>('hosts')
+  const [dialogTab, setDialogTab] = useState<'hosts' | 'pair' | 'settings'>('hosts')
+  const [theme, setTheme] = useState<'light' | 'dark'>(loadTheme)
+  const changeTheme = useCallback((next: 'light' | 'dark') => {
+    setTheme(next)
+    applyTheme(next)
+  }, [])
   const [forgetTarget, setForgetTarget] = useState<string | null>(null)
   const [hostPickerOpen, setHostPickerOpen] = useState(false)
   const forgetTriggerRef = useRef<HTMLButtonElement | null>(null)
@@ -279,7 +284,7 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     [activeHostId, closeHost, setActiveHost, store, refreshHosts],
   )
 
-  const openDialog = useCallback((tab: 'hosts' | 'pair' = 'hosts') => {
+  const openDialog = useCallback((tab: 'hosts' | 'pair' | 'settings' = 'hosts') => {
     setHostPickerOpen(false)
     setForgetTarget(null)
     setDialogTab(tab)
@@ -471,6 +476,9 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
           <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('pair') }}>
             + Thêm host
           </button>
+          <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('settings') }}>
+            Cài đặt
+          </button>
         </div>
       )}
     </div>
@@ -479,7 +487,18 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
   const connected = connections.length > 0
   const localNetworkPermissionNeeded = hosts.some((host) => connStates[host.hostId]?.permissionRequired)
   const localNetworkPermissionDenied = hosts.some((host) => connStates[host.hostId]?.permissionDenied)
-  const dialogBody = dialogTab === 'hosts' ? hostsPanel : pairPanel
+  const settingsPanel = (
+    <div className="host-settings">
+      <div className="settings-row">
+        <span>Giao diện</span>
+        <div className="settings-theme-choice" role="radiogroup" aria-label="Giao diện">
+          <button type="button" role="radio" aria-checked={theme === 'light'} onClick={() => changeTheme('light')}>Sáng</button>
+          <button type="button" role="radio" aria-checked={theme === 'dark'} onClick={() => changeTheme('dark')}>Tối</button>
+        </div>
+      </div>
+    </div>
+  )
+  const dialogBody = dialogTab === 'hosts' ? hostsPanel : dialogTab === 'pair' ? pairPanel : settingsPanel
 
   return (
     <div className={connected ? 'li-web-root connected' : 'li-web-root empty-root'}>
@@ -510,13 +529,14 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
               event.preventDefault()
               const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
               tabs[next].focus()
-              setDialogTab(next === 0 ? 'hosts' : 'pair')
+              setDialogTab((['hosts', 'pair', 'settings'] as const)[next])
             }}
           >
             <button id="host-tab-list" type="button" role="tab" aria-controls="host-tab-panel" aria-selected={dialogTab === 'hosts'} tabIndex={dialogTab === 'hosts' ? 0 : -1} onClick={() => setDialogTab('hosts')}>Đã ghép nối</button>
             <button id="host-tab-pair" type="button" role="tab" aria-controls="host-tab-panel" aria-selected={dialogTab === 'pair'} tabIndex={dialogTab === 'pair' ? 0 : -1} onClick={() => setDialogTab('pair')}>Ghép nối mới</button>
+            <button id="host-tab-settings" type="button" role="tab" aria-controls="host-tab-panel" aria-selected={dialogTab === 'settings'} tabIndex={dialogTab === 'settings' ? 0 : -1} onClick={() => setDialogTab('settings')}>Cài đặt</button>
           </div>
-          <div id="host-tab-panel" className="dialog-body" role="tabpanel" tabIndex={0} aria-labelledby={dialogTab === 'hosts' ? 'host-tab-list' : 'host-tab-pair'}>
+          <div id="host-tab-panel" className="dialog-body" role="tabpanel" tabIndex={0} aria-labelledby={dialogTab === 'hosts' ? 'host-tab-list' : dialogTab === 'pair' ? 'host-tab-pair' : 'host-tab-settings'}>
             {dialogBody}
           </div>
         </div>

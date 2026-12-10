@@ -87,6 +87,37 @@ describe('HostManager → mounted Workbench integration (T3/T4 seam)', () => {
     expect(await keyStore.get('host_laptop')).not.toBeNull()
   })
 
+  it('host menu Cài đặt switches theme to dark (owner UAT 2026-12-10)', async () => {
+    document.documentElement.classList.remove('dark')
+    const keyStore = new MemoryDeviceKeyStore([seedRecord('host_laptop', 'Laptop', ['wss://laptop.tail1234.ts.net/ws'])])
+    const sim = new HostSim({
+      hostStatic: HOST_STATIC,
+      hostId: 'host_laptop',
+      hostName: 'Laptop',
+      handlers: {
+        'host.hello': () => ({ hostId: 'host_laptop', hostName: 'Laptop', version: '0.7.13', epoch: 'e_1', deviceId: 'dev_web', role: 'operator', features: [], ownerProtocol: 1 }),
+        'project.list': () => ({ projects: [] }),
+        'session.watchList': () => ({ sessions: [] }),
+        'session.unwatchList': () => ({}),
+      },
+    })
+    const socketFactory = vi.fn(() => sim.newSocket() as unknown as WebSocket)
+    render(<HostManager keyStore={keyStore} socketFactory={socketFactory} />)
+    await waitFor(() => expect(socketFactory).toHaveBeenCalled())
+    sim.socket.open()
+    await waitFor(() => expect(useWorkbench.getState().slices.host_laptop?.state).toBe('online'))
+
+    fireEvent.click(screen.getByRole('button', { name: /Host: Laptop/ }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Cài đặt' }))
+    const dark = await screen.findByRole('radio', { name: 'Tối' })
+    expect(screen.getByRole('radio', { name: 'Sáng' }).getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(dark)
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(dark.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(screen.getByRole('radio', { name: 'Sáng' }))
+    expect(document.documentElement.classList.contains('dark')).toBe(false)
+  })
+
   it('waits for a user gesture when local-network permission is prompt, then connects from the host action', async () => {
     const query = vi.fn().mockResolvedValue({ state: 'prompt' })
     Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query } })
