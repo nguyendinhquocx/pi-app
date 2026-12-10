@@ -22,6 +22,11 @@ export async function renamePiSessionOnDisk(
   const cwd = workspaceCwd || workerManager.cwd || dirname(sessionFile)
 
   if (workerManager.isRunning && workerManager.cwd) {
+    // Immediate recheck right before the worker RPC (the worker handler re-fences sync at its
+    // own point of append — see worker-handlers-session.ts handleSessionrenamefile).
+    if (tuiRouter.enabled() && (await tuiRouter.isTuiOwned(sessionFile))) {
+      return { ok: false, error: 'not_supported: session is owned by the Li TUI' }
+    }
     const r = await workerManager.renameSessionFile(sessionFile, name)
     if (r.ok) return { ok: true }
     // Worker 可能未就绪或路径不匹配，回退主进程直接写 JSONL

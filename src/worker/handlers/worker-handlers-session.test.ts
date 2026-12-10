@@ -6,7 +6,7 @@ import * as fs from 'node:fs'
 import type { AgentSession } from '@earendil-works/pi-coding-agent'
 import type { WorkerModelRuntime } from '../worker-runtime'
 import * as workerRuntime from '../worker-runtime'
-import { handleCompact, handleNewsession, handleSetmodel, handleSetthinkinglevel, handleSessiondeletefile } from './worker-handlers-session'
+import { handleCompact, handleNewsession, handleSessionrenamefile, handleSetmodel, handleSetthinkinglevel, handleSessiondeletefile } from './worker-handlers-session'
 import { st } from '../worker-runtime'
 import { handleWorkerPortMessage } from '../worker-port-handlers'
 
@@ -44,6 +44,51 @@ function sessionWith(options: {
 
 afterEach(() => {
   Object.assign(st, originalState)
+})
+
+describe('handleSessionrenamefile TUI fence', () => {
+  async function setupForeignLease(): Promise<{ dir: string; appendSessionInfo: ReturnType<typeof vi.fn> }> {
+    const dir = await mkdtemp(join(tmpdir(), 'lix-worker-rename-'))
+    const appendSessionInfo = vi.fn()
+    st.session = null as never
+    st.currentCwd = dir
+    st.sdk = {
+      canonicalTranscriptIdentity: () => ({ pathHash: 'hash-1' }),
+      getAgentDir: () => dir,
+      SessionManager: { open: () => ({ appendSessionInfo }) },
+    } as never
+    const leasesDir = join(dir, 'session-open-leases', 'leases')
+    await fs.promises.mkdir(leasesDir, { recursive: true })
+    await writeFile(join(leasesDir, 'lease-1.json'), JSON.stringify({
+      path_hash: 'hash-1', lease_state: 'open', pid: 999_999, process_start_utc: 'UNKNOWN',
+    }), 'utf8')
+    return { dir, appendSessionInfo }
+  }
+
+  it('refuses rename while a foreign live lease owns the file (append never runs)', async () => {
+    const { dir, appendSessionInfo } = await setupForeignLease()
+    try {
+      const replies: unknown[] = []
+      await handleSessionrenamefile({ type: 'sessionRenameFile', sessionFile: '/sessions/other.jsonl', title: 'New' } as never, (m) => replies.push(m))
+      expect(replies).toEqual([expect.objectContaining({ ok: false, error: expect.stringContaining('not_supported') })])
+      expect(appendSessionInfo).not.toHaveBeenCalled()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('renames normally when no foreign lease exists', async () => {
+    const { dir, appendSessionInfo } = await setupForeignLease()
+    try {
+      await rm(join(dir, 'session-open-leases', 'leases', 'lease-1.json'))
+      const replies: unknown[] = []
+      await handleSessionrenamefile({ type: 'sessionRenameFile', sessionFile: '/sessions/other.jsonl', title: 'New' } as never, (m) => replies.push(m))
+      expect(replies).toEqual([expect.objectContaining({ ok: true, title: 'New' })])
+      expect(appendSessionInfo).toHaveBeenCalledWith('New')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('handleNewsession', () => {

@@ -153,12 +153,12 @@ describe('desktop IPC abort routing', () => {
     expect(result).toEqual({ aborted: false, ignored: true, reason: 'no_worker' })
   })
 
-  it('worker abort throws → also truthful no_worker', async () => {
+  it('worker abort throws → aborted:false reason abort_failed (honest failure, not mislabeled no_worker)', async () => {
     mocks.tryAbort.mockResolvedValue({ routed: false })
     mocks.abort.mockRejectedValue(new Error('no live worker'))
     const handler = mocks.handlers.get('ipc:prompt.abort')!
-    const result = await handler({ sessionFile: SESSION })
-    expect(result).toEqual({ aborted: false, ignored: true, reason: 'no_worker' })
+    const result = (await handler({ sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ aborted: false, ignored: true, reason: 'abort_failed' })
   })
 
   it('missing sessionFile → legacy session_required (router not consulted)', async () => {

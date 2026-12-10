@@ -198,10 +198,10 @@ export function registerPromptHandlers(): void {
       }
       return { aborted: true }
     } catch (e) {
-      // No worker bound for this session: nothing was stopped — report that truthfully
-      // (the legacy `aborted:true` here claimed a stop that never happened).
+      // Genuine worker failure (missing slot resolves wasRunning:false above, never throws):
+      // report the failure honestly instead of mislabeling every error as "no worker".
       console.warn('[IPC] prompt.abort:', e)
-      return { aborted: false, ignored: true, reason: 'no_worker' }
+      return { aborted: false, ignored: true, reason: 'abort_failed', error: e instanceof Error ? e.message : String(e) }
     }
     // Do not delete clipboard images on abort either — user may re-send the same chip.
     return { aborted: true }

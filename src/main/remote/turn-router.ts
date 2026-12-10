@@ -33,6 +33,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
 import type { RemoteHostPort } from './host-port'
@@ -155,7 +156,9 @@ function isAbsoluteHostPath(candidate: string): boolean {
 
 function cleanCandidate(raw: string): string {
   let value = raw.trim()
-  value = value.replace(/^["']|["']$/g, '')
+  value = value.replace(/^[('"']+/, '')
+  value = value.replace(/^@/, '')
+  value = value.replace(/["']$/, '')
   // Line-ref suffixes (`@file.png:12-20`) belong to code references, not the file itself.
   value = value.replace(/:\d+(?:-\d+)?$/, (suffix) => (isImagePath(value.slice(0, -suffix.length)) ? '' : suffix))
   return value.replace(/[.,;:!?)\]}>]+$/, '')
@@ -193,7 +196,7 @@ export function extractImageReferences(text: string): ImageReferences {
   const pathStarts: number[] = []
   for (const marker of masked.matchAll(/(?:[A-Za-z]:[\\/]|\\\\|\/|$)/g)) {
     const idx = marker.index
-    if (idx === 0 || /[\s"'(]/.test(masked[idx - 1])) pathStarts.push(idx)
+    if (idx === 0 || /[\s"'(@]/.test(masked[idx - 1])) pathStarts.push(idx)
   }
   for (const anchor of masked.matchAll(/pi-clipboard-[^\r\n]*?\.(?:png|jpe?g|webp|gif|bmp|avif|heic|heix|heif|tiff?)(?![\w])/gi)) {
     const extEnd = anchor.index + anchor[0].length
@@ -247,11 +250,14 @@ export function sniffImageMime(bytes: Uint8Array): string | undefined {
   if (bytes.length >= 4 && ascii(0, 2) === 'BM') return 'image/bmp'
   if (bytes.length >= 4 && ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) || (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a))) return 'image/tiff'
   if (bytes.length >= 12 && ascii(4, 8) === 'ftyp') {
-    // ISO-BMFF: major brand at 8..12, compatible brands follow the 4-byte minor version.
+    // ISO-BMFF: major brand at 8..12, minor version at 12..16 (NOT a brand), compatible brands follow.
     const boxSize = bytes[0] * 2 ** 24 + bytes[1] * 2 ** 16 + bytes[2] * 2 ** 8 + bytes[3]
     const brands: string[] = []
     const limit = Math.min(bytes.length, boxSize > 0 ? boxSize : bytes.length)
-    for (let off = 8; off + 4 <= limit; off += 4) brands.push(ascii(off, off + 4))
+    for (let off = 8; off + 4 <= limit; off += 4) {
+      if (off === 12) continue
+      brands.push(ascii(off, off + 4))
+    }
     if (brands.some((b) => b === 'avif' || b === 'avis')) return 'image/avif'
     if (brands.some((b) => b === 'heic' || b === 'heix' || b === 'heif' || b === 'mif1' || b === 'mif2' || b === 'msf1')) return 'image/heic'
   }
@@ -302,8 +308,8 @@ export function resetSharedBridgeClientForTest(): void {
 
 export class TurnRouter {
   private readonly deps: TurnRouterDeps
-  /** source+sha → in-flight/resolved stored ref, so concurrent duplicates share one store path (bridge fingerprint stability). */
-  private readonly imageDestCache = new Map<string, Promise<BridgeImageRef>>()
+  /** source+sha → store-copy entry; in-flight promises are shared and never evicted (fingerprint stability). */
+  private readonly imageDestCache = new Map<string, { promise: Promise<BridgeImageRef>; settled: boolean; ref?: BridgeImageRef }>()
   /** Per-session mutation serialization: guard checks for one session never interleave. */
   private readonly mutationLocks = new Map<string, Promise<void>>()
 
@@ -405,25 +411,33 @@ export class TurnRouter {
       }
       const sha256 = createHash('sha256').update(got.bytes).digest('hex')
       const cacheKey = `${attachmentStoreDir}|${resolve(sourcePath)}|${sha256}`
-      let pending = this.imageDestCache.get(cacheKey)
-      if (!pending) {
-        pending = (async (): Promise<BridgeImageRef> => {
+      let entry = this.imageDestCache.get(cacheKey)
+      if (entry?.settled && entry.ref && !existsSync(entry.ref.path)) {
+        this.imageDestCache.delete(cacheKey)
+        entry = undefined
+      }
+      if (!entry) {
+        const promise = (async (): Promise<BridgeImageRef> => {
           const storedPath = isInsideDir(sourcePath, attachmentStoreDir)
             ? resolve(sourcePath)
             : await this.deps.writeAttachment(got.bytes, got.name || basename(sourcePath), attachmentStoreDir)
           return { path: storedPath, sha256, mime: sniffed, size: got.bytes.length }
         })()
-        this.imageDestCache.set(cacheKey, pending)
+        entry = { promise, settled: false }
+        this.imageDestCache.set(cacheKey, entry)
+        promise.then(
+          (ref) => { entry!.settled = true; entry!.ref = ref },
+          () => { if (this.imageDestCache.get(cacheKey) === entry) this.imageDestCache.delete(cacheKey) },
+        )
         if (this.imageDestCache.size > 64) {
-          for (const oldest of this.imageDestCache.keys()) {
-            if (oldest !== cacheKey) { this.imageDestCache.delete(oldest); break }
+          for (const oldestKey of this.imageDestCache.keys()) {
+            if (oldestKey === cacheKey) continue
+            const oldest = this.imageDestCache.get(oldestKey)
+            if (oldest?.settled) { this.imageDestCache.delete(oldestKey); break }
           }
         }
-        pending.catch(() => {
-          if (this.imageDestCache.get(cacheKey) === pending) this.imageDestCache.delete(cacheKey)
-        })
       }
-      out.push(await pending)
+      out.push(await entry.promise)
     }
     return out
   }
@@ -483,12 +497,16 @@ export class TurnRouter {
     }
   }
 
-  /** Poll peek until an in-flight duplicate settles (bounded); still in-flight at budget = unknown. */
+  /** Poll peek until an in-flight duplicate settles (bounded). Fail-closed: once in-flight was
+   *  observed, an unreadable/vanished entry is unknown_state — never a legacy fallback. */
   private async settlePeek(sessionFile: string, namespace: string, requestId: string): Promise<PromptPeek | undefined> {
     const deadline = Date.now() + 20_000
     for (;;) {
       const current = await this.bridge().peekPrompt?.(sessionFile, namespace, requestId).catch(() => undefined)
-      if (!current || current.state !== 'in-flight') return current
+      if (!current) {
+        throw new BridgeClientError('unknown_state', 'in-flight request outcome became unreadable; not resending')
+      }
+      if (current.state !== 'in-flight') return current
       if (Date.now() >= deadline) {
         throw new BridgeClientError('unknown_state', 'duplicate request still in flight; outcome not yet knowable, not resending')
       }

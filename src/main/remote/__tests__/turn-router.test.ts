@@ -106,6 +106,23 @@ describe('extractImagePaths', () => {
     ])
   })
 
+  it('recognizes parenthesized paths and @-prefixed spaced clipboard paths', () => {
+    expect(extractImagePaths('see (/tmp/a.png) and @/John Smith/pi-clipboard-x.png here')).toEqual([
+      '/tmp/a.png',
+      '/John Smith/pi-clipboard-x.png',
+    ])
+  })
+
+  it('sniffImageMime rejects AVIF minor-version lookalikes and truncated signatures', async () => {
+    const { sniffImageMime } = await import('../turn-router')
+    const size = Buffer.alloc(4); size.writeUInt32BE(20, 0)
+    // major brand isom, minor version bytes spell 'avif' — must NOT classify as AVIF.
+    const fakeAvif = Buffer.concat([size, Buffer.from('ftyp'), Buffer.from('isom'), Buffer.from('avif'), Buffer.from('isom')])
+    expect(sniffImageMime(fakeAvif)).toBeUndefined()
+    expect(sniffImageMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a]))).toBeUndefined()
+    expect(sniffImageMime(pngBytes('ok'))).toBe('image/png')
+  })
+
   it('de-duplicates repeated references keeping first order', () => {
     expect(extractImagePaths('@C:/a.png @C:/a.png @"C:/a.png"')).toEqual(['C:/a.png'])
   })

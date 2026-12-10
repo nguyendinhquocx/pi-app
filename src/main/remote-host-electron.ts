@@ -249,6 +249,10 @@ export function createElectronRemoteHost(
       const content = entry.message.content
       const editorText = typeof content === 'string' ? content : Array.isArray(content) ? content.map((c: { type?: string; text?: string }) => (c?.type === 'text' ? c.text ?? '' : '')).join('') : ''
       // Forking before the first message is just a new session with that message to edit.
+      // Late fence: re-check ownership as the last await before the sync createBranchedSession.
+      if (tuiRouter.enabled() && (await tuiRouter.isTuiOwned(sessionFile))) {
+        throw new Error('not_supported: session is owned by the Li TUI')
+      }
       const forked = entry.parentId ? sm.createBranchedSession(entry.parentId) : undefined
       const file = forked ?? (await this.createSession(projectId))
       void sessionPreviewProcess.invalidateListSessions(projectId).catch(() => {})
