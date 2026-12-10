@@ -555,6 +555,21 @@ describe('image normalization (rev6)', () => {
     expect(bridge.prompts).toHaveLength(0)
   })
 
+  it('dest symlink to a target INSIDE the store is still refused (host no-follow)', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const imgPath = join(tmpDir, 'img.png')
+    const bytes = pngBytes('inside-target')
+    await writeFile(imgPath, bytes)
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    const destName = `pi-clipboard-${sha.slice(0, 16)}-img.png`
+    const insideTarget = join(storeDir, 'real-inside.png')
+    await writeFile(insideTarget, bytes)
+    symlinkSync(insideTarget, join(storeDir, destName))
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ text: `@${imgPath}` }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
   it('source inside the store only lexically (symlink out) is copied, not forwarded directly', async () => {
     await bridge.writeDiscovery(bridgeDir, pathHash)
     const outside = join(tmpDir, 'outside-real.png')
@@ -669,6 +684,19 @@ describe('mutation guard', () => {
         abort: () => { throw new Error('unused') },
       },
       resolveSessionFence: () => ({ pathHash: HASH, agentDir: fenceAgentDir }),
+    })
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutationFenced(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })
+    expect(op).not.toHaveBeenCalled()
+  })
+
+  it('fenced: missing fence resolver fails closed (op never runs unfenced)', async () => {
+    const router = makeRouter({
+      bridge: {
+        probeForMutation: async (file): Promise<ProbeResult> => ({ state: 'absent', sessionFile: file, pathHash }),
+        prompt: () => { throw new Error('unused') },
+        abort: () => { throw new Error('unused') },
+      },
     })
     const op = vi.fn(async () => 'done')
     await expect(router.runMutationFenced(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })

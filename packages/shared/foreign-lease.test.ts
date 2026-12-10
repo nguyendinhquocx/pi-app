@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -123,16 +124,30 @@ describe('acquireForeignLeaseGuard / async guard', () => {
   })
 
   it('withForeignLeaseGuardAsync holds the guard across awaits and releases after', async () => {
+    const guardPath = join(agentDir, 'session-open-leases', 'guards', `${HASH}.lock`)
     let nestedInside: boolean | null = null
     const result = await withForeignLeaseGuardAsync({ pathHash: HASH, agentDir }, async () => {
-      nestedInside = acquireForeignLeaseGuard({ pathHash: HASH, agentDir }) !== null
+      const nested = acquireForeignLeaseGuard({ pathHash: HASH, agentDir })
+      nestedInside = nested !== null
+      nested?.release()
+      // Refcount: releasing the nested handle must NOT drop the outer guard.
+      expect(existsSync(guardPath)).toBe(true)
       return 42
     })
     expect(result).toEqual({ ok: true, value: 42 })
     expect(nestedInside).toBe(true)
+    expect(existsSync(guardPath)).toBe(false)
     // Released afterwards: a new guard run succeeds.
     const again = await withForeignLeaseGuardAsync({ pathHash: HASH, agentDir }, async () => 'ok')
     expect(again.ok).toBe(true)
+  })
+
+  it('withForeignLeaseGuardAsync releases the guard when the callback throws', async () => {
+    const guardPath = join(agentDir, 'session-open-leases', 'guards', `${HASH}.lock`)
+    await expect(withForeignLeaseGuardAsync({ pathHash: HASH, agentDir }, async () => {
+      throw new Error('boom')
+    })).rejects.toThrow('boom')
+    expect(existsSync(guardPath)).toBe(false)
   })
 
   it('withForeignLeaseGuardAsync refuses (fn never runs) while a foreign lease exists', async () => {

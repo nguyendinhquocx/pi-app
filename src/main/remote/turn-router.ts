@@ -33,7 +33,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
 import { withForeignLeaseGuardAsync, type ForeignLeaseCheckInput } from '@shared/foreign-lease'
@@ -331,14 +331,29 @@ type StoredVerify =
  * `missing` = gone/unreadable, `ok` = sha256/size recomputed from disk bytes.
  */
 async function verifyStoredBytes(path: string, storeCanon: string | null): Promise<StoredVerify> {
+  // No-follow on the ORIGINAL path first: a symlink destination is refused
+  // even when its target sits inside the store (host contract; the SDK
+  // receiver re-checks containment+sha before admission regardless).
+  let lst
+  try {
+    lst = lstatSync(path)
+  } catch {
+    return { status: 'missing' }
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) return { status: 'escape' }
   const canon = canonicalPathOrNull(path)
   if (!canon) return { status: 'missing' }
   if (!storeCanon || !isInsideCanonicalDir(canon, storeCanon)) return { status: 'escape' }
   let bytes: Buffer
+  let fd: number | undefined
   try {
-    bytes = await readFile(canon)
+    fd = openSync(canon, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+    if (!fstatSync(fd).isFile()) return { status: 'escape' }
+    bytes = readFileSync(fd)
   } catch {
     return { status: 'missing' }
+  } finally {
+    if (fd !== undefined) closeSync(fd)
   }
   return { status: 'ok', sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length }
 }
@@ -468,7 +483,12 @@ export class TurnRouter {
       const probe = await this.bridge().probeForMutation(sessionFile)
       if (probe.state === 'verified-owner') throw mutationRefused(probe)
       const fence = this.deps.resolveSessionFence?.(sessionFile)
-      if (!fence) return op()
+      if (!fence) {
+        // Fail closed: without a cross-process fence the ownership probe
+        // cannot be held across the mutation. Production wirings always
+        // supply a resolver; never run the op unfenced.
+        throw new BridgeClientError('not_supported', 'cross-process fence unavailable for mutation')
+      }
       const guarded = await withForeignLeaseGuardAsync(fence, async () => {
         // Re-probe inside the fence: a claim that landed between the outer
         // probe and guard acquisition is caught here, before any side effect.
