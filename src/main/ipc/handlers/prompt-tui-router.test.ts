@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   trySend: vi.fn(),
   tryAbort: vi.fn(),
   isTuiOwned: vi.fn(),
+  runMutationFenced: vi.fn(),
   enabled: true,
 }))
 
@@ -51,6 +52,7 @@ vi.mock('../../remote/desktop-turn-router', () => ({
     trySend: mocks.trySend,
     tryAbort: mocks.tryAbort,
     isTuiOwned: mocks.isTuiOwned,
+    runMutationFenced: mocks.runMutationFenced,
   }),
 }))
 
@@ -60,9 +62,16 @@ const SESSION = 'C:/sessions/s1.jsonl'
 
 beforeEach(() => {
   mocks.handlers.clear()
-  for (const fn of [mocks.sendPrompt, mocks.steer, mocks.followUp, mocks.abort, mocks.clearPromptQueue, mocks.getState, mocks.setCapabilities, mocks.bind, mocks.trySend, mocks.tryAbort, mocks.isTuiOwned]) {
+  for (const fn of [mocks.sendPrompt, mocks.steer, mocks.followUp, mocks.abort, mocks.clearPromptQueue, mocks.getState, mocks.setCapabilities, mocks.bind, mocks.trySend, mocks.tryAbort, mocks.isTuiOwned, mocks.runMutationFenced]) {
     fn.mockReset()
   }
+  // Default fence double: probe once via isTuiOwned, refuse when owned, else run the op.
+  mocks.runMutationFenced.mockImplementation(async (sessionFile: string, op: () => Promise<unknown>) => {
+    if (await mocks.isTuiOwned(sessionFile)) {
+      throw Object.assign(new Error('not_supported: session is owned by the Li TUI'), { code: 'not_supported' })
+    }
+    return op()
+  })
   mocks.enabled = true
   mocks.bind.mockResolvedValue({ model: 'm1', thinkingLevel: 'high' })
   mocks.getState.mockResolvedValue({ sessionFile: SESSION, isStreaming: false })
@@ -180,6 +189,22 @@ describe('desktop IPC abort routing', () => {
 describe('desktop IPC dequeue guard (Q2)', () => {
   it('TUI-owned → rejects not_supported, worker queue untouched', async () => {
     mocks.isTuiOwned.mockResolvedValue(true)
+    const handler = mocks.handlers.get('ipc:prompt.dequeueClearQueue')!
+    await expect(handler({ sessionFile: SESSION, currentText: 'draft' })).rejects.toMatchObject({ code: 'not_supported' })
+    expect(mocks.clearPromptQueue).not.toHaveBeenCalled()
+  })
+
+  it('barrier: ownership claimed after the outer probe → fenced refusal, queue untouched', async () => {
+    // Outer probe: not owned. The fence's inner re-probe: owned. The legacy op
+    // (which clears the queue) must never run.
+    mocks.isTuiOwned.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    mocks.runMutationFenced.mockImplementation(async (sessionFile: string, op: () => Promise<unknown>) => {
+      await mocks.isTuiOwned(sessionFile) // outer probe: not owned
+      if (await mocks.isTuiOwned(sessionFile)) { // inner re-probe inside the fence: owned
+        throw Object.assign(new Error('not_supported: session is owned by the Li TUI'), { code: 'not_supported' })
+      }
+      return op()
+    })
     const handler = mocks.handlers.get('ipc:prompt.dequeueClearQueue')!
     await expect(handler({ sessionFile: SESSION, currentText: 'draft' })).rejects.toMatchObject({ code: 'not_supported' })
     expect(mocks.clearPromptQueue).not.toHaveBeenCalled()

@@ -291,6 +291,73 @@ export type LeaseGuardResult<T> =
   | { ok: true; value: T }
   | { ok: false; code: 'writer_conflict' | 'io_error'; message: string }
 
+// In-process refcount so nested fences for the same transcript (e.g. an RPC-level
+// fence around a port call whose implementation also fences) share ONE on-disk
+// guard instead of refusing themselves. Cross-process exclusion is unaffected:
+// only the outermost acquire publishes/quarantines the guard record.
+const heldGuards = new Map<string, { guardPath: string; guardId: string; depth: number }>()
+
+export interface ForeignLeaseGuardHandle {
+  release(): void
+}
+
+function makeGuardHandle(key: string, held: { guardPath: string; guardId: string; depth: number }): ForeignLeaseGuardHandle {
+  let released = false
+  return {
+    release: () => {
+      if (released) return
+      released = true
+      held.depth -= 1
+      if (held.depth <= 0) {
+        heldGuards.delete(key)
+        releaseIdentityGuard(held.guardPath, held.guardId)
+      }
+    },
+  }
+}
+
+/**
+ * Acquire the per-transcript identity guard WITHOUT running a callback: hold it
+ * across an async mutation so a TUI lease claim in another process (which
+ * serializes on the same guard in the SDK registry) cannot interleave between
+ * the foreign-lease check and the side effect. Returns null when the guard
+ * cannot be acquired or a foreign live lease already owns the transcript —
+ * callers must fail closed (refuse the mutation), never proceed unfenced.
+ */
+export function acquireForeignLeaseGuard(input: ForeignLeaseCheckInput): ForeignLeaseGuardHandle | null {
+  const key = `${input.agentDir}|${input.pathHash}`
+  const held = heldGuards.get(key)
+  if (held) {
+    held.depth += 1
+    return makeGuardHandle(key, held)
+  }
+  const acquired = acquireIdentityGuard(input.agentDir, input.pathHash)
+  if (!acquired.ok) return null
+  if (foreignLiveLeaseExists(input)) {
+    releaseIdentityGuard(acquired.guardPath, acquired.guardId)
+    return null
+  }
+  const entry = { guardPath: acquired.guardPath, guardId: acquired.guardId, depth: 1 }
+  heldGuards.set(key, entry)
+  return makeGuardHandle(key, entry)
+}
+
+/** Async form of {@link withForeignLeaseGuard}: the guard stays held across `fn`'s awaits. */
+export async function withForeignLeaseGuardAsync<T>(
+  input: ForeignLeaseCheckInput,
+  fn: () => Promise<T>,
+): Promise<LeaseGuardResult<T>> {
+  const handle = acquireForeignLeaseGuard(input)
+  if (!handle) {
+    return { ok: false, code: 'writer_conflict', message: 'identity guard unavailable or another live writer owns this session' }
+  }
+  try {
+    return { ok: true, value: await fn() }
+  } finally {
+    handle.release()
+  }
+}
+
 /**
  * Run `fn` (synchronous) while holding the per-transcript identity guard and
  * no foreign live lease exists. This is the point-of-mutation fence for
@@ -302,14 +369,13 @@ export function withForeignLeaseGuard<T>(
   input: ForeignLeaseCheckInput,
   fn: () => T,
 ): LeaseGuardResult<T> {
-  const acquired = acquireIdentityGuard(input.agentDir, input.pathHash)
-  if (!acquired.ok) return { ok: false, code: 'writer_conflict', message: acquired.message }
+  const handle = acquireForeignLeaseGuard(input)
+  if (!handle) {
+    return { ok: false, code: 'writer_conflict', message: 'identity guard unavailable or another live writer owns this session' }
+  }
   try {
-    if (foreignLiveLeaseExists(input)) {
-      return { ok: false, code: 'writer_conflict', message: 'another live writer owns this session' }
-    }
     return { ok: true, value: fn() }
   } finally {
-    releaseIdentityGuard(acquired.guardPath, acquired.guardId)
+    handle.release()
   }
 }

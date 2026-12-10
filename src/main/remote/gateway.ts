@@ -11,7 +11,7 @@ import type { RemoteHostPort, RemoteTapSink } from './host-port'
 import { RemoteRpc } from './rpc'
 import { SessionHub } from './session-hub'
 import { setRemoteTapSink } from './tap'
-import { createPortTurnRouter, isTuiPromptInjectEnabled, TUI_INJECT_FEATURE, type TurnRouter } from './turn-router'
+import { createPortTurnRouter, isTuiPromptInjectEnabled, TUI_INJECT_FEATURE, type TurnRouter, type TurnRouterDeps } from './turn-router'
 import { UiRouter } from './ui-router'
 
 export const REMOTE_FEATURES = ['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps']
@@ -183,7 +183,7 @@ export class RemoteGateway {
   constructor(
     private readonly port: RemoteHostPort,
     private readonly now: () => number = Date.now,
-    opts: { turnRouter?: TurnRouter } = {},
+    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence'] } = {},
   ) {
     this.auth = new AuthStore(port, now)
     this.ui = new UiRouter(port, (event, payload, sessionKey) => {
@@ -204,7 +204,7 @@ export class RemoteGateway {
       endpoints: () => this.endpoints(),
       ownerProtocol: () => this.port.hostStatus().ownerProtocol ?? null,
       webPairLink: () => this.webPairLink(),
-      turnRouter: opts.turnRouter ?? createPortTurnRouter(port),
+      turnRouter: opts.turnRouter ?? createPortTurnRouter(port, undefined, { resolveSessionFence: opts.resolveSessionFence }),
     })
   }
 

@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { base64UrlDecode, decodePairLink, type PairOffer } from '@shared/remote'
 import { generateKeyPair } from '@shared/remote/crypto'
 import { RemoteGateway } from '../gateway'
-import { BridgeClient, canonicalTranscriptPathHash, type ProcessIdentityProvider } from '../tui-bridge-client'
-import { createPortTurnRouter } from '../turn-router'
+import { BridgeClient, canonicalTranscriptPathHash, type ProbeResult, type ProcessIdentityProvider } from '../tui-bridge-client'
+import { createPortTurnRouter, readImageFileBytes, TurnRouter, writeAttachmentFile } from '../turn-router'
 import { FakeHost } from '../testing/fake-host'
 import { FakeBridge } from '../testing/fake-bridge'
 import { NodeRemoteClient } from '../testing/node-client'
@@ -46,11 +46,11 @@ async function pairNew(name = 'phone'): Promise<NodeRemoteClient> {
   return c
 }
 
-async function startGateway(flagOn: boolean): Promise<void> {
+async function startGateway(flagOn: boolean, turnRouter?: TurnRouter): Promise<void> {
   if (flagOn) process.env[FLAG] = '1'
   else delete process.env[FLAG]
   gw = new RemoteGateway(host, Date.now, {
-    turnRouter: createPortTurnRouter(host, bridgeClient),
+    turnRouter: turnRouter ?? createPortTurnRouter(host, bridgeClient),
   })
   gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
   await gw.start({ port: 0, host: '127.0.0.1' })
@@ -246,6 +246,35 @@ describe('server-side mutation matrix (TUI-owned ⇒ not_supported, any client)'
     const caps = await c.call('capability.list', { sessionKey: session })
     expect(caps.capabilities.find((x) => x.id === 'pi-ui')?.enabled).toBe(false)
     expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('capability.set barrier: TUI claims ownership after the first probe → refused, config untouched', async () => {
+    // Probe 1 (outer) says absent; by the in-fence re-probe the session is
+    // verified TUI-owned. The config write must not land.
+    let probes = 0
+    const stubBridge = {
+      probeForMutation: async (file: string): Promise<ProbeResult> => {
+        probes += 1
+        const hash = await canonicalTranscriptPathHash(file)
+        return probes === 1
+          ? { state: 'absent', sessionFile: file, pathHash: hash }
+          : { state: 'verified-owner', sessionFile: file, pathHash: hash, sessionId: 'tui-late' }
+      },
+      prompt: () => { throw new Error('unused') },
+      abort: () => { throw new Error('unused') },
+    }
+    const router = new TurnRouter({
+      bridge: stubBridge,
+      readImageBytes: (p) => readImageFileBytes(p),
+      writeAttachment: (bytes, name, dir) => writeAttachmentFile(bytes, name, dir),
+      resolveSessionFence: () => ({ pathHash: 'a'.repeat(64), agentDir: join(tmpDir, 'agent-fence') }),
+    })
+    await startGateway(true, router)
+    const c = await pairNew()
+    await expect(c.call('capability.set', { sessionKey: session, id: 'pi-ui', on: true })).rejects.toMatchObject({ err: { code: 'not_supported' } })
+    const caps = await c.call('capability.list', { sessionKey: session })
+    expect(caps.capabilities.find((x: { id: string }) => x.id === 'pi-ui')?.enabled).toBe(false)
+    expect(probes).toBeGreaterThanOrEqual(2)
   })
 
   it('flag off → mutations run legacy even when a bridge discovery exists', async () => {

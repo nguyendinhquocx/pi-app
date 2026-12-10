@@ -11,8 +11,9 @@
  */
 
 import { basename } from 'node:path'
+import { resolveActiveAgentDir } from '../agent-dir'
 import { readRemoteAttachment, writeRemoteAttachment } from '../clipboard-temp-images'
-import { getSharedBridgeClient, readImageFileBytes, TurnRouter } from './turn-router'
+import { agentDirSessionFenceResolver, getSharedBridgeClient, readImageFileBytes, TurnRouter } from './turn-router'
 
 let cached: TurnRouter | undefined
 let testOverride: TurnRouter | undefined
@@ -27,6 +28,8 @@ export function getDesktopTurnRouter(): TurnRouter {
       return readImageFileBytes(path)
     },
     writeAttachment: async (bytes, name, dir) => writeRemoteAttachment(bytes, name, dir),
+    // Cross-process mutation fence for capability.set / IPC dequeue (SDK guard).
+    resolveSessionFence: agentDirSessionFenceResolver(() => resolveActiveAgentDir()),
   })
   return cached
 }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { foreignLiveLeaseExists, withForeignLeaseGuard } from './foreign-lease'
+import { acquireForeignLeaseGuard, foreignLiveLeaseExists, withForeignLeaseGuard, withForeignLeaseGuardAsync } from './foreign-lease'
 
 let agentDir: string
 const HASH = 'a'.repeat(64)
@@ -88,6 +88,59 @@ describe('foreignLiveLeaseExists', () => {
   it('own-pid lease is not foreign', async () => {
     await writeLease(validRecord({ pid: process.pid }))
     expect(foreignLiveLeaseExists({ pathHash: HASH, agentDir })).toBe(false)
+  })
+})
+
+describe('acquireForeignLeaseGuard / async guard', () => {
+  it('acquire → release idempotent; guard file gone after release', async () => {
+    const handle = acquireForeignLeaseGuard({ pathHash: HASH, agentDir })
+    expect(handle).not.toBeNull()
+    const guardPath = join(agentDir, 'session-open-leases', 'guards', `${HASH}.lock`)
+    await expect(import('node:fs/promises').then((m) => m.stat(guardPath))).resolves.toBeTruthy()
+    handle!.release()
+    handle!.release()
+    const again = acquireForeignLeaseGuard({ pathHash: HASH, agentDir })
+    expect(again).not.toBeNull()
+    again!.release()
+  })
+
+  it('nested acquire for the same transcript shares one guard (refcount)', () => {
+    const outer = acquireForeignLeaseGuard({ pathHash: HASH, agentDir })
+    const inner = acquireForeignLeaseGuard({ pathHash: HASH, agentDir })
+    expect(outer).not.toBeNull()
+    expect(inner).not.toBeNull()
+    inner!.release()
+    // Outer still held: a fresh acquire refcounts instead of self-refusing.
+    const third = acquireForeignLeaseGuard({ pathHash: HASH, agentDir })
+    expect(third).not.toBeNull()
+    third!.release()
+    outer!.release()
+  })
+
+  it('foreign live lease → acquire returns null', async () => {
+    await writeLease(validRecord())
+    expect(acquireForeignLeaseGuard({ pathHash: HASH, agentDir })).toBeNull()
+  })
+
+  it('withForeignLeaseGuardAsync holds the guard across awaits and releases after', async () => {
+    let nestedInside: boolean | null = null
+    const result = await withForeignLeaseGuardAsync({ pathHash: HASH, agentDir }, async () => {
+      nestedInside = acquireForeignLeaseGuard({ pathHash: HASH, agentDir }) !== null
+      return 42
+    })
+    expect(result).toEqual({ ok: true, value: 42 })
+    expect(nestedInside).toBe(true)
+    // Released afterwards: a new guard run succeeds.
+    const again = await withForeignLeaseGuardAsync({ pathHash: HASH, agentDir }, async () => 'ok')
+    expect(again.ok).toBe(true)
+  })
+
+  it('withForeignLeaseGuardAsync refuses (fn never runs) while a foreign lease exists', async () => {
+    await writeLease(validRecord())
+    const fn = vi.fn(async () => 'x')
+    const result = await withForeignLeaseGuardAsync({ pathHash: HASH, agentDir }, fn)
+    expect(result.ok).toBe(false)
+    expect(fn).not.toHaveBeenCalled()
   })
 })
 

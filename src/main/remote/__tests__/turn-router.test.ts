@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,7 @@ import {
   BridgeClient,
   BridgeClientError,
   canonicalTranscriptPathHash,
+  type ProbeResult,
   type ProcessIdentityProvider,
 } from '../tui-bridge-client'
 import {
@@ -506,6 +507,70 @@ describe('image normalization (rev6)', () => {
     expect(a.images[0].path).toContain('pi-clipboard-')
   })
 
+  it('pre-existing dest with wrong bytes is overwritten and verified before forwarding', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const imgPath = join(tmpDir, 'img.png')
+    const bytes = pngBytes('real-bytes')
+    await writeFile(imgPath, bytes)
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    const destName = `pi-clipboard-${sha.slice(0, 16)}-img.png`
+    await writeFile(join(storeDir, destName), pngBytes('WRONG'))
+    const router = makeRouter()
+    const r = await router.trySend(sendInput({ text: `@${imgPath}` }))
+    expect(r.routed).toBe(true)
+    if (!r.routed) throw new Error('unreachable')
+    expect(r.images[0].path).toBe(join(storeDir, destName))
+    expect(r.images[0].sha256).toBe(sha)
+    expect(await readFile(join(storeDir, destName))).toEqual(bytes)
+  })
+
+  it('cached dest tampered after publish → next forward is refused (fail-closed), then republished', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const imgPath = join(tmpDir, 'img.png')
+    const bytes = pngBytes('cache-me')
+    await writeFile(imgPath, bytes)
+    const router = makeRouter()
+    const a = await router.trySend(sendInput({ requestId: 'req-cache-a', text: `@${imgPath}` }))
+    if (!a.routed) throw new Error('unreachable')
+    await writeFile(a.images[0].path, pngBytes('tampered'))
+    await expect(router.trySend(sendInput({ requestId: 'req-cache-b', text: `@${imgPath}` }))).rejects.toMatchObject({ code: 'invalid_request' })
+    const c = await router.trySend(sendInput({ requestId: 'req-cache-c', text: `@${imgPath}` }))
+    expect(c.routed).toBe(true)
+    if (!c.routed) throw new Error('unreachable')
+    expect(await readFile(c.images[0].path)).toEqual(bytes)
+  })
+
+  it('dest symlink escaping the store is refused at the host even with correct bytes', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const imgPath = join(tmpDir, 'img.png')
+    const bytes = pngBytes('escape-target')
+    await writeFile(imgPath, bytes)
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    const destName = `pi-clipboard-${sha.slice(0, 16)}-img.png`
+    const outside = join(tmpDir, 'outside.png')
+    await writeFile(outside, bytes)
+    symlinkSync(outside, join(storeDir, destName))
+    const router = makeRouter()
+    await expect(router.trySend(sendInput({ text: `@${imgPath}` }))).rejects.toMatchObject({ code: 'invalid_request' })
+    expect(bridge.prompts).toHaveLength(0)
+  })
+
+  it('source inside the store only lexically (symlink out) is copied, not forwarded directly', async () => {
+    await bridge.writeDiscovery(bridgeDir, pathHash)
+    const outside = join(tmpDir, 'outside-real.png')
+    const bytes = pngBytes('real-outside')
+    await writeFile(outside, bytes)
+    const linkPath = join(storeDir, 'link.png')
+    symlinkSync(outside, linkPath)
+    const router = makeRouter()
+    const r = await router.trySend(sendInput({ text: `@${linkPath}` }))
+    expect(r.routed).toBe(true)
+    if (!r.routed) throw new Error('unreachable')
+    expect(r.images[0].path).not.toBe(linkPath)
+    expect(r.images[0].path.startsWith(storeDir)).toBe(true)
+    expect(await readFile(r.images[0].path)).toEqual(bytes)
+  })
+
   it('more than 4 images is rejected before sending', async () => {
     await bridge.writeDiscovery(bridgeDir, pathHash)
     const paths: string[] = []
@@ -560,5 +625,76 @@ describe('mutation guard', () => {
     const op = vi.fn(async () => 'done')
     await expect(router.runMutation(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })
     expect(op).not.toHaveBeenCalled()
+  })
+
+  it('fenced: ownership claimed after the first probe is caught by the in-fence re-probe', async () => {
+    const fenceAgentDir = join(tmpDir, 'agent-fence')
+    let calls = 0
+    const router = makeRouter({
+      bridge: {
+        probeForMutation: async (file): Promise<ProbeResult> => {
+          calls += 1
+          return calls === 1
+            ? { state: 'absent', sessionFile: file, pathHash }
+            : { state: 'verified-owner', sessionFile: file, pathHash, sessionId: 'tui-late' }
+        },
+        prompt: () => { throw new Error('unused') },
+        abort: () => { throw new Error('unused') },
+      },
+      resolveSessionFence: () => ({ pathHash, agentDir: fenceAgentDir }),
+    })
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutationFenced(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })
+    expect(op).not.toHaveBeenCalled()
+    expect(calls).toBe(2)
+  })
+
+  it('fenced: foreign lease claimed after the probe refuses the mutation (no side effect)', async () => {
+    const fenceAgentDir = join(tmpDir, 'agent-fence2')
+    const HASH = 'b'.repeat(64)
+    const router = makeRouter({
+      bridge: {
+        probeForMutation: async (file): Promise<ProbeResult> => {
+          // TUI claims the lease AFTER our probe but BEFORE the side effect.
+          const leasesDir = join(fenceAgentDir, 'session-open-leases', 'leases')
+          mkdirSync(leasesDir, { recursive: true })
+          writeFileSync(join(leasesDir, 'tui.json'), JSON.stringify({
+            lease_id: 'l1', session_id: 's1', path_hash: HASH, pid: 999_999,
+            process_start_utc: 'UNKNOWN', runtime: 'tui', build_hash: '2',
+            opened_at: '2026-12-10T00:00:00.000Z', lease_state: 'open',
+          }), 'utf8')
+          return { state: 'absent', sessionFile: file, pathHash: HASH }
+        },
+        prompt: () => { throw new Error('unused') },
+        abort: () => { throw new Error('unused') },
+      },
+      resolveSessionFence: () => ({ pathHash: HASH, agentDir: fenceAgentDir }),
+    })
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutationFenced(sessionFile, op)).rejects.toMatchObject({ code: 'not_supported' })
+    expect(op).not.toHaveBeenCalled()
+  })
+
+  it('fenced: no foreign lease → op runs inside the fence; flag off → no probe at all', async () => {
+    const fenceAgentDir = join(tmpDir, 'agent-fence3')
+    let probes = 0
+    const router = makeRouter({
+      bridge: {
+        probeForMutation: async (file): Promise<ProbeResult> => {
+          probes += 1
+          return { state: 'absent', sessionFile: file, pathHash }
+        },
+        prompt: () => { throw new Error('unused') },
+        abort: () => { throw new Error('unused') },
+      },
+      resolveSessionFence: () => ({ pathHash, agentDir: fenceAgentDir }),
+    })
+    const op = vi.fn(async () => 'done')
+    await expect(router.runMutationFenced(sessionFile, op)).resolves.toBe('done')
+    expect(op).toHaveBeenCalledOnce()
+    flagOn = false
+    probes = 0
+    await expect(router.runMutationFenced(sessionFile, op)).resolves.toBe('done')
+    expect(probes).toBe(0)
   })
 })

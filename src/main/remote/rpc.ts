@@ -272,10 +272,21 @@ export class RemoteRpc {
         if (!port.capabilityCatalog().some((c) => c.id === p.id)) throw new RpcFail('bad_request', 'unknown capability')
         const current = port.sessionCapabilities(entry.sessionFile)
         const next = p.on ? [...new Set([...current, p.id])] : current.filter((c) => c !== p.id)
-        await this.mutation(p.sessionKey, async () => {
+        const op = async () => {
           port.setSessionCapabilities(entry.sessionFile, next)
           port.notifySettingsChanged('capabilities', entry.sessionFile)
-        })
+        }
+        // Config writes bypass the SDK open-lease, so the host-process lock is NOT
+        // enough: fence cross-process (identity guard held across the write +
+        // re-probe inside) so a TUI claiming the lease after the first probe
+        // still refuses with not_supported and no config change lands.
+        const router = this.ctx.turnRouter
+        try {
+          if (router?.enabled()) await router.runMutationFenced(entry.sessionFile, op)
+          else await op()
+        } catch (err) {
+          throw toRpcFail(err)
+        }
         return { enabled: next }
       },
       'settings.cacheWarming.get': async () => ({ mode: await port.getCacheWarming() }),

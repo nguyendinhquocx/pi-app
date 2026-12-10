@@ -51,6 +51,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { Socket } from 'node:net'
 import { join } from 'node:path'
@@ -289,6 +290,17 @@ export async function canonicalTranscriptPathHash(sessionFile: string): Promise<
     real = await realpath(sessionFile)
   } catch {
     // Missing file: the SDK falls back to the raw path, and so do we.
+  }
+  return hashCanonicalIdentity(canonicalTranscriptIdentityString(real))
+}
+
+/** Synchronous twin of {@link canonicalTranscriptPathHash} for sync fence sites. */
+export function canonicalTranscriptPathHashSync(sessionFile: string): string {
+  let real = sessionFile
+  try {
+    real = realpathSync(sessionFile)
+  } catch {
+    // Missing file: same raw-path fallback as the async form.
   }
   return hashCanonicalIdentity(canonicalTranscriptIdentityString(real))
 }

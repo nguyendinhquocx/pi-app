@@ -210,21 +210,39 @@ export function registerPromptHandlers(): void {
     const abort = !!req?.abort
     const currentText = typeof req?.currentText === 'string' ? req.currentText : ''
     const sessionFile = req?.sessionFile as string | undefined
+    const legacy = async () => {
+      if (!(await workerMatchesSession(sessionFile))) {
+        return { restoredCount: 0, combinedText: currentText, ignored: true }
+      }
+      const cleared = await workerManager.clearPromptQueue(sessionFile)
+      const all = [...(cleared.steering || []), ...(cleared.followUp || [])]
+      const queuedText = all.join('\n')
+      const combined = [queuedText, currentText.trim()].filter(Boolean).join('\n')
+      if (abort && sessionFile) await workerManager.abort(sessionFile)
+      return { restoredCount: all.length, combinedText: combined }
+    }
     // Q2: a TUI-owned session's queue belongs to the TUI — refuse instead of clearing a worker queue.
+    // The fence is held across the clear/abort itself (identity guard + re-probe
+    // inside): a TUI claiming the lease after an outer probe must still refuse,
+    // with the queue untouched.
     if (sessionFile) {
       const router = getDesktopTurnRouter()
-      if (router.enabled() && (await router.isTuiOwned(sessionFile))) {
-        throw Object.assign(new Error('not_supported: session is owned by the Li TUI; dequeue is not supported'), { code: 'not_supported' })
+      if (router.enabled()) {
+        if (typeof router.runMutationFenced === 'function') {
+          try {
+            return await router.runMutationFenced(sessionFile, legacy)
+          } catch (e) {
+            if ((e as { code?: unknown })?.code === 'not_supported') {
+              throw Object.assign(new Error(e instanceof Error ? e.message : 'not_supported: session is owned by the Li TUI; dequeue is not supported'), { code: 'not_supported' })
+            }
+            throw e
+          }
+        }
+        if (await router.isTuiOwned(sessionFile)) {
+          throw Object.assign(new Error('not_supported: session is owned by the Li TUI; dequeue is not supported'), { code: 'not_supported' })
+        }
       }
     }
-    if (!(await workerMatchesSession(sessionFile))) {
-      return { restoredCount: 0, combinedText: currentText, ignored: true }
-    }
-    const cleared = await workerManager.clearPromptQueue(sessionFile)
-    const all = [...(cleared.steering || []), ...(cleared.followUp || [])]
-    const queuedText = all.join('\n')
-    const combined = [queuedText, currentText.trim()].filter(Boolean).join('\n')
-    if (abort && sessionFile) await workerManager.abort(sessionFile)
-    return { restoredCount: all.length, combinedText: combined }
+    return legacy()
   })
 }

@@ -1,5 +1,7 @@
 import type { TreeRow } from '../branches'
 import { randomBytes } from 'node:crypto'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { AppEvent } from '@shared/app-events'
 import type { CapabilityInfo } from '@shared/capabilities'
 import { base64UrlEncode, type CacheWarming, type CommandInfo, type ContextStats, type FileEntry, type UiResponse } from '@shared/remote'
@@ -330,7 +332,11 @@ export class FakeHost implements RemoteHostPort {
   }
   async writeAttachmentToDir(bytes: Uint8Array, name: string, dir: string): Promise<string> {
     const safe = name.replace(/[\\/:*?"<>|\s]+/g, '_') || 'image'
-    const path = `${dir}/pi-clipboard-fake-${this.attachments.size + 1}-${safe}`
+    const path = join(dir, `pi-clipboard-fake-${this.attachments.size + 1}-${safe}`)
+    // Real file on disk, like the Electron writer: the router recomputes
+    // sha256/size from the published store bytes before forwarding a ref.
+    await mkdir(dir, { recursive: true })
+    await writeFile(path, bytes)
     this.attachments.set(path, bytes)
     ;(this.calls.bridgeAttachments ??= []).push(path)
     return path

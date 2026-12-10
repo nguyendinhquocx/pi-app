@@ -52,6 +52,7 @@ import { perfLog } from './perf-trace'
 import { remoteTerminals } from './terminal/remote-terminal-bridge'
 import { getAgentRuntimeConfig } from './wsl/runtime-config'
 import { getDesktopTurnRouter } from './remote/desktop-turn-router'
+import { canonicalTranscriptPathHashSync } from './remote/tui-bridge-client'
 import { withForeignLeaseGuard } from '@shared/foreign-lease'
 import { noteBrowserTarget } from './browser/targets'
 
@@ -514,7 +515,20 @@ export function createElectronRemoteHost(
       const caps = normalizeCapabilities(ids)
       delete all[key]
       if (caps.length) all[key] = caps
-      configStore.set('sessionCapabilities', Object.fromEntries(Object.entries(all).slice(-MAX_REMEMBERED_CAPABILITIES)))
+      const next = Object.fromEntries(Object.entries(all).slice(-MAX_REMEMBERED_CAPABILITIES))
+      // Point-of-mutation fence: this config write bypasses the SDK open-lease,
+      // so hold the SDK identity guard across it (sync, same turn as the write;
+      // nested acquisition under an outer RPC fence shares via refcount).
+      // Flag off = legacy path untouched (no guard files, no lease checks).
+      if (!getDesktopTurnRouter().enabled()) {
+        configStore.set('sessionCapabilities', next)
+        return
+      }
+      const guarded = withForeignLeaseGuard(
+        { pathHash: canonicalTranscriptPathHashSync(sessionFile), agentDir: resolveActiveAgentDir() },
+        () => configStore.set('sessionCapabilities', next),
+      )
+      if (!guarded.ok) throw new Error(`not_supported: ${guarded.message}`)
     },
 
     async getCacheWarming(): Promise<CacheWarming> {

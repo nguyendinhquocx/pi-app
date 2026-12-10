@@ -1,8 +1,10 @@
 import QRCode from 'qrcode'
 import type { Role } from '@shared/remote'
+import { resolveActiveAgentDir } from './agent-dir'
 import { RemoteGateway, type GatewayStatus } from './remote/gateway'
 import { createElectronRemoteHost } from './remote-host-electron'
 import { createServeRouteRefresher } from './remote/serve-route-refresher'
+import { agentDirSessionFenceResolver } from './remote/turn-router'
 import { detectTailnetName, detectTailnetServeHostname } from './remote/tailnet'
 
 /**
@@ -14,7 +16,12 @@ let gateway: RemoteGateway | null = null
 let serveHostname: string | null = null
 
 function instance(): RemoteGateway {
-  if (!gateway) gateway = new RemoteGateway(createElectronRemoteHost(() => serveHostname, async () => { await refreshTailnet() }))
+  if (!gateway) {
+    gateway = new RemoteGateway(createElectronRemoteHost(() => serveHostname, async () => { await refreshTailnet() }), Date.now, {
+      // Cross-process mutation fence for capability.set (SDK identity guard).
+      resolveSessionFence: agentDirSessionFenceResolver(() => resolveActiveAgentDir()),
+    })
+  }
   return gateway
 }
 

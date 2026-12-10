@@ -33,13 +33,15 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, join, resolve, sep } from 'node:path'
+import { withForeignLeaseGuardAsync, type ForeignLeaseCheckInput } from '@shared/foreign-lease'
 import type { RemoteHostPort } from './host-port'
 import {
   BridgeClient,
   BridgeClientError,
+  canonicalTranscriptPathHashSync,
   type BridgeImageRef,
   type OwnerAbortRequest,
   type OwnerPromptMode,
@@ -90,6 +92,23 @@ export interface TurnRouterDeps {
   readImageBytes: (path: string) => Promise<ImageBytes | null>
   /** Copy normalized bytes into the bridge-advertised attachment store; resolves to the stored path. */
   writeAttachment: (bytes: Uint8Array, name: string, dir: string) => Promise<string>
+  /**
+   * Cross-process mutation fence coordinates (SDK identity guard + lease
+   * registry under the agent dir). When wired, `runMutationFenced` holds the
+   * guard across the mutation and re-probes inside it; when absent, fenced
+   * mutations degrade to probe+lock only (test doubles / unwired hosts).
+   */
+  resolveSessionFence?: (sessionFile: string) => ForeignLeaseCheckInput | undefined
+}
+
+/** Standard fence resolver: SDK-compatible transcript hash + the active agent dir. */
+export function agentDirSessionFenceResolver(
+  agentDir: () => string | undefined,
+): (sessionFile: string) => ForeignLeaseCheckInput | undefined {
+  return (sessionFile: string) => {
+    const dir = agentDir()
+    return dir ? { pathHash: canonicalTranscriptPathHashSync(sessionFile), agentDir: dir } : undefined
+  }
 }
 
 export interface TrySendInput {
@@ -279,6 +298,51 @@ export function sniffImageMime(bytes: Uint8Array): string | undefined {
   return undefined
 }
 
+function mutationRefused(probe: ProbeResult): BridgeClientError {
+  return new BridgeClientError(
+    'not_supported',
+    `session is owned by the Li TUI${probe.sessionId ? ` (${probe.sessionId})` : ''}; mutation is not supported while TUI-owned`,
+  )
+}
+
+/** Real path or null when it cannot be resolved (missing/permission). */
+function canonicalPathOrNull(p: string): string | null {
+  try {
+    return realpathSync(resolve(p))
+  } catch {
+    return null
+  }
+}
+
+/** Containment on canonical paths (symlinks/junctions already resolved). */
+function isInsideCanonicalDir(fileCanon: string, dirCanon: string): boolean {
+  const norm = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p)
+  const root = norm(dirCanon.endsWith(sep) ? dirCanon : dirCanon + sep)
+  return norm(fileCanon).startsWith(root)
+}
+
+type StoredVerify =
+  | { status: 'ok'; sha256: string; size: number }
+  | { status: 'mismatch' | 'escape' | 'missing' }
+
+/**
+ * Re-read a stored attachment's REAL bytes and classify it against the store:
+ * `escape` = canonical path resolves outside the store (symlink/junction),
+ * `missing` = gone/unreadable, `ok` = sha256/size recomputed from disk bytes.
+ */
+async function verifyStoredBytes(path: string, storeCanon: string | null): Promise<StoredVerify> {
+  const canon = canonicalPathOrNull(path)
+  if (!canon) return { status: 'missing' }
+  if (!storeCanon || !isInsideCanonicalDir(canon, storeCanon)) return { status: 'escape' }
+  let bytes: Buffer
+  try {
+    bytes = await readFile(canon)
+  } catch {
+    return { status: 'missing' }
+  }
+  return { status: 'ok', sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length }
+}
+
 function isInsideDir(filePath: string, dir: string): boolean {
   const root = resolve(dir)
   const target = resolve(filePath)
@@ -362,15 +426,17 @@ export class TurnRouter {
    * synchronously in the same continuation as the final probe check — no
    * await sits between check and dispatch.
    *
-   * Residual (stated plainly): the port operation itself is async, so a TUI
-   * taking ownership *during* the operation cannot be fenced by this guard
-   * alone. The second fence is downstream, per operation: worker-bound
-   * operations re-enter the SDK open-lease (`writer_conflict`) when the TUI
-   * owns the session; `renamePiSessionOnDisk` and the Electron `fork` adapter
-   * re-check ownership at the point of mutation (their SessionManager writes
-   * bypass the lease). The remaining window is the probe-to-append gap inside
-   * those point guards — no await sits between the final check and the sync
-   * append there.
+   * This guard is host-process-local: the port operation below is async, and
+   * a TUI in another process claiming the lease after our probe is NOT
+   * excluded by the lock alone. Cross-process fencing exists at the points
+   * that write without a downstream SDK lease check — `capability.set`
+   * (gateway RPC + host impl) and IPC dequeue go through
+   * {@link runMutationFenced}, which holds the SDK identity guard across the
+   * side effect and re-probes inside it; `renamePiSessionOnDisk` and the
+   * Electron `fork` adapter re-check ownership at the point of mutation
+   * (their SessionManager writes bypass the lease). Worker-bound operations
+   * re-enter the SDK open-lease (`writer_conflict`) when the TUI owns the
+   * session — that downstream fence is their cross-process guarantee.
    */
   async runMutation<T>(sessionFile: string, op: () => Promise<T>): Promise<T> {
     if (!this.enabled()) return op()
@@ -383,6 +449,37 @@ export class TurnRouter {
         )
       }
       return op()
+    })
+  }
+
+  /**
+   * Like {@link runMutation}, plus a cross-process fence held ACROSS the whole
+   * operation: probe → acquire the SDK identity guard (refuses when a foreign
+   * live lease already owns the transcript) → re-probe inside the guard →
+   * run `op` → release. The TUI's lease claim serializes on the same guard
+   * in the SDK registry, so a claim landing after the first probe still
+   * refuses the mutation instead of racing the side effect. Sites whose
+   * writes bypass the SDK open-lease (capability config, IPC dequeue) must
+   * use this; host-process serialization alone is not a fence.
+   */
+  async runMutationFenced<T>(sessionFile: string, op: () => Promise<T>): Promise<T> {
+    if (!this.enabled()) return op()
+    return this.withMutationLock(sessionFile, async () => {
+      const probe = await this.bridge().probeForMutation(sessionFile)
+      if (probe.state === 'verified-owner') throw mutationRefused(probe)
+      const fence = this.deps.resolveSessionFence?.(sessionFile)
+      if (!fence) return op()
+      const guarded = await withForeignLeaseGuardAsync(fence, async () => {
+        // Re-probe inside the fence: a claim that landed between the outer
+        // probe and guard acquisition is caught here, before any side effect.
+        const inner = await this.bridge().probeForMutation(sessionFile)
+        if (inner.state === 'verified-owner') throw mutationRefused(inner)
+        return op()
+      })
+      if (!guarded.ok) {
+        throw new BridgeClientError('not_supported', `session is owned by another writer (cross-process fence): ${guarded.message}`)
+      }
+      return guarded.value
     })
   }
 
@@ -418,6 +515,11 @@ export class TurnRouter {
     if (!attachmentStoreDir) {
       throw new BridgeClientError('invalid_request', 'owner bridge did not advertise an attachment store')
     }
+    // Canonical store root for every containment/verification check below: the
+    // bridge only reads refs inside its store, and lexical prefix checks do
+    // not stop symlink/junction escapes out of it.
+    await mkdir(attachmentStoreDir, { recursive: true }).catch(() => undefined)
+    const storeCanon = canonicalPathOrNull(attachmentStoreDir)
     const out: BridgeImageRef[] = []
     for (const sourcePath of paths) {
       const got = await this.deps.readImageBytes(sourcePath)
@@ -435,13 +537,25 @@ export class TurnRouter {
       const sha256 = createHash('sha256').update(got.bytes).digest('hex')
       const cacheKey = `${attachmentStoreDir}|${resolve(sourcePath)}|${sha256}`
       let entry = this.imageDestCache.get(cacheKey)
-      if (entry?.settled && entry.ref && !existsSync(entry.ref.path)) {
-        this.imageDestCache.delete(cacheKey)
-        entry = undefined
+      let wasSettledHit = false
+      if (entry?.settled && entry.ref) {
+        if (!existsSync(entry.ref.path)) {
+          this.imageDestCache.delete(cacheKey)
+          entry = undefined
+        } else {
+          wasSettledHit = true
+        }
       }
       if (!entry) {
         const promise = (async (): Promise<BridgeImageRef> => {
-          if (isInsideDir(sourcePath, attachmentStoreDir)) {
+          // Already in the store? Canonical containment only — a lexical path
+          // inside the store whose symlink target escapes it is NOT in-store.
+          const sourceCanon = canonicalPathOrNull(sourcePath)
+          if (sourceCanon && storeCanon && isInsideCanonicalDir(sourceCanon, storeCanon)) {
+            const v = await verifyStoredBytes(sourcePath, storeCanon)
+            if (v.status !== 'ok' || v.sha256 !== sha256 || v.size !== got.bytes.length) {
+              throw new BridgeClientError('invalid_request', `stored attachment failed verification: ${sourcePath}`)
+            }
             return { path: resolve(sourcePath), sha256, mime: sniffed, size: got.bytes.length }
           }
           // Deterministic dest name from the content hash: even if the in-process cache entry
@@ -450,7 +564,25 @@ export class TurnRouter {
           const safeBase = (got.name || basename(sourcePath)).normalize('NFC').replace(/[\\/:*?"<>|\s]+/g, '_').replace(/^\.+/, '').slice(-47) || 'image'
           const destName = `pi-clipboard-${sha256.slice(0, 16)}-${safeBase}`
           const destPath = join(attachmentStoreDir, destName)
-          const storedPath = existsSync(destPath) ? destPath : await this.deps.writeAttachment(got.bytes, destName, attachmentStoreDir)
+          if (existsSync(destPath)) {
+            // Never trust a pre-existing dest by name alone: recompute its real
+            // bytes. Escape (symlink out of the store) is fail-closed; a byte
+            // mismatch falls through to an atomic overwrite with the source bytes.
+            const existing = await verifyStoredBytes(destPath, storeCanon)
+            if (existing.status === 'escape') {
+              throw new BridgeClientError('invalid_request', `attachment dest resolves outside the bridge store: ${destName}`)
+            }
+            if (existing.status === 'ok' && existing.sha256 === sha256 && existing.size === got.bytes.length) {
+              return { path: destPath, sha256, mime: sniffed, size: got.bytes.length }
+            }
+          }
+          const storedPath = await this.deps.writeAttachment(got.bytes, destName, attachmentStoreDir)
+          // SHA/size forwarded to the bridge are recomputed from the bytes
+          // actually published in the store — never from the pre-copy buffer.
+          const v = await verifyStoredBytes(storedPath, storeCanon)
+          if (v.status !== 'ok' || v.sha256 !== sha256 || v.size !== got.bytes.length) {
+            throw new BridgeClientError('invalid_request', `stored attachment failed post-write verification: ${destName}`)
+          }
           return { path: storedPath, sha256, mime: sniffed, size: got.bytes.length }
         })()
         entry = { promise, settled: false }
@@ -467,7 +599,21 @@ export class TurnRouter {
           }
         }
       }
-      out.push(await entry.promise)
+      const ref = await entry.promise
+      if (wasSettledHit) {
+        // Cache hit: the file may have been replaced/tampered since publish.
+        // Re-read the real store bytes and refuse to forward a stale ref.
+        const v = await verifyStoredBytes(ref.path, storeCanon)
+        const bad =
+          v.status === 'escape' ||
+          v.status === 'missing' ||
+          (v.status === 'ok' && (v.sha256 !== ref.sha256 || v.size !== ref.size))
+        if (bad) {
+          this.imageDestCache.delete(cacheKey)
+          throw new BridgeClientError('invalid_request', `cached attachment failed verification (store contents changed): ${ref.path}`)
+        }
+      }
+      out.push(ref)
     }
     return out
   }
@@ -619,9 +765,11 @@ function preliminaryAbortReq(input: TryAbortInput): OwnerAbortRequest {
 export function createPortTurnRouter(
   port: Pick<RemoteHostPort, 'readAttachment' | 'writeAttachmentToDir'>,
   bridge?: BridgeClientLike,
+  deps?: { resolveSessionFence?: TurnRouterDeps['resolveSessionFence'] },
 ): TurnRouter {
   return new TurnRouter({
     ...(bridge ? { bridge } : {}),
+    ...(deps?.resolveSessionFence ? { resolveSessionFence: deps.resolveSessionFence } : {}),
     readImageBytes: async (path) => {
       const attached = await port.readAttachment(path).catch(() => null)
       if (attached) return { bytes: attached.bytes, name: basename(path), mime: attached.mime }
