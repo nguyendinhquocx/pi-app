@@ -118,34 +118,55 @@ describe('desktop IPC prompt routing to TUI owner', () => {
     expect(mocks.sendPrompt).toHaveBeenCalledWith('legacy', SESSION)
   })
 
-  it('definitive bridge failure (busy) propagates with code — no silent worker fallback', async () => {
+  it('definitive bridge failure (busy) → structured ok:false envelope WITH code (Electron drops Error.code) — no silent worker fallback', async () => {
     const err = Object.assign(new Error('busy'), { code: 'busy' })
     mocks.trySend.mockRejectedValue(err)
     const handler = mocks.handlers.get('ipc:prompt.send')!
-    await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'busy' })
+    const result = (await handler({ text: 'hi', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ tuiOwned: true, ok: false, code: 'busy' })
     expect(mocks.bind).not.toHaveBeenCalled()
     expect(mocks.sendPrompt).not.toHaveBeenCalled()
   })
 
-  it('unknown_state propagates — worker send never attempted after a maybe-delivered prompt', async () => {
+  it('unknown_state → structured envelope with code — worker send never attempted after a maybe-delivered prompt', async () => {
     const err = Object.assign(new Error('outcome unknown'), { code: 'unknown_state' })
     mocks.trySend.mockRejectedValue(err)
     const handler = mocks.handlers.get('ipc:prompt.followUp')!
-    await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'unknown_state' })
+    const result = (await handler({ text: 'hi', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ tuiOwned: true, ok: false, code: 'unknown_state' })
     expect(mocks.followUp).not.toHaveBeenCalled()
   })
 
-  it('admitted with unverifiable admissionState → unknown_state, no routed reply, no worker fallback', async () => {
+  it('admitted with unverifiable admissionState → unknown_state envelope, no routed reply, no worker fallback', async () => {
     mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'admitted', requestId: 'r9', admissionState: 'pending' }, images: [] })
     const handler = mocks.handlers.get('ipc:prompt.send')!
-    await expect(handler({ text: 'hi', sessionFile: SESSION, requestId: 'r9' })).rejects.toMatchObject({ code: 'unknown_state' })
+    const result = (await handler({ text: 'hi', sessionFile: SESSION, requestId: 'r9' })) as Record<string, unknown>
+    expect(result).toMatchObject({ tuiOwned: true, ok: false, code: 'unknown_state' })
     expect(mocks.sendPrompt).not.toHaveBeenCalled()
   })
 
-  it('pending (duplicate in flight) → unknown_state; steer wrapper must not claim steered', async () => {
+  it('pending (duplicate in flight) → unknown_state envelope; steer wrapper must not claim steered', async () => {
     mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'pending', requestId: 'r10' }, images: [] })
     const handler = mocks.handlers.get('ipc:prompt.steer')!
-    await expect(handler({ text: 'hi', sessionFile: SESSION })).rejects.toMatchObject({ code: 'unknown_state' })
+    const result = (await handler({ text: 'hi', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ tuiOwned: true, ok: false, code: 'unknown_state' })
+    expect(result.steered).not.toBe(true)
+    expect(mocks.steer).not.toHaveBeenCalled()
+  })
+
+  it('prompt.steer admitted scheduled (idle TUI starts run) → steered:false, disposition honest', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'admitted', requestId: 'r3', admissionState: 'scheduled' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.steer')!
+    const result = (await handler({ text: 'steer it', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ steered: false, tuiOwned: true, disposition: 'scheduled' })
+    expect(mocks.steer).not.toHaveBeenCalled()
+  })
+
+  it('prompt.steer aborted-before-start → steered:false (never claims a steer that did not happen)', async () => {
+    mocks.trySend.mockResolvedValue({ routed: true, outcome: { kind: 'aborted-before-start', requestId: 'r4' }, images: [] })
+    const handler = mocks.handlers.get('ipc:prompt.steer')!
+    const result = (await handler({ text: 'steer it', sessionFile: SESSION })) as Record<string, unknown>
+    expect(result).toMatchObject({ steered: false, tuiOwned: true, disposition: 'aborted_before_start' })
     expect(mocks.steer).not.toHaveBeenCalled()
   })
 

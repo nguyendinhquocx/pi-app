@@ -64,6 +64,13 @@ describe('sendComposerPrompt', () => {
     expect(afterPromptSent).toHaveBeenCalled()
   })
 
+  it('structured IPC error envelope (unknown_state) → rejects with code, bind side-effect skipped', async () => {
+    invoke.mockResolvedValue({ ok: false, code: 'unknown_state', error: 'outcome unknown, not resending' })
+    const { sendComposerPrompt } = await import('./send-composer-prompt')
+    await expect(sendComposerPrompt('hi')).rejects.toMatchObject({ code: 'unknown_state' })
+    expect(afterPromptSent).not.toHaveBeenCalled()
+  })
+
   it('should_materialize_pending_new_session_before_sending_review_prompt', async () => {
     storeState = {
       currentSessionId: '__pending_new__',

@@ -1,4 +1,5 @@
 import { ipcClient } from '@renderer/lib/ipc-client'
+import { throwIfIpcError } from '@renderer/lib/ipc-result'
 import { useUIStore } from '@renderer/stores/ui-store'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
 
@@ -14,14 +15,14 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
     sessionFile = await materializePendingNewSession(store.currentWorkspace, trimmed)
     sessionId = ''
   }
-  const bind = await ipcClient.invoke('prompt.send', {
+  const bind = throwIfIpcError(await ipcClient.invoke('prompt.send', {
     sessionId,
     sessionFile,
     text: trimmed,
     capabilities,
     // Stable idempotency id for the TUI-inject router dedupe (SPEC-2026-12-07 B3).
     requestId: typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ipc-${Date.now()}`,
-  })
+  }))
   const { afterPromptSent } = await import('@renderer/lib/after-prompt-sent')
   await afterPromptSent(bind)
   return true

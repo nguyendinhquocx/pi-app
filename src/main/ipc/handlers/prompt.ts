@@ -87,24 +87,57 @@ export function registerPromptHandlers(): void {
   }
 
   const IPC_DISPOSITIONS = new Set(['scheduled', 'steered', 'followUp-queued', 'handled'])
-  const routedReply = (outcome: NonNullable<Awaited<ReturnType<typeof tryRouteToTui>>>) => {
+  // Electron's ipcMain.handle drops custom Error properties (code) across the boundary, and the
+  // desktop renderer treats a resolved invoke as "sent" — so routed errors travel as a structured
+  // { ok:false, code } RESULT envelope; the renderer re-throws locally (throwIfIpcError) keeping
+  // the code. Without this, unknown_state would arrive as an indistinguishable generic failure.
+  type RoutedReply =
+    | { tuiOwned: true; disposition: string }
+    | { tuiOwned: true; ok: false; code: string; error: string }
+  const unknownReply = (error: string): RoutedReply => ({ tuiOwned: true, ok: false, code: 'unknown_state', error })
+  const routedReply = (outcome: NonNullable<Awaited<ReturnType<typeof tryRouteToTui>>>): RoutedReply => {
     if (outcome.kind === 'aborted-before-start') return { tuiOwned: true, disposition: 'aborted_before_start' }
     if (outcome.kind === 'admitted') {
       // Same rule as the gateway (spec D): an admission state outside the spec enum proves
       // nothing about the commit — surface terminal unknown_state, never a bare routed ack.
       if (!IPC_DISPOSITIONS.has(outcome.admissionState)) {
-        throw new BridgeClientError('unknown_state', `unverifiable bridge disposition (admissionState=${String(outcome.admissionState)}); outcome unknown, not resending`)
+        return unknownReply(`unverifiable bridge disposition (admissionState=${String(outcome.admissionState)}); outcome unknown, not resending`)
       }
       return { tuiOwned: true, disposition: outcome.admissionState }
     }
     // pending: duplicate still in flight — commit unproven, so no routed reply at all
     // (the steer/followUp wrappers must not claim steered/queued from it).
-    throw new BridgeClientError('unknown_state', 'duplicate request still in flight at the TUI bridge; outcome not yet knowable, not resending')
+    return unknownReply('duplicate request still in flight at the TUI bridge; outcome not yet knowable, not resending')
+  }
+  /** Bridge errors thrown by the router get the same structured envelope as routedReply errors.
+   *  Duck-typed fallback (known bridge codes only) covers error doubles that are not instances. */
+  const BRIDGE_ERROR_CODES = new Set(['invalid_request', 'owner_unavailable', 'rate_limited', 'unknown_state', 'not_supported', 'busy', 'generation_stale', 'not_owner', 'protocol_mismatch', 'aborted_before_start'])
+  const ipcErrorReply = (e: unknown): RoutedReply | null => {
+    if (e instanceof BridgeClientError) return { tuiOwned: true, ok: false, code: e.code, error: e.message }
+    if (e instanceof Error) {
+      const code = (e as { code?: unknown }).code
+      if (typeof code === 'string' && BRIDGE_ERROR_CODES.has(code)) return { tuiOwned: true, ok: false, code, error: e.message }
+    }
+    return null
+  }
+  const routeReply = async (
+    req: Parameters<typeof tryRouteToTui>[0],
+    mode: Parameters<typeof tryRouteToTui>[1],
+  ): Promise<RoutedReply | null> => {
+    let routed: Awaited<ReturnType<typeof tryRouteToTui>>
+    try {
+      routed = await tryRouteToTui(req, mode)
+    } catch (e) {
+      const reply = ipcErrorReply(e)
+      if (reply) return reply
+      throw e
+    }
+    return routed ? routedReply(routed) : null
   }
 
   registerHandlerWithSchema('ipc:prompt.send', promptTextSchema, async (req) => {
-    const routed = await tryRouteToTui(req, 'prompt')
-    if (routed) return { messageId: `msg-${Date.now()}`, ...routedReply(routed) }
+    const reply = await routeReply(req, 'prompt')
+    if (reply) return { messageId: `msg-${Date.now()}`, ...reply }
     const bind = await bindBeforePrompt(req.sessionFile)
     await applyCapabilities(req)
     await workerManager.sendPrompt(req.text, req.sessionFile)
@@ -143,8 +176,10 @@ export function registerPromptHandlers(): void {
   })
 
   registerHandlerWithSchema('ipc:prompt.steer', promptTextSchema, async (req) => {
-    const routed = await tryRouteToTui(req, 'steer')
-    if (routed) return { steered: true, ...routedReply(routed) }
+    const reply = await routeReply(req, 'steer')
+    // steered:true only when the bridge disposition really is a steer — scheduled/handled/
+    // aborted_before_start replies must not claim one (legacy flag kept for shape compat).
+    if (reply) return 'ok' in reply ? reply : { steered: reply.disposition === 'steered', ...reply }
     const bind = await bindBeforePrompt(req.sessionFile)
     await applyCapabilities(req)
     await workerManager.steer(req.text, req.sessionFile)
@@ -157,8 +192,8 @@ export function registerPromptHandlers(): void {
   })
 
   registerHandlerWithSchema('ipc:prompt.followUp', promptTextSchema, async (req) => {
-    const routed = await tryRouteToTui(req, 'followUp')
-    if (routed) return { messageId: `msg-${Date.now()}`, ...routedReply(routed) }
+    const reply = await routeReply(req, 'followUp')
+    if (reply) return { messageId: `msg-${Date.now()}`, ...reply }
     const bind = await bindBeforePrompt(req.sessionFile)
     await applyCapabilities(req)
     await workerManager.followUp(req.text, req.sessionFile)

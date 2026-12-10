@@ -2,6 +2,7 @@ import { useCallback, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { ipcClient } from '@renderer/lib/ipc-client'
+import { throwIfIpcError } from '@renderer/lib/ipc-result'
 import { useUIStore } from '@renderer/stores/ui-store'
 import { executeSlashCommand, isExecutableBuiltin } from './slash-exec'
 import { renderRichFromSegments, serializeRichInput, type AttachmentMeta, type Segment, type StagedImage } from './attachments'
@@ -139,7 +140,7 @@ export function useComposerSend(opts: {
         })
         let promptAccepted = false
         const sendPrompt = async () => {
-          const bind = await ipcClient.invoke('prompt.send', promptPayload())
+          const bind = throwIfIpcError(await ipcClient.invoke('prompt.send', promptPayload()))
           promptAccepted = true
           return bind
         }
@@ -208,11 +209,11 @@ export function useComposerSend(opts: {
           if (running) {
             const queue = queueOpts?.queue ?? 'steer'
             if (queue === 'steer') {
-              const bind = await ipcClient.invoke('prompt.steer', promptPayload())
+              const bind = throwIfIpcError(await ipcClient.invoke('prompt.steer', promptPayload()))
               promptAccepted = true
               await updateSentView(bind)
             } else {
-              const bind = await ipcClient.invoke('prompt.followUp', promptPayload())
+              const bind = throwIfIpcError(await ipcClient.invoke('prompt.followUp', promptPayload()))
               promptAccepted = true
               await updateSentView(bind)
             }
