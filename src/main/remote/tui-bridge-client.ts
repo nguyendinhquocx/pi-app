@@ -40,8 +40,13 @@
  *   fingerprint for every request actually sent.
  * - Sent-but-unacknowledged is terminal `unknown_state`, retained ≥10 min and
  *   NEVER resent — including across reconnect/resync after token rotation or
- *   epoch change. Only a never-sent request (probe gate) may be retried by
- *   the caller with the same id.
+ *   epoch change — and never evicted under cache pressure. Only a never-sent
+ *   request (probe gate, or a connection already dead before write) may be
+ *   retried by the caller with the same id.
+ * - Wire sends are serialized per session, so response correlation by wire id
+ *   (which carries no caller namespace) can never cross-talk; frames are
+ *   matched by id AND method, `admissionState` is enum-validated, and any
+ *   response that proves nothing collapses to `unknown_state`.
  */
 
 import { execFile } from 'node:child_process'
@@ -120,6 +125,7 @@ export interface OwnerPromptRequest {
 
 export type PromptOutcome =
   | { kind: 'admitted'; requestId: string; admissionState: string; pendingWork?: Record<string, number | boolean> }
+  | { kind: 'aborted-before-start'; requestId: string }
   | { kind: 'pending'; requestId: string }
 
 export interface OwnerAbortRequest {
@@ -184,6 +190,7 @@ interface BridgeResponseFrame {
 
 interface PendingWireRequest {
   id: string
+  expectedMethod: string
   timer: ReturnType<typeof setTimeout>
   settled: boolean
   resolve: (frame: BridgeResponseFrame) => void
@@ -211,7 +218,7 @@ interface LiveConnection {
 
 type DedupeEntry =
   | { state: 'in-flight'; fingerprint: string }
-  | { state: 'admitted'; fingerprint: string; outcome: Extract<PromptOutcome, { kind: 'admitted' }>; expiresAt: number }
+  | { state: 'admitted'; fingerprint: string; outcome: Extract<PromptOutcome, { kind: 'admitted' } | { kind: 'aborted-before-start' }>; expiresAt: number }
   | { state: 'failed'; fingerprint: string; code: string; message: string; expiresAt: number }
   | { state: 'unknown'; fingerprint: string; expiresAt: number }
 
@@ -360,11 +367,9 @@ export function processIdentitiesMatch(live: string | null, advertised: string):
   return a !== PROCESS_START_UNKNOWN && a === b
 }
 
-/** Client-side dedupe fingerprint (see module doc for why binding is excluded). */
+/** Client-side dedupe fingerprint (see module doc for why binding is excluded). Image order is preserved: order can carry meaning. */
 export function computePromptFingerprint(req: { mode: OwnerPromptMode; text: string; images?: BridgeImageRef[] }): string {
-  const images = [...(req.images ?? [])]
-    .map((img) => ({ path: img.path, sha256: img.sha256, mime: img.mime, size: img.size }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  const images = (req.images ?? []).map((img) => ({ path: img.path, sha256: img.sha256, mime: img.mime, size: img.size }))
   return createHash('sha256')
     .update(JSON.stringify({ mode: req.mode, text: req.text, images }), 'utf8')
     .digest('hex')
@@ -447,7 +452,12 @@ export class BridgeClient {
 
   private readonly connections = new Map<string, LiveConnection>()
   private readonly probing = new Map<string, Promise<ProbeResult>>()
+  /** pathHashes whose in-flight probe is mutation-grade (live identity revalidated). */
+  private readonly mutationProbing = new Set<string>()
   private readonly dedupe = new Map<string, DedupeEntry>()
+  /** Per-session wire serialization: at most one prompt/abort in flight per bridge connection, so wire-id correlation can never cross-talk between caller namespaces. */
+  private readonly wireSlots = new Map<string, Promise<void>>()
+  private closed = false
 
   constructor(options: BridgeClientOptions = {}) {
     this.bridgeDir = options.bridgeDir ?? join(resolveActiveAgentDir(), 'owner-bridge')
@@ -485,7 +495,12 @@ export class BridgeClient {
     await this.authorizePrompt?.(req)
 
     const namespace = req.callerNamespace ?? 'host'
-    const pathHash = await canonicalTranscriptPathHash(req.sessionFile)
+    let pathHash: string
+    try {
+      pathHash = await raceDeadline(canonicalTranscriptPathHash(req.sessionFile), this.probeDeadlineMs)
+    } catch {
+      throw new BridgeClientError('owner_unavailable', 'probe deadline exceeded during path canonicalization', 'unverified')
+    }
     const key = `${pathHash}\0${namespace}\0${req.requestId}`
     const fingerprint = computePromptFingerprint(req)
     this.pruneDedupe()
@@ -504,60 +519,96 @@ export class BridgeClient {
     const entry: DedupeEntry = { state: 'in-flight', fingerprint }
     this.dedupe.set(key, entry)
 
-    const probe = await this.ensureVerified(req.sessionFile)
-    const conn = probe.state === 'verified-owner' ? this.connections.get(pathHash) : undefined
-    if (probe.state !== 'verified-owner' || !conn || conn.dead) {
-      // Never sent: safe for the caller to retry later with the same id.
-      this.dedupe.delete(key)
-      throw new BridgeClientError(
-        'owner_unavailable',
-        `owner bridge not verified (probe=${probe.state}${probe.reason ? `: ${probe.reason}` : ''})`,
-        probe.state,
-      )
-    }
-
-    const payload = {
-      type: 'owner.prompt' as const,
-      id: req.requestId,
-      mode: req.mode,
-      text: req.text,
-      source: 'remote-inject' as const,
-      binding: { ...conn.binding },
-      ...(req.images && req.images.length > 0 ? { images: req.images } : {}),
-    }
-
-    let frame: BridgeResponseFrame
     try {
-      frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => this.markUnknown(key, entry))
+      return await this.withWireSlot(pathHash, async () => {
+        const probe = await this.ensureVerified(req.sessionFile, { mutation: true, pathHash })
+        const conn = probe.state === 'verified-owner' ? this.connections.get(pathHash) : undefined
+        if (probe.state !== 'verified-owner' || !conn || conn.dead) {
+          // Never sent: safe for the caller to retry later with the same id.
+          this.dedupe.delete(key)
+          throw new BridgeClientError(
+            'owner_unavailable',
+            `owner bridge not verified (probe=${probe.state}${probe.reason ? `: ${probe.reason}` : ''})`,
+            probe.state,
+          )
+        }
+
+        const payload = {
+          type: 'owner.prompt' as const,
+          id: req.requestId,
+          mode: req.mode,
+          text: req.text,
+          source: 'remote-inject' as const,
+          binding: { ...conn.binding },
+          ...(req.images && req.images.length > 0 ? { images: req.images } : {}),
+        }
+
+        let frame: BridgeResponseFrame
+        try {
+          frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => this.markUnknown(key, entry))
+        } catch (err) {
+          if (err instanceof BridgeRequestNotSentError) {
+            // Connection died before any byte was written: never sent, retryable.
+            this.dedupe.delete(key)
+            throw new BridgeClientError('owner_unavailable', 'bridge connection closed before send', 'unverified')
+          }
+          // sendRequest already transitioned the entry to unknown via onLost when
+          // the request had been handed to the socket; a timeout rejects here too
+          // AFTER onLost ran. Definitive bridge errors arrive as frames, not throws.
+          if (this.dedupe.get(key) === entry && (entry as DedupeEntry).state === 'in-flight') {
+            this.markUnknown(key, entry)
+          }
+          throw err
+        }
+        return this.settlePromptFrame(key, entry, fingerprint, req.requestId, frame, pathHash)
+      })
     } catch (err) {
-      // sendRequest already transitioned the entry to unknown via onLost when
-      // the request had been handed to the socket; a timeout rejects here too
-      // AFTER onLost ran. Definitive bridge errors arrive as frames, not throws.
-      if (this.dedupe.get(key) === entry && (entry as DedupeEntry).state === 'in-flight') {
-        this.markUnknown(key, entry)
+      // Slot/probe plumbing failures before send must not strand the entry.
+      if (this.dedupe.get(key) === entry && entry.state === 'in-flight' && !(err instanceof BridgeClientError)) {
+        this.dedupe.delete(key)
       }
       throw err
     }
+  }
 
+  /** Classify an owner.prompt response frame: admitted / aborted-before-start / definitive failure / unknown. */
+  private settlePromptFrame(
+    key: string,
+    entry: DedupeEntry,
+    fingerprint: string,
+    requestId: string,
+    frame: BridgeResponseFrame,
+    pathHash: string,
+  ): PromptOutcome {
+    const failAsUnknown = (message: string): never => {
+      this.markUnknown(key, entry)
+      throw new BridgeClientError('unknown_state', message)
+    }
     if (frame.success === true) {
       const data = isRecord(frame.data) ? frame.data : undefined
       const admissionState = typeof data?.admissionState === 'string' ? data.admissionState : undefined
-      if (!admissionState) {
-        // Malformed success ack violates the frozen wire: treat as unknown.
-        this.markUnknown(key, entry)
-        throw new BridgeClientError('unknown_state', 'malformed owner.prompt ack (missing admissionState)')
+      if (admissionState === 'aborted_before_start') {
+        const outcome: Extract<PromptOutcome, { kind: 'aborted-before-start' }> = { kind: 'aborted-before-start', requestId }
+        this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs })
+        return outcome
+      }
+      if (!admissionState || !ADMITTED_STATES.has(admissionState)) {
+        // Missing/unknown/'pending' admissionState proves nothing about commit.
+        return failAsUnknown(`unverifiable owner.prompt ack (admissionState=${String(admissionState)})`)
       }
       const outcome: Extract<PromptOutcome, { kind: 'admitted' }> = {
         kind: 'admitted',
-        requestId: req.requestId,
+        requestId,
         admissionState,
         ...(isRecord(data?.pendingWork) ? { pendingWork: data.pendingWork as Record<string, number | boolean> } : {}),
       }
       this.dedupe.set(key, { state: 'admitted', fingerprint, outcome, expiresAt: this.now() + this.admittedRetentionMs })
       return outcome
     }
-
-    const { code, message } = bridgeError(frame)
+    if (frame.success !== false) return failAsUnknown('malformed owner.prompt response (success not boolean)')
+    const parsed = parseBridgeError(frame)
+    if (!parsed) return failAsUnknown('malformed owner.prompt error response')
+    const { code, message } = parsed
     this.dedupe.set(key, { state: 'failed', fingerprint, code, message, expiresAt: this.now() + this.failedRetentionMs })
     if (code === 'generation_stale' || code === 'not_owner') {
       // Binding snapshot is stale: force reconnect + resync on the next call.
@@ -569,43 +620,58 @@ export class BridgeClient {
   /** Send `owner.abort` (signal-accepted semantics, spec A1). Never returns a fake accepted. */
   async abort(req: OwnerAbortRequest): Promise<OwnerAbortOutcome> {
     await this.authorizeAbort?.(req)
-    const pathHash = await canonicalTranscriptPathHash(req.sessionFile)
-    const probe = await this.ensureVerified(req.sessionFile)
-    const conn = probe.state === 'verified-owner' ? this.connections.get(pathHash) : undefined
-    if (probe.state !== 'verified-owner' || !conn || conn.dead) {
-      throw new BridgeClientError(
-        'owner_unavailable',
-        `owner bridge not verified (probe=${probe.state}${probe.reason ? `: ${probe.reason}` : ''})`,
-        probe.state,
-      )
-    }
-    const payload = {
-      type: 'owner.abort' as const,
-      id: req.requestId && req.requestId.length > 0 ? req.requestId : `abort-${randomUUID()}`,
-      binding: { ...conn.binding },
-    }
-    let frame: BridgeResponseFrame
+    let pathHash: string
     try {
-      frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => {
-        // Abort has no dedupe entry; loss is surfaced by sendRequest's reject.
-      })
-    } catch (err) {
-      throw err // unknown_state on timeout/socket loss — never claim accepted
+      pathHash = await raceDeadline(canonicalTranscriptPathHash(req.sessionFile), this.probeDeadlineMs)
+    } catch {
+      throw new BridgeClientError('owner_unavailable', 'probe deadline exceeded during path canonicalization', 'unverified')
     }
-    if (frame.success === true) {
-      const data = isRecord(frame.data) ? frame.data : undefined
-      if (data?.accepted !== true) {
-        throw new BridgeClientError('unknown_state', 'malformed owner.abort ack (accepted !== true)')
+    return this.withWireSlot(pathHash, async () => {
+      const probe = await this.ensureVerified(req.sessionFile, { mutation: true, pathHash })
+      const conn = probe.state === 'verified-owner' ? this.connections.get(pathHash) : undefined
+      if (probe.state !== 'verified-owner' || !conn || conn.dead) {
+        throw new BridgeClientError(
+          'owner_unavailable',
+          `owner bridge not verified (probe=${probe.state}${probe.reason ? `: ${probe.reason}` : ''})`,
+          probe.state,
+        )
       }
-      return { accepted: true }
-    }
-    const { code, message } = bridgeError(frame)
-    if (code === 'generation_stale' || code === 'not_owner') this.invalidateConnection(pathHash)
-    throw new BridgeClientError(code, message)
+      const payload = {
+        type: 'owner.abort' as const,
+        id: req.requestId && req.requestId.length > 0 ? req.requestId : `abort-${randomUUID()}`,
+        binding: { ...conn.binding },
+      }
+      let frame: BridgeResponseFrame
+      try {
+        frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => {
+          // Abort has no dedupe entry; loss is surfaced by sendRequest's reject.
+        })
+      } catch (err) {
+        if (err instanceof BridgeRequestNotSentError) {
+          throw new BridgeClientError('owner_unavailable', 'bridge connection closed before send', 'unverified')
+        }
+        throw err // unknown_state on timeout/socket loss — never claim accepted
+      }
+      if (frame.success === true) {
+        const data = isRecord(frame.data) ? frame.data : undefined
+        if (data?.accepted !== true) {
+          throw new BridgeClientError('unknown_state', 'malformed owner.abort ack (accepted !== true)')
+        }
+        return { accepted: true }
+      }
+      if (frame.success !== false) {
+        throw new BridgeClientError('unknown_state', 'malformed owner.abort response (success not boolean)')
+      }
+      const parsed = parseBridgeError(frame)
+      if (!parsed) throw new BridgeClientError('unknown_state', 'malformed owner.abort error response')
+      if (parsed.code === 'generation_stale' || parsed.code === 'not_owner') this.invalidateConnection(pathHash)
+      throw new BridgeClientError(parsed.code, parsed.message)
+    })
   }
 
-  /** Destroy all sockets (shutdown/tests). Pending prompts settle as unknown. */
+  /** Destroy all sockets (shutdown/tests). Pending prompts settle as unknown; in-flight probes abort. */
   close(): void {
+    this.closed = true
     for (const conn of [...this.connections.values()]) this.destroyConnection(conn)
     this.connections.clear()
     this.probing.clear()
@@ -613,35 +679,64 @@ export class BridgeClient {
 
   // -- probe / verify -------------------------------------------------------
 
-  private ensureVerified(sessionFile: string): Promise<ProbeResult> {
-    const inFlight = this.probing.get(sessionFile)
-    if (inFlight) return inFlight
-    const run = this.doProbe(sessionFile).finally(() => {
-      if (this.probing.get(sessionFile) === run) this.probing.delete(sessionFile)
-    })
-    this.probing.set(sessionFile, run)
+  private ensureVerified(
+    sessionFile: string,
+    opts: { mutation?: boolean; pathHash?: string } = {},
+  ): Promise<ProbeResult> {
+    const startedAt = Date.now()
+    const run = (async (): Promise<ProbeResult> => {
+      let pathHash = opts.pathHash
+      if (!pathHash) {
+        try {
+          pathHash = await raceDeadline(canonicalTranscriptPathHash(sessionFile), this.probeDeadlineMs)
+        } catch {
+          return { sessionFile, pathHash: '', state: 'unverified', reason: 'probe deadline exceeded during path canonicalization' }
+        }
+      }
+      for (;;) {
+        const inFlight = this.probing.get(pathHash)
+        if (!inFlight) break
+        // A mutation must never settle for an advisory (TTL-cached) probe:
+        // wait for it to finish, then run a mutation-grade probe.
+        if (!opts.mutation || this.mutationProbing.has(pathHash)) return inFlight
+        await inFlight.catch(() => undefined)
+      }
+      const probeRun = this.doProbe(sessionFile, pathHash, startedAt, opts.mutation === true).finally(() => {
+        if (this.probing.get(pathHash!) === probeRun) this.probing.delete(pathHash!)
+        if (opts.mutation) this.mutationProbing.delete(pathHash!)
+      })
+      this.probing.set(pathHash, probeRun)
+      if (opts.mutation) this.mutationProbing.add(pathHash)
+      return probeRun
+    })()
     return run
   }
 
-  private async doProbe(sessionFile: string): Promise<ProbeResult> {
-    const startedAt = Date.now()
-    const pathHash = await canonicalTranscriptPathHash(sessionFile)
+  private async doProbe(sessionFile: string, pathHash: string, startedAt: number, mutation: boolean): Promise<ProbeResult> {
     const base: Pick<ProbeResult, 'sessionFile' | 'pathHash'> = { sessionFile, pathHash }
     const discoveryPath = join(this.bridgeDir, `${pathHash}.json`)
+    const remainingMs = () => this.probeDeadlineMs - (Date.now() - startedAt)
+    const closedResult = (): ProbeResult => ({ ...base, state: 'unverified', reason: 'client closed' })
+    if (this.closed) return closedResult()
 
     let raw: string
     let discoveryIdentity: string
     try {
-      const [content, st] = await Promise.all([
-        readFile(discoveryPath, 'utf8'),
-        stat(discoveryPath),
-      ])
+      const [content, st] = await raceDeadline(
+        Promise.all([readFile(discoveryPath, 'utf8'), stat(discoveryPath)]),
+        remainingMs(),
+      )
       raw = content
       discoveryIdentity = `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`
-    } catch {
+    } catch (err) {
       this.invalidateConnection(pathHash)
-      return { ...base, state: 'absent', reason: 'no discovery file' }
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return { ...base, state: 'absent', reason: 'no discovery file' }
+      }
+      return { ...base, state: 'unverified', reason: 'discovery unreadable or probe deadline exceeded' }
     }
+    if (this.closed) return closedResult()
 
     let adv: Advertisement
     try {
@@ -693,21 +788,20 @@ export class BridgeClient {
       ...(attachmentStoreDir ? { attachmentStoreDir } : {}),
     }
 
-    // Fast path: live connection whose discovery identity + generation still
-    // match and whose verified TTL has not lapsed. Any drift (rotate rewrites
-    // the file; PID changes rewrite it too) falls through to a full reprobe.
+    // Advisory fast path (polling probes only): live connection whose
+    // discovery identity + generation still match and whose verified TTL has
+    // not lapsed. Mutations never take this path — they revalidate the live
+    // process identity below (spec B0: TTL + revalidate tại mutation).
     const existing = this.connections.get(pathHash)
-    if (
+    const existingUsable =
       existing && !existing.dead && !existing.socket.destroyed &&
       existing.generation === generation &&
       existing.discoveryIdentity === discoveryIdentity &&
-      existing.pid === pid &&
-      this.now() < existing.expiresAt
-    ) {
+      existing.pid === pid
+    if (!mutation && existingUsable && existing && this.now() < existing.expiresAt) {
       return { ...base, state: 'verified-owner', binding: { ...existing.binding }, ...partial }
     }
 
-    const remainingMs = () => this.probeDeadlineMs - (Date.now() - startedAt)
     if (remainingMs() <= 0) {
       this.invalidateConnection(pathHash)
       return { ...base, state: 'unverified', reason: 'probe deadline exceeded before identity check', ...partial }
@@ -725,20 +819,32 @@ export class BridgeClient {
       this.invalidateConnection(pathHash)
       return { ...base, state: 'unverified', reason: 'pid start identity mismatch (dead or PID reuse)', ...partial }
     }
+    if (this.closed) return closedResult()
+
+    // Mutation revalidation: the existing socket may be reused only when the
+    // freshly proven live identity also proves the identity this connection
+    // was verified under (PID reuse with an untouched discovery file fails
+    // here even inside the advisory TTL).
+    if (mutation && existingUsable && existing && processIdentitiesMatch(liveIdentity, existing.startIdentity)) {
+      existing.verifiedAt = this.now()
+      existing.expiresAt = this.now() + this.verifiedTtlMs
+      return { ...base, state: 'verified-owner', binding: { ...existing.binding }, ...partial }
+    }
 
     // Token file must match the advertised fingerprint (stale/race guard).
     let token: string
     try {
-      token = (await readFile(join(this.bridgeDir, `${pathHash}.token`), 'utf8')).trim()
+      token = (await raceDeadline(readFile(join(this.bridgeDir, `${pathHash}.token`), 'utf8'), remainingMs())).trim()
     } catch {
       this.invalidateConnection(pathHash)
-      return { ...base, state: 'unverified', reason: 'token file unreadable', ...partial }
+      return { ...base, state: 'unverified', reason: 'token file unreadable or probe deadline exceeded', ...partial }
     }
     if (!token || createHash('sha256').update(token, 'utf8').digest('hex').slice(0, 32) !== tokenFingerprint) {
       this.invalidateConnection(pathHash)
       return { ...base, state: 'unverified', reason: 'token fingerprint mismatch', ...partial }
     }
 
+    if (this.closed) return closedResult()
     if (remainingMs() <= 0) {
       this.invalidateConnection(pathHash)
       return { ...base, state: 'unverified', reason: 'probe deadline exceeded before connect', ...partial }
@@ -778,10 +884,19 @@ export class BridgeClient {
       const leaseId = status.leaseId
       const ownerEpoch = status.ownerEpoch
       const statusSessionId = status.sessionId
+      // Authority fields must corroborate the advertisement: this bridge must
+      // actually own this session (writable), for this transcript, this pid.
+      const authorityOk =
+        status.isOwner === true &&
+        status.ownerKind === 'tui' &&
+        status.pathHash === pathHash &&
+        (status.pid === undefined || status.pid === pid) &&
+        (status.generation === undefined || status.generation === generation) &&
+        statusSessionId === sessionId
       if (
+        !authorityOk ||
         typeof leaseId !== 'string' || leaseId.length === 0 ||
-        typeof ownerEpoch !== 'number' || !Number.isInteger(ownerEpoch) ||
-        statusSessionId !== sessionId
+        typeof ownerEpoch !== 'number' || !Number.isInteger(ownerEpoch)
       ) {
         throw new Error('owner.status binding incomplete/mismatched')
       }
@@ -806,6 +921,7 @@ export class BridgeClient {
   // -- connection bookkeeping ----------------------------------------------
 
   private createConnection(pathHash: string): LiveConnection {
+    if (this.closed) throw new Error('client closed')
     const previous = this.connections.get(pathHash)
     if (previous) this.destroyConnection(previous)
     const socket = new Socket()
@@ -866,6 +982,9 @@ export class BridgeClient {
     if (parsed.type !== 'response' || typeof parsed.id !== 'string') return
     const pending = conn.pending.get(parsed.id)
     if (!pending) return
+    // Method must match the pending request: a frame for another method
+    // proves nothing about this request and must not settle it.
+    if (parsed.method !== pending.expectedMethod) return
     conn.pending.delete(parsed.id)
     clearTimeout(pending.timer)
     if (!pending.settled) {
@@ -917,15 +1036,14 @@ export class BridgeClient {
   ): Promise<BridgeResponseFrame> {
     const id = String(payload.id ?? '')
     return new Promise<BridgeResponseFrame>((resolve, reject) => {
-      if (conn.dead || conn.socket.destroyed) {
-        onLost()
-        reject(internal
-          ? new Error('connection dead')
-          : new BridgeClientError('unknown_state', 'bridge connection lost before send'))
+      if (conn.dead || conn.socket.destroyed || !conn.socket.writable) {
+        // Nothing was written: callers may retry this request id safely.
+        reject(internal ? new Error('connection dead') : new BridgeRequestNotSentError())
         return
       }
       const entry: PendingWireRequest = {
         id,
+        expectedMethod: String(payload.type ?? ''),
         settled: false,
         resolve,
         reject,
@@ -943,7 +1061,18 @@ export class BridgeClient {
       entry.timer.unref?.()
       conn.pending.set(id, entry)
       try {
-        conn.socket.write(`${JSON.stringify(payload)}\n`)
+        conn.socket.write(`${JSON.stringify(payload)}\n`, (err) => {
+          // Write callback error: bytes may already have been handed off, so
+          // the outcome is unknown (never a safe retry), unless already settled.
+          if (!err || entry.settled) return
+          entry.settled = true
+          clearTimeout(entry.timer)
+          conn.pending.delete(id)
+          onLost()
+          reject(internal
+            ? new Error('connection dead')
+            : new BridgeClientError('unknown_state', 'bridge connection lost during send; outcome unknown'))
+        })
       } catch {
         clearTimeout(entry.timer)
         conn.pending.delete(id)
@@ -980,13 +1109,34 @@ export class BridgeClient {
   private makeRoomForNewEntry(): void {
     this.pruneDedupe()
     if (this.dedupe.size < this.maxEntries) return
-    // Evict oldest non-pinned entries; in-flight entries are pinned to settle.
-    for (const [key, entry] of this.dedupe) {
-      if (this.dedupe.size < this.maxEntries) break
-      if (entry.state !== 'in-flight') this.dedupe.delete(key)
+    // Retention-safe eviction (spec B3): `unknown` entries are NEVER evicted
+    // before their retention expires — a resend could duplicate a committed
+    // prompt. Definitive states (admitted/failed) are evictable oldest-first;
+    // the bridge-side dedupe cache still protects those ids. In-flight entries
+    // are pinned to settle. Full of pinned+unknown ⇒ fail closed.
+    for (const state of ['admitted', 'failed'] as const) {
+      for (const [key, entry] of this.dedupe) {
+        if (this.dedupe.size < this.maxEntries) break
+        if (entry.state === state) this.dedupe.delete(key)
+      }
+      if (this.dedupe.size < this.maxEntries) return
     }
-    if (this.dedupe.size >= this.maxEntries) {
-      throw new BridgeClientError('rate_limited', 'bridge client dedupe cache is full of in-flight requests')
+    throw new BridgeClientError('rate_limited', 'bridge client dedupe cache is full (in-flight/unknown entries retained)')
+  }
+
+  /** Serialize wire sends per session (pathHash): one prompt/abort in flight per connection. */
+  private async withWireSlot<T>(pathHash: string, fn: () => Promise<T>): Promise<T> {
+    const prior = this.wireSlots.get(pathHash) ?? Promise.resolve()
+    let release: () => void = () => {}
+    const mine = new Promise<void>((resolve) => { release = resolve })
+    const chained = prior.then(() => mine)
+    this.wireSlots.set(pathHash, chained)
+    await prior.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.wireSlots.get(pathHash) === chained) this.wireSlots.delete(pathHash)
     }
   }
 }
@@ -1018,12 +1168,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function bridgeError(frame: BridgeResponseFrame): { code: string; message: string } {
-  if (isRecord(frame.error) && typeof frame.error.code === 'string') {
+/** Admission states that prove the bridge committed the turn (spec A1). `pending` and anything else prove nothing. */
+const ADMITTED_STATES = new Set(['scheduled', 'steered', 'followUp-queued', 'handled'])
+
+/** Internal: request provably never reached the socket (connection already dead before write). */
+class BridgeRequestNotSentError extends Error {
+  constructor() {
+    super('bridge request not sent')
+    this.name = 'BridgeRequestNotSentError'
+  }
+}
+
+/** Parse a definitive bridge error; `null` means the frame proves nothing (treat as unknown). */
+function parseBridgeError(frame: BridgeResponseFrame): { code: string; message: string } | null {
+  if (isRecord(frame.error) && typeof frame.error.code === 'string' && frame.error.code.length > 0) {
     return {
       code: frame.error.code,
       message: typeof frame.error.message === 'string' && frame.error.message ? frame.error.message : frame.error.code,
     }
   }
-  return { code: 'owner_unavailable', message: 'owner bridge request failed' }
+  return null
 }

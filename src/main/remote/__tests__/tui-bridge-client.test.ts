@@ -60,6 +60,13 @@ class FakeBridge {
   neverAckPrompt = false
   abortDelayMs = 0
   abortError: string | null = null
+  // review-fix knobs: status authority + malformed frames
+  pathHashValue = ''
+  statusIsOwner = true
+  statusPathHashOverride: string | undefined
+  malformedSuccess = false
+  errorWithoutCode = false
+  wrongMethod = false
 
   connections = 0
   authAttempts: string[] = []
@@ -121,8 +128,8 @@ class FakeBridge {
       writerState: 'idle',
       pid: this.pid,
       sessionId: this.sessionId,
-      pathHash: 'x',
-      isOwner: true,
+      pathHash: this.statusPathHashOverride ?? this.pathHashValue,
+      isOwner: this.statusIsOwner,
       idleForHandoff: false,
       pendingWork: {},
       uiPendingCount: 0,
@@ -175,15 +182,23 @@ class FakeBridge {
                 const once = this.promptErrorOnce
                 if (once) this.promptErrorOnce = null
                 const code = once ?? this.promptError
+                const method = this.wrongMethod ? 'owner.status' : 'owner.prompt'
                 if (code) {
-                  this.write(socket, { type: 'response', id: parsed.id, method: 'owner.prompt', success: false, error: { code, message: code } })
-                } else if (this.malformedAck) {
-                  this.write(socket, { type: 'response', id: parsed.id, method: 'owner.prompt', success: true, data: {} })
+                  this.write(socket, {
+                    type: 'response', id: parsed.id, method, success: false,
+                    error: this.errorWithoutCode ? { message: code } : { code, message: code },
+                  })
+                } else if (this.malformedAck || this.malformedSuccess) {
+                  this.write(socket, {
+                    type: 'response', id: parsed.id, method,
+                    success: this.malformedSuccess ? 'yes' : true,
+                    data: {},
+                  })
                 } else {
                   this.write(socket, {
                     type: 'response',
                     id: parsed.id,
-                    method: 'owner.prompt',
+                    method,
                     success: true,
                     data: {
                       admissionState: this.promptAdmissionState,
@@ -276,6 +291,7 @@ beforeEach(async () => {
   await writeFile(sessionFile, '{"type":"session"}\n', 'utf8')
   pathHash = await canonicalTranscriptPathHash(sessionFile)
   bridge = new FakeBridge()
+  bridge.pathHashValue = pathHash
   await bridge.start()
   identities.clear()
   identities.set(bridge.pid, bridge.pidStartIdentity)
@@ -336,13 +352,14 @@ describe('pure helpers', () => {
     expect(processIdentitiesMatch('linux-v1:b:2', 'linux-v1:b:1')).toBe(false)
   })
 
-  it('prompt fingerprint is stable and image-order independent', () => {
+  it('prompt fingerprint preserves image order', () => {
     const a = { mode: 'prompt' as const, text: 'hi', images: [
       { path: '/b.png', sha256: 'b', mime: 'image/png', size: 2 },
       { path: '/a.png', sha256: 'a', mime: 'image/png', size: 1 },
     ] }
     const b = { mode: 'prompt' as const, text: 'hi', images: [a.images[1], a.images[0]] }
-    expect(computePromptFingerprint(a)).toBe(computePromptFingerprint(b))
+    expect(computePromptFingerprint(a)).toBe(computePromptFingerprint(a))
+    expect(computePromptFingerprint(a)).not.toBe(computePromptFingerprint(b))
     expect(computePromptFingerprint({ ...a, text: 'other' })).not.toBe(computePromptFingerprint(a))
   })
 })
@@ -416,20 +433,24 @@ describe('probe states', () => {
     client.close()
   })
 
-  it('PID reuse: identity change after TTL expiry re-probes and is never trusted stale', async () => {
+  it('PID reuse: advisory probe may serve TTL cache, but mutation always revalidates live identity', async () => {
     await writeDiscovery()
     const client = makeClient()
     expect((await client.probe(sessionFile)).state).toBe('verified-owner')
     const callsAfterFirst = identityCalls
     // Same pid number, new process: live identity differs from advertisement.
     identities.set(bridge.pid, '2026-01-08T02:30:00.123456Z')
-    // Still within TTL + untouched discovery: cached trust window.
+    // Advisory poll inside TTL: cached answer, no provider call (spec B0 TTL).
     expect((await client.probe(sessionFile)).state).toBe('verified-owner')
     expect(identityCalls).toBe(callsAfterFirst)
-    clockNow += 31_000
-    const result = await client.probe(sessionFile)
-    expect(result.state).toBe('unverified')
+    // Mutation inside TTL: revalidate → mismatch → refuse, nothing sent.
+    const err = await client.prompt(promptReq()).catch((e: unknown) => e)
+    expect(codeOf(err)).toBe('owner_unavailable')
+    expect(err).toMatchObject({ probeState: 'unverified' })
     expect(identityCalls).toBeGreaterThan(callsAfterFirst)
+    expect(bridge.prompts).toHaveLength(0)
+    // The stale connection was evicted: advisory probe now reprobes → unverified.
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
     client.close()
   })
 
@@ -708,14 +729,180 @@ describe('reconnect / resync', () => {
     bridge.neverAckPrompt = true
     const client = makeClient({ maxEntries: 2, ackDeadlineMs: 5000 })
     const p1 = client.prompt(promptReq({ requestId: 'pin-1' }))
+    await waitFor(() => bridge.prompts.length === 1)
+    // Serialized behind pin-1 on the wire slot, but already pinned in dedupe.
     const p2 = client.prompt(promptReq({ requestId: 'pin-2' }))
-    p1.catch(() => {})
-    p2.catch(() => {})
-    await waitFor(() => bridge.prompts.length === 2)
+    const p1Expect = expect(p1).rejects.toMatchObject({ code: 'unknown_state' })
+    const p2Expect = expect(p2).rejects.toMatchObject({ code: 'owner_unavailable' })
+    await settle(80)
     await expect(client.prompt(promptReq({ requestId: 'pin-3' }))).rejects.toMatchObject({ code: 'rate_limited' })
+    expect(bridge.prompts).toHaveLength(1)
+    client.close()
+    await p1Expect
+    await p2Expect
+  })
+})
+
+describe('review regressions', () => {
+  it('unknown entries are never evicted under cache pressure (no replay path)', async () => {
+    await writeDiscovery()
+    const client = makeClient({ maxEntries: 2, ackDeadlineMs: 300 })
+    bridge.promptDelayMs = 1500
+    await expect(client.prompt(promptReq({ requestId: 'u-1', text: 'u-text' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    bridge.promptDelayMs = 0
+    await client.prompt(promptReq({ requestId: 'a-1', text: 'a-text' }))
+    // Cache full: [unknown u-1, admitted a-1]. New prompt evicts admitted, not unknown.
+    await client.prompt(promptReq({ requestId: 'a-2', text: 'b-text' }))
+    await expect(client.prompt(promptReq({ requestId: 'u-1', text: 'u-text' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts.filter((p) => p.text === 'u-text')).toHaveLength(1)
+    client.close()
+  })
+
+  it('admitted entries are evictable under pressure (bridge dedupe still protects the id)', async () => {
+    await writeDiscovery()
+    const client = makeClient({ maxEntries: 2 })
+    await client.prompt(promptReq({ requestId: 'e-1' }))
+    await client.prompt(promptReq({ requestId: 'e-2' }))
+    await client.prompt(promptReq({ requestId: 'e-3' }))
+    expect(bridge.prompts).toHaveLength(3)
+    // e-1 was evicted (oldest admitted): a resend goes to the wire, where the
+    // real bridge dedupe would answer from its own admitted cache.
+    await expect(client.prompt(promptReq({ requestId: 'e-1' }))).resolves.toMatchObject({ kind: 'admitted' })
+    expect(bridge.prompts).toHaveLength(4)
+    client.close()
+  })
+
+  it('two caller namespaces sharing a requestId serialize on the wire without cross-talk', async () => {
+    await writeDiscovery()
+    bridge.promptDelayMs = 150
+    const client = makeClient({ ackDeadlineMs: 2000 })
+    const pA = client.prompt(promptReq({ requestId: 'shared', callerNamespace: 'rpc' }))
+    const pB = client.prompt(promptReq({ requestId: 'shared', callerNamespace: 'ipc' }))
+    await expect(pA).resolves.toMatchObject({ kind: 'admitted' })
+    await expect(pB).resolves.toMatchObject({ kind: 'admitted' })
+    expect(bridge.prompts).toHaveLength(2)
+    expect(bridge.authAttempts).toHaveLength(1)
+    client.close()
+  })
+
+  it('prompt and abort sharing an id serialize; responses are not swapped', async () => {
+    await writeDiscovery()
+    bridge.promptDelayMs = 200
+    const client = makeClient({ ackDeadlineMs: 2000 })
+    const p = client.prompt(promptReq({ requestId: 'x' }))
+    const a = client.abort({ sessionFile, requestId: 'x' })
+    await expect(p).resolves.toMatchObject({ kind: 'admitted', admissionState: 'scheduled' })
+    await expect(a).resolves.toEqual({ accepted: true })
+    expect(bridge.prompts).toHaveLength(1)
+    expect(bridge.aborts).toHaveLength(1)
+    expect(bridge.aborts[0].id).toBe('x')
+    client.close()
+  })
+
+  it('bridge admissionState pending/bogus is unverifiable → unknown_state, never admitted', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    bridge.promptAdmissionState = 'pending'
+    await expect(client.prompt(promptReq({ requestId: 'pend-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    bridge.promptAdmissionState = 'bogus-state'
+    await expect(client.prompt(promptReq({ requestId: 'bogus-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    await expect(client.prompt(promptReq({ requestId: 'pend-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
     expect(bridge.prompts).toHaveLength(2)
     client.close()
-    await expect(p1).rejects.toMatchObject({ code: 'unknown_state' })
-    await expect(p2).rejects.toMatchObject({ code: 'unknown_state' })
+  })
+
+  it('aborted_before_start is its own terminal outcome, cached like admitted', async () => {
+    await writeDiscovery()
+    bridge.promptAdmissionState = 'aborted_before_start'
+    const client = makeClient()
+    await expect(client.prompt(promptReq({ requestId: 'abs-1' })))
+      .resolves.toEqual({ kind: 'aborted-before-start', requestId: 'abs-1' })
+    await expect(client.prompt(promptReq({ requestId: 'abs-1' })))
+      .resolves.toEqual({ kind: 'aborted-before-start', requestId: 'abs-1' })
+    expect(bridge.prompts).toHaveLength(1)
+    client.close()
+  })
+
+  it('malformed success flag and code-less error are unknown_state, not definitive', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    bridge.malformedSuccess = true
+    await expect(client.prompt(promptReq({ requestId: 'mf-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    bridge.malformedSuccess = false
+    bridge.promptError = 'busy'
+    bridge.errorWithoutCode = true
+    await expect(client.prompt(promptReq({ requestId: 'mf-2' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    await expect(client.prompt(promptReq({ requestId: 'mf-2' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts).toHaveLength(2)
+    client.close()
+  })
+
+  it('response with wrong method does not settle the pending request (deadline → unknown)', async () => {
+    await writeDiscovery()
+    bridge.wrongMethod = true
+    const client = makeClient({ ackDeadlineMs: 300 })
+    await expect(client.prompt(promptReq({ requestId: 'wm-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts).toHaveLength(1)
+    client.close()
+  })
+
+  it('status authority fields must corroborate ownership (isOwner/pathHash)', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    bridge.statusIsOwner = false
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
+    bridge.statusIsOwner = true
+    bridge.statusPathHashOverride = 'wrong-hash'
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
+    bridge.statusPathHashOverride = undefined
+    expect((await client.probe(sessionFile)).state).toBe('verified-owner')
+    client.close()
+  })
+
+  it('discovery path being a directory is unverified, not absent', async () => {
+    const client = makeClient()
+    await mkdir(join(bridgeDir, `${pathHash}.json`))
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
+    client.close()
+  })
+
+  it('not_owner is definitive for that request and forces resync on the next call', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    bridge.promptErrorOnce = 'not_owner'
+    await expect(client.prompt(promptReq({ requestId: 'no-1' })))
+      .rejects.toMatchObject({ code: 'not_owner' })
+    const authsBefore = bridge.authAttempts.length
+    await expect(client.prompt(promptReq({ requestId: 'no-2' })))
+      .resolves.toMatchObject({ kind: 'admitted' })
+    expect(bridge.authAttempts.length).toBe(authsBefore + 1)
+    client.close()
+  })
+
+  it('close() during probe aborts it: no socket created afterwards, prompt refuses', async () => {
+    await writeDiscovery()
+    let releaseIdentity: ((v: string | null) => void) | undefined
+    const blockingProvider: ProcessIdentityProvider = {
+      getStartIdentity: () => new Promise<string | null>((resolve) => { releaseIdentity = resolve }),
+    }
+    const client = makeClient({ identityProvider: blockingProvider, probeDeadlineMs: 5000 })
+    const probingPromise = client.probe(sessionFile)
+    await settle(80)
+    client.close()
+    releaseIdentity?.(bridge.pidStartIdentity)
+    const result = await probingPromise
+    expect(result.state).toBe('unverified')
+    expect(bridge.connections).toBe(0)
+    await expect(client.prompt(promptReq())).rejects.toMatchObject({ code: 'owner_unavailable' })
+    expect(bridge.prompts).toHaveLength(0)
   })
 })
