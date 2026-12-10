@@ -145,12 +145,20 @@ describe('desktop IPC abort routing', () => {
     expect(mocks.abort).toHaveBeenCalledWith(SESSION)
   })
 
-  it('no worker bound (real worker shape wasRunning:false) → truthful aborted:false with reason, never a fake stop', async () => {
+  it('nothing running (idle worker or no slot, real shape wasRunning:false) → truthful not_running, never a fake stop', async () => {
     mocks.tryAbort.mockResolvedValue({ routed: false })
     mocks.abort.mockResolvedValue({ wasRunning: false, stopped: true })
     const handler = mocks.handlers.get('ipc:prompt.abort')!
     const result = await handler({ sessionFile: SESSION })
-    expect(result).toEqual({ aborted: false, ignored: true, reason: 'no_worker' })
+    expect(result).toEqual({ aborted: false, reason: 'not_running' })
+  })
+
+  it('stop registered but not stopped → not_stopped', async () => {
+    mocks.tryAbort.mockResolvedValue({ routed: false })
+    mocks.abort.mockResolvedValue({ wasRunning: true, stopped: false })
+    const handler = mocks.handlers.get('ipc:prompt.abort')!
+    const result = await handler({ sessionFile: SESSION })
+    expect(result).toEqual({ aborted: false, ignored: true, reason: 'not_stopped' })
   })
 
   it('worker abort throws → aborted:false reason abort_failed (honest failure, not mislabeled no_worker)', async () => {

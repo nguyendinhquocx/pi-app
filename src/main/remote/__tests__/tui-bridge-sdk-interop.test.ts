@@ -145,6 +145,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 30_000): Promise<vo
 const describeSdk = hasRealSdk ? describe : describe.skip
 
 describeSdk('SDK interop: BridgeClient vs real OwnerBridgeServer child (linked dist)', () => {
+  // Generous hook budget: child startup + DACL publish (icacls) can exceed the 10s default under load.
   beforeAll(async () => {
     tmpDir = await mkdtemp(join(tmpdir(), 'lix-sdk-interop-'))
     agentDir = join(tmpDir, 'agent')
@@ -193,7 +194,7 @@ describeSdk('SDK interop: BridgeClient vs real OwnerBridgeServer child (linked d
       probeDeadlineMs: 25_000,
       ackDeadlineMs: 10_000,
     })
-  })
+  }, 120_000)
 
   beforeEach(() => {
     submitCalls.length = 0
@@ -211,7 +212,7 @@ describeSdk('SDK interop: BridgeClient vs real OwnerBridgeServer child (linked d
     }
     child = undefined
     if (tmpDir) await rm(tmpDir, { recursive: true, force: true })
-  })
+  }, 120_000)
 
   it('SDK pathHash agrees with the host canonical hash; advertisement carries v2 fields + provable pidStartIdentity', async () => {
     const pathHash = await canonicalTranscriptPathHash(sessionFile)

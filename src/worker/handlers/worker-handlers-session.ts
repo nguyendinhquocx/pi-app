@@ -1,7 +1,5 @@
 import { refreshAgentContext } from '../session-context-refresh.js'
-import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { foreignLiveLeaseExists } from '@shared/foreign-lease'
 import { sessionTreePreview, type PiSessionMessage } from '@shared/worker-message'
 import { buildTimelinePageFromSessionFile, sessionTimelineError } from '@shared/session-jsonl-timeline'
 import { projectTimelineItems } from '@shared/timeline-projection'
@@ -255,78 +253,16 @@ export async function handleLoadsession(msg: WorkerIncomingMessage, reply: Worke
 
 
 /**
- * Liveness of a lease holder with SDK death-proof semantics: only a proven-dead
- * process (not found, or start identity mismatch/reboot) counts as dead;
- * anything unprovable counts as alive (fail closed).
+ * Worker-side lease fence inputs via the loaded SDK (canonical hash + agent
+ * dir); the sync check itself lives in @shared/foreign-lease so main and
+ * worker fence identically. Missing helpers fail closed (refuse).
  */
-function leaseHolderAlive(pid: number, startUtc: string): boolean {
-  if (startUtc === 'UNKNOWN') return true
-  if (process.platform === 'win32') {
-    try {
-      const query =
-        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; ` +
-        `if ($null -eq $p) { '__PI_PROCESS_NOT_FOUND__' } else { $p.CreationDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'") }`
-      const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 30_000,
-      })
-      if (run.status !== 0 || run.error) return true
-      const line = String(run.stdout).split(/\r?\n/).find((c) => c.trim() !== '')?.trim()
-      if (!line || line === '__PI_PROCESS_NOT_FOUND__') return false
-      return line === startUtc
-    } catch {
-      return true
-    }
-  }
-  if (process.platform === 'linux') {
-    const match = startUtc.match(/^linux-v1:([^:]+):(\d+)$/)
-    if (!match) return true
-    try {
-      const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
-      if (bootId !== match[1]) return false
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
-      const ticks = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19]
-      return ticks === match[2]
-    } catch (e) {
-      return (e as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT'
-    }
-  }
-  return true
-}
-
-/**
- * True when another live process holds an open lease for this transcript.
- * Synchronous on purpose: the caller runs it in the same JS turn as the
- * append it fences (SessionManager writes bypass the open-lease). Unprovable
- * ownership (missing SDK helpers, unreadable records) fails closed.
- */
-function foreignLiveLeaseExists(file: string): boolean {
-  try {
-    const sdkAny = st.sdk as unknown as Record<string, unknown> | undefined
-    const canonical = sdkAny?.canonicalTranscriptIdentity as ((p: string) => { pathHash: string }) | undefined
-    const getAgentDir = sdkAny?.getAgentDir as (() => string) | undefined
-    if (!canonical || !getAgentDir) return true
-    const { pathHash } = canonical(file)
-    const leasesDir = join(getAgentDir(), 'session-open-leases', 'leases')
-    if (!existsSync(leasesDir)) return false
-    for (const name of readdirSync(leasesDir)) {
-      if (!name.endsWith('.json')) continue
-      let record: { path_hash?: unknown; lease_state?: unknown; pid?: unknown; process_start_utc?: unknown }
-      try {
-        record = JSON.parse(readFileSync(join(leasesDir, name), 'utf8')) as typeof record
-      } catch {
-        return true
-      }
-      if (record?.path_hash !== pathHash || record?.lease_state !== 'open') continue
-      const pid = Number(record.pid)
-      if (!Number.isInteger(pid) || pid === process.pid) continue
-      if (leaseHolderAlive(pid, String(record.process_start_utc ?? 'UNKNOWN'))) return true
-    }
-    return false
-  } catch {
-    return true
-  }
+function foreignLiveLeaseExistsForFile(file: string): boolean {
+  const sdkAny = st.sdk as unknown as Record<string, unknown> | undefined
+  const canonical = sdkAny?.canonicalTranscriptIdentity as ((p: string) => { pathHash: string }) | undefined
+  const getAgentDir = sdkAny?.getAgentDir as (() => string) | undefined
+  if (!canonical || !getAgentDir) return true
+  return foreignLiveLeaseExists({ pathHash: canonical(file).pathHash, agentDir: getAgentDir() })
 }
 
 export async function handleSessionrenamefile(msg: WorkerIncomingMessage, reply: WorkerReply): Promise<void> {
@@ -343,7 +279,7 @@ export async function handleSessionrenamefile(msg: WorkerIncomingMessage, reply:
             const sm = st.sdk!.SessionManager.open(file, undefined, st.currentCwd)
             // Point-of-mutation fence (T4): refuse while a foreign live lease owns this
             // transcript — checked synchronously in the same turn as the append below.
-            if (foreignLiveLeaseExists(file)) {
+            if (foreignLiveLeaseExistsForFile(file)) {
               reply({ type: 'sessionRenameFile-done', ok: false, error: 'not_supported: session is owned by another live writer' })
               return
             }

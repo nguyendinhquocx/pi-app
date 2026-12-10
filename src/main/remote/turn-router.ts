@@ -130,7 +130,7 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   avif: 'image/avif',
   heic: 'image/heic',
   heix: 'image/heic',
-  heif: 'image/heic',
+  heif: 'image/heif',
   tif: 'image/tiff',
   tiff: 'image/tiff',
 }
@@ -183,9 +183,9 @@ export interface ImageReferences {
  * silently forwarding it text-only would lose the image without a trace.
  */
 export function extractImageReferences(text: string): ImageReferences {
-  const found: Array<{ candidate: string; index: number; explicit: boolean }> = []
+  const found: Array<{ candidate: string; index: number; explicit: boolean; spanEnd?: number }> = []
   for (const match of text.matchAll(/@"([^"]+)"/g)) {
-    found.push({ candidate: match[1], index: match.index, explicit: true })
+    found.push({ candidate: match[1], index: match.index, explicit: true, spanEnd: match.index + match[0].length })
   }
   // Bare clipboard paths may contain spaces (userData under "John Smith"). Anchor on each
   // `pi-clipboard-….<ext>` occurrence in the quote-masked text, then extend left to the last
@@ -208,7 +208,7 @@ export function extractImageReferences(text: string): ImageReferences {
     if (start === undefined) continue
     const candidate = text.slice(start, extEnd)
     if (candidate.includes('"') || candidate.includes('\n')) continue
-    found.push({ candidate, index: start, explicit: false })
+    found.push({ candidate, index: start, explicit: false, spanEnd: extEnd })
   }
   for (const match of text.matchAll(/\S+/g)) {
     const token = match[0]
@@ -219,14 +219,19 @@ export function extractImageReferences(text: string): ImageReferences {
   const explicitRelative: string[] = []
   const seenAbsolute = new Set<string>()
   const seenRelative = new Set<string>()
-  for (const { candidate: raw, explicit } of found) {
+  const acceptedSpans: Array<{ start: number; end: number; path: string }> = []
+  for (const { candidate: raw, explicit, index, spanEnd } of found) {
     const candidate = cleanCandidate(raw)
     if (!candidate || !isImagePath(candidate)) continue
     if (isAbsoluteHostPath(candidate)) {
-      // Suppress fragments of an already-collected spaced path ("Smith\\pi-clipboard-x.png").
-      if (seenAbsolute.has(candidate) || absolute.some((existing) => existing.includes(candidate))) continue
+      // Suppress token fragments that fall inside an already-accepted quoted/spaced span
+      // ("Smith\\pi-clipboard-x.png") — by position, not substring, so a legitimately
+      // nested path elsewhere in the text ("/tmp/nested/tmp/a.png /tmp/a.png") survives.
+      const covered = acceptedSpans.some((span) => index >= span.start && index < span.end && candidate !== span.path)
+      if (seenAbsolute.has(candidate) || covered) continue
       seenAbsolute.add(candidate)
       absolute.push(candidate)
+      if (spanEnd !== undefined) acceptedSpans.push({ start: index, end: spanEnd, path: candidate })
     } else if (explicit && !seenRelative.has(candidate)) {
       seenRelative.add(candidate)
       explicitRelative.push(candidate)
@@ -259,7 +264,9 @@ export function sniffImageMime(bytes: Uint8Array): string | undefined {
       brands.push(ascii(off, off + 4))
     }
     if (brands.some((b) => b === 'avif' || b === 'avis')) return 'image/avif'
-    if (brands.some((b) => b === 'heic' || b === 'heix' || b === 'heif' || b === 'mif1' || b === 'mif2' || b === 'msf1')) return 'image/heic'
+    if (brands.some((b) => b === 'heic' || b === 'heix' || b === 'hevc' || b === 'heim' || b === 'heis' || b === 'hevm' || b === 'hevx' || b === 'hevs')) return 'image/heic'
+    // mif1/mif2/msf1 are generic HEIF brands — they do not prove an HEVC codec.
+    if (brands.some((b) => b === 'mif1' || b === 'mif2' || b === 'msf1')) return 'image/heif'
   }
   return undefined
 }

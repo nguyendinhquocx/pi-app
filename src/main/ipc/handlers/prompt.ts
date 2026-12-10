@@ -188,15 +188,14 @@ export function registerPromptHandlers(): void {
     }
     try {
       const r = await workerManager.abort(sessionFile)
-      // Truthful: the worker abort resolves {wasRunning:false} when no slot is bound —
-      // that is "nothing stopped", not a successful abort.
-      if (!r?.wasRunning) {
-        return { aborted: false, ignored: true, reason: 'no_worker' }
-      }
-      if (r.stopped !== true) {
-        return { aborted: false, ignored: true, reason: 'not_stopped' }
-      }
-      return { aborted: true }
+      // Truthful classification (worker result semantics: wasRunning = a turn was active,
+      // NOT worker-exists; stopped:false = a stop is registered/pending or failed):
+      // - running and stopped → aborted:true (legacy shape)
+      // - stop registered but not yet stopped → not_stopped
+      // - nothing was running (idle worker or no slot) → not_running
+      if (r?.wasRunning && r.stopped === true) return { aborted: true }
+      if (r?.stopped === false) return { aborted: false, ignored: true, reason: 'not_stopped' }
+      return { aborted: false, reason: 'not_running' }
     } catch (e) {
       // Genuine worker failure (missing slot resolves wasRunning:false above, never throws):
       // report the failure honestly instead of mislabeling every error as "no worker".

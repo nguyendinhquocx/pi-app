@@ -123,6 +123,17 @@ describe('extractImagePaths', () => {
     expect(sniffImageMime(pngBytes('ok'))).toBe('image/png')
   })
 
+  it('nested substring paths are both kept (span-based fragment suppression)', () => {
+    expect(extractImagePaths('/tmp/nested/tmp/a.png /tmp/a.png')).toEqual(['/tmp/nested/tmp/a.png', '/tmp/a.png'])
+  })
+
+  it('sniffImageMime maps generic HEIF brands to image/heif, not image/heic', async () => {
+    const { sniffImageMime } = await import('../turn-router')
+    const size = Buffer.alloc(4); size.writeUInt32BE(24, 0)
+    const mif1 = Buffer.concat([size, Buffer.from('ftyp'), Buffer.from('mif1'), Buffer.from([0, 0, 0, 0]), Buffer.from('mif1'), Buffer.from('miaf')])
+    expect(sniffImageMime(mif1)).toBe('image/heif')
+  })
+
   it('de-duplicates repeated references keeping first order', () => {
     expect(extractImagePaths('@C:/a.png @C:/a.png @"C:/a.png"')).toEqual(['C:/a.png'])
   })

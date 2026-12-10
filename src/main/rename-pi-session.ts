@@ -3,6 +3,8 @@ import { app } from 'electron'
 import { getActiveSdkModule } from './ipc/sdk-session'
 import { workerManager } from './worker-manager'
 import { getDesktopTurnRouter } from './remote/desktop-turn-router'
+import { resolveActiveAgentDir } from './agent-dir'
+import { foreignLiveLeaseExists } from '@shared/foreign-lease'
 
 /** 与 pi TUI `/name`、session selector rename 一致：追加 JSONL `session_info`。 */
 export async function renamePiSessionOnDisk(
@@ -29,14 +31,23 @@ export async function renamePiSessionOnDisk(
     }
     const r = await workerManager.renameSessionFile(sessionFile, name)
     if (r.ok) return { ok: true }
+    // A worker-side ownership refusal is terminal: never fall through to the direct append,
+    // which would bypass the very fence the worker just enforced.
+    if (r.error?.includes('not_supported')) return { ok: false, error: r.error }
     // Worker 可能未就绪或路径不匹配，回退主进程直接写 JSONL
   }
 
   try {
-    const { SessionManager } = await getActiveSdkModule(app.getPath('userData'))
-    const sm = SessionManager.open(sessionFile, undefined, cwd)
+    const sdkModule = await getActiveSdkModule(app.getPath('userData'))
+    const sm = sdkModule.SessionManager.open(sessionFile, undefined, cwd)
     if (tuiRouter.enabled() && (await tuiRouter.isTuiOwned(sessionFile))) {
       return { ok: false, error: 'not_supported: session is owned by the Li TUI' }
+    }
+    // Sync lease fence in the same turn as the append (covers bridge-unverifiable cases
+    // where a live lease exists but the probe cannot prove it).
+    const pathHash = sdkModule.canonicalTranscriptIdentity(sessionFile).pathHash
+    if (foreignLiveLeaseExists({ pathHash, agentDir: resolveActiveAgentDir() })) {
+      return { ok: false, error: 'not_supported: session is owned by another live writer' }
     }
     sm.appendSessionInfo(name)
     return { ok: true }
