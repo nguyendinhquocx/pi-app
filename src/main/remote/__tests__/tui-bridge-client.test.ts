@@ -51,6 +51,8 @@ class FakeBridge {
 
   authDelayMs = 0
   promptDelayMs = 0
+  /** Per-text ack delay override (cross-namespace late-ack scenarios). */
+  promptDelayByText: Record<string, number> = {}
   promptError: string | null = null
   promptErrorOnce: string | null = null
   promptAdmissionState = 'scheduled'
@@ -178,7 +180,7 @@ class FakeBridge {
             if (this.dropSocketOnPrompt) {
               socket.destroy()
             } else if (!this.neverAckPrompt) {
-              this.later(this.promptDelayMs, () => {
+              this.later(this.promptDelayByText[String(parsed.text ?? '')] ?? this.promptDelayMs, () => {
                 const once = this.promptErrorOnce
                 if (once) this.promptErrorOnce = null
                 const code = once ?? this.promptError
@@ -480,7 +482,7 @@ describe('owner.prompt dedupe state machine', () => {
     expect(bridge.prompts).toHaveLength(1)
     expect(bridge.prompts[0]).toEqual({
       type: 'owner.prompt',
-      id: 'req-1',
+      id: '4:host:req-1',
       mode: 'prompt',
       text: 'hello tui',
       source: 'remote-inject',
@@ -752,25 +754,35 @@ describe('review regressions', () => {
       .rejects.toMatchObject({ code: 'unknown_state' })
     bridge.promptDelayMs = 0
     await client.prompt(promptReq({ requestId: 'a-1', text: 'a-text' }))
-    // Cache full: [unknown u-1, admitted a-1]. New prompt evicts admitted, not unknown.
-    await client.prompt(promptReq({ requestId: 'a-2', text: 'b-text' }))
+    // Cache full of unexpired entries [unknown u-1, admitted a-1]: new work
+    // fails closed rate_limited — nothing is evicted early, so no resend
+    // path reopens for any id.
+    await expect(client.prompt(promptReq({ requestId: 'a-2', text: 'b-text' })))
+      .rejects.toMatchObject({ code: 'rate_limited' })
     await expect(client.prompt(promptReq({ requestId: 'u-1', text: 'u-text' })))
       .rejects.toMatchObject({ code: 'unknown_state' })
     expect(bridge.prompts.filter((p) => p.text === 'u-text')).toHaveLength(1)
+    expect(bridge.prompts.filter((p) => p.text === 'b-text')).toHaveLength(0)
     client.close()
   })
 
-  it('admitted entries are evictable under pressure (bridge dedupe still protects the id)', async () => {
+  it('admitted entries are NOT evicted before retention; expiry frees space', async () => {
     await writeDiscovery()
-    const client = makeClient({ maxEntries: 2 })
+    const client = makeClient({ maxEntries: 2, admittedRetentionMs: 50 })
     await client.prompt(promptReq({ requestId: 'e-1' }))
     await client.prompt(promptReq({ requestId: 'e-2' }))
-    await client.prompt(promptReq({ requestId: 'e-3' }))
+    // Full of unexpired admitted entries: fail closed, no early eviction.
+    await expect(client.prompt(promptReq({ requestId: 'e-3' })))
+      .rejects.toMatchObject({ code: 'rate_limited' })
+    expect(bridge.prompts).toHaveLength(2)
+    // Duplicate of a retained admitted id still answers from cache.
+    await expect(client.prompt(promptReq({ requestId: 'e-1' })))
+      .resolves.toMatchObject({ kind: 'admitted' })
+    expect(bridge.prompts).toHaveLength(2)
+    clockNow += 100 // past admitted retention (50ms): prune frees the slots
+    await expect(client.prompt(promptReq({ requestId: 'e-3' })))
+      .resolves.toMatchObject({ kind: 'admitted' })
     expect(bridge.prompts).toHaveLength(3)
-    // e-1 was evicted (oldest admitted): a resend goes to the wire, where the
-    // real bridge dedupe would answer from its own admitted cache.
-    await expect(client.prompt(promptReq({ requestId: 'e-1' }))).resolves.toMatchObject({ kind: 'admitted' })
-    expect(bridge.prompts).toHaveLength(4)
     client.close()
   })
 
@@ -787,17 +799,21 @@ describe('review regressions', () => {
     client.close()
   })
 
-  it('prompt and abort sharing an id serialize; responses are not swapped', async () => {
+  it('abort runs on its own lane: not blocked behind a prompt awaiting ack', async () => {
     await writeDiscovery()
-    bridge.promptDelayMs = 200
+    bridge.promptDelayMs = 400
     const client = makeClient({ ackDeadlineMs: 2000 })
-    const p = client.prompt(promptReq({ requestId: 'x' }))
-    const a = client.abort({ sessionFile, requestId: 'x' })
-    await expect(p).resolves.toMatchObject({ kind: 'admitted', admissionState: 'scheduled' })
-    await expect(a).resolves.toEqual({ accepted: true })
+    const order: string[] = []
+    const p = client.prompt(promptReq({ requestId: 'x' })).then(() => { order.push('prompt') })
+    const a = client.abort({ sessionFile, requestId: 'x' }).then(() => { order.push('abort') })
+    await Promise.all([p, a])
+    // Abort reached the bridge and settled BEFORE the slow prompt ack.
+    expect(order).toEqual(['abort', 'prompt'])
     expect(bridge.prompts).toHaveLength(1)
     expect(bridge.aborts).toHaveLength(1)
-    expect(bridge.aborts[0].id).toBe('x')
+    // Distinct, collision-free wire ids per lane/namespace.
+    expect(bridge.prompts[0].id).toBe('4:host:x')
+    expect(bridge.aborts[0].id).toBe('abort:x')
     client.close()
   })
 
@@ -904,5 +920,67 @@ describe('review regressions', () => {
     expect(bridge.connections).toBe(0)
     await expect(client.prompt(promptReq())).rejects.toMatchObject({ code: 'owner_unavailable' })
     expect(bridge.prompts).toHaveLength(0)
+  })
+})
+
+describe('post-handoff review fixes', () => {
+  it('ENOTDIR discovery path is unverified, not absent', async () => {
+    const fileAsDir = join(tmpDir, 'not-a-dir')
+    await writeFile(fileAsDir, 'x', 'utf8')
+    const client = makeClient({ bridgeDir: fileAsDir })
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
+    client.close()
+  })
+
+  it('protocol newer than supported or malformed is unverified, not unsupported', async () => {
+    await writeDiscovery({ protocolVersion: 3 })
+    const client = makeClient()
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
+    await writeDiscovery({ protocolVersion: 'two' })
+    expect((await client.probe(sessionFile)).state).toBe('unverified')
+    client.close()
+  })
+
+  it('bridge error code unknown_state pins the entry as unknown (never resendable)', async () => {
+    await writeDiscovery()
+    const client = makeClient({ failedRetentionMs: 40 })
+    bridge.promptError = 'unknown_state'
+    await expect(client.prompt(promptReq({ requestId: 'uc-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts).toHaveLength(1)
+    clockNow += 1000 // past failed retention: a definitive-failed entry would be pruned and resent
+    await expect(client.prompt(promptReq({ requestId: 'uc-1' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    expect(bridge.prompts).toHaveLength(1)
+    client.close()
+  })
+
+  it('late ack from namespace A cannot settle namespace B sharing a requestId', async () => {
+    await writeDiscovery()
+    bridge.promptDelayByText = { 'A-text': 2000, 'B-text': 1200 }
+    const client = makeClient({ ackDeadlineMs: 1500 })
+    await expect(client.prompt(promptReq({ requestId: 'shared', callerNamespace: 'rpc', text: 'A-text' })))
+      .rejects.toMatchObject({ code: 'unknown_state' })
+    // A timed out at ~1500ms; its late ack lands at ~2000ms while B (sent
+    // right after, own ack at ~2700ms) is still pending on the same socket.
+    const outcomeB = await client.prompt(promptReq({ requestId: 'shared', callerNamespace: 'ipc', text: 'B-text' }))
+    expect(outcomeB).toMatchObject({ kind: 'admitted', requestId: 'shared' })
+    expect(bridge.prompts.map((p) => p.id)).toEqual(['3:rpc:shared', '3:ipc:shared'])
+    expect(bridge.prompts.map((p) => p.text)).toEqual(['A-text', 'B-text'])
+    client.close()
+  }, 15000)
+
+  it('one absolute probe budget spans slow canonicalization + probe (no restart)', async () => {
+    await writeDiscovery()
+    bridge.authDelayMs = 800
+    const client = makeClient({
+      probeDeadlineMs: 1000,
+      canonicalizePathHash: async (p) => { await settle(700); return canonicalTranscriptPathHash(p) },
+    })
+    const started = Date.now()
+    await expect(client.prompt(promptReq())).rejects.toMatchObject({ code: 'owner_unavailable' })
+    expect(Date.now() - started).toBeLessThan(1400)
+    expect(bridge.prompts).toHaveLength(0)
+    client.close()
   })
 })
