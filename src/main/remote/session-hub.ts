@@ -130,8 +130,11 @@ export function uiPreview(req: UiRequest): string {
 // authority for actually sending a prompt into a TUI-owned session.
 //
 // `bridgeState: 'verified-owner'` here means the discovery advertisement is well-formed v2
-// AND the live lease corroborates it (same pid, `owner_kind: 'tui'`, process alive) —
-// corroboration, not a bridge auth handshake.
+// AND the live lease corroborates it strictly: same pid, `owner_kind: 'tui'`, process alive,
+// BOTH records carry a real start identity and they agree, and no conflicting/malformed lease
+// records exist. Residual window: PID reuse where both stale records still agree with each
+// other (a dead TUI's files, the pid since reused) — closing it needs a live-process identity
+// probe (async CIM per poll); the Turn Router's verified probe stays the send authority.
 
 type BridgeSignal = {
   state: 'absent' | 'unsupported' | 'present' | 'unverified'
@@ -212,18 +215,29 @@ function readBridgeSignal(agentDir: string, pathHash: string): BridgeSignal {
   return { state: 'present', pid, alive: pidAlive(pid as number), generation, protocolVersion: 2, startIdentity: adv.pidStartIdentity as string }
 }
 
-/** Scan the lease registry for open leases naming this transcript. Unreadable files fail closed (hint `unknown`), never guess. */
-function readLeaseSignal(agentDir: string, pathHash: string): LeaseSignal {
-  const out: LeaseSignal = { unreadable: false, conflict: false }
+type LeaseLite = { pid: number; kind?: LeaseSignal['kind']; ownerEpoch?: number; startUtc?: string }
+/** One lease-registry scan, indexed by transcript path hash. `unreadable` fails closed
+ *  globally: any unparseable lease file poisons every hint to `unknown` rather than guess. */
+type LeaseSnapshot = {
+  byHash: Map<string, { records: LeaseLite[]; malformed: boolean }>
+  unreadable: boolean
+}
+
+const LEASE_SNAPSHOT_MAX_FILES = 512
+
+/** Scan the lease registry ONCE (indexed by path hash). Watcher bulk paths share one scan
+ *  per tick instead of re-scanning per session (O(N×L) sync I/O on the main thread). */
+function buildLeaseSnapshot(agentDir: string): LeaseSnapshot {
+  const snap: LeaseSnapshot = { byHash: new Map(), unreadable: false }
   let names: string[]
   try {
     names = readdirSync(join(agentDir, 'session-open-leases', 'leases'))
   } catch (err) {
     // A missing registry is simply "no leases"; any other failure is unprovable.
-    if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') out.unreadable = true
-    return out
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') snap.unreadable = true
+    return snap
   }
-  const matches: Array<{ pid: number; kind?: LeaseSignal['kind']; ownerEpoch?: number; startUtc?: string }> = []
+  if (names.length > LEASE_SNAPSHOT_MAX_FILES) return { byHash: snap.byHash, unreadable: true }
   for (const name of names) {
     if (!name.endsWith('.json')) continue
     let rec: Record<string, unknown>
@@ -232,22 +246,42 @@ function readLeaseSignal(agentDir: string, pathHash: string): LeaseSignal {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
       rec = parsed as Record<string, unknown>
     } catch {
-      out.unreadable = true
+      snap.unreadable = true
       continue
     }
-    if (rec.path_hash !== pathHash) continue
+    const hash = typeof rec.path_hash === 'string' ? rec.path_hash : undefined
+    if (!hash) {
+      // A lease record without its transcript binding cannot be attributed — fail closed.
+      snap.unreadable = true
+      continue
+    }
+    const bucket = snap.byHash.get(hash) ?? { records: [] as LeaseLite[], malformed: false }
+    snap.byHash.set(hash, bucket)
+    // SDK lease_state carries only "open" (release deletes the file): anything else on a
+    // record naming this transcript is malformed/foreign — never silently ignored.
+    if (rec.lease_state !== 'open') {
+      bucket.malformed = true
+      continue
+    }
     const pid = validPid(rec.pid)
     if (!pid) {
-      out.unreadable = true
+      bucket.malformed = true
       continue
     }
-    if (rec.lease_state !== 'open') continue
     const kind = rec.owner_kind === 'tui' || rec.owner_kind === 'lix-worker' || rec.owner_kind === 'protocol-test' ? rec.owner_kind : undefined
     const ownerEpoch = typeof rec.owner_epoch === 'number' && Number.isInteger(rec.owner_epoch) && rec.owner_epoch >= 1 ? rec.owner_epoch : undefined
     // 'UNKNOWN' is the SDK's unprovable placeholder — absence of identity, not an identity.
     const startUtc = typeof rec.process_start_utc === 'string' && rec.process_start_utc.length > 0 && rec.process_start_utc !== 'UNKNOWN' ? rec.process_start_utc : undefined
-    matches.push({ pid, kind, ownerEpoch, startUtc })
+    bucket.records.push({ pid, kind, ownerEpoch, startUtc })
   }
+  return snap
+}
+
+function leaseSignalFromSnapshot(snap: LeaseSnapshot, pathHash: string): LeaseSignal {
+  const out: LeaseSignal = { unreadable: snap.unreadable, conflict: false }
+  const bucket = snap.byHash.get(pathHash)
+  if (bucket?.malformed) out.unreadable = true
+  const matches = bucket?.records ?? []
   if (!matches.length) return out
   if (new Set(matches.map((m) => m.pid)).size > 1) out.conflict = true
   const chosen = matches.reduce((a, b) => ((b.ownerEpoch ?? 0) > (a.ownerEpoch ?? 0) ? b : a))
@@ -263,33 +297,48 @@ function readLeaseSignal(agentDir: string, pathHash: string): LeaseSignal {
 type ResolvedOwner = { info: Omit<WriterOwnerInfo, 'epoch'>; signal: string }
 
 /** Combine bridge + lease signals into the wire answer (minus hub epoch). Conflicting signals resolve to `unknown`, never a guess. */
-function resolveWriterOwner(agentDir: string, sessionFile: string): ResolvedOwner {
+function resolveWriterOwner(
+  agentDir: string,
+  sessionFile: string,
+  getLeaseSignal: (pathHash: string) => LeaseSignal,
+): ResolvedOwner {
   const pathHash = canonicalTranscriptPathHashSync(sessionFile)
-  // Torn-read guard: another process can flip discovery/lease between the two reads.
-  // Re-read the bridge signal after the lease; if it moved, the pair was torn — retry once
-  // with the fresh bridge signal instead of combining halves of two different owners.
+  // Torn-read guard (bounded): another process can flip discovery or lease between reads.
+  // Accept the pair only when BOTH signals read identically twice in a row; after 3 unstable
+  // attempts fail closed to `unknown` instead of combining halves of two different owners.
   let bridge = readBridgeSignal(agentDir, pathHash)
-  let lease = readLeaseSignal(agentDir, pathHash)
-  const bridgeAgain = readBridgeSignal(agentDir, pathHash)
-  if (JSON.stringify(bridgeAgain) !== JSON.stringify(bridge)) {
+  let lease = getLeaseSignal(pathHash)
+  let stable = false
+  for (let attempt = 0; attempt < 3 && !stable; attempt++) {
+    const bridgeAgain = readBridgeSignal(agentDir, pathHash)
+    const leaseAgain = getLeaseSignal(pathHash)
+    stable = JSON.stringify(bridgeAgain) === JSON.stringify(bridge) && JSON.stringify(leaseAgain) === JSON.stringify(lease)
     bridge = bridgeAgain
-    lease = readLeaseSignal(agentDir, pathHash)
+    lease = leaseAgain
+  }
+  if (!stable) {
+    return {
+      info: { kind: 'unknown', bridgeState: bridge.state },
+      signal: JSON.stringify(['unstable', bridge, lease]),
+    }
   }
   const signal = JSON.stringify([bridge, lease])
-  // Identity corroboration: same pid is not enough (PID reuse) — when both stored
-  // start identities exist they must agree (both are SDK-normalized process-start
-  // strings). A mismatch means the pid was reused: never verified, never guessed.
-  const identityMismatch =
-    bridge.startIdentity !== undefined && lease.startUtc !== undefined && bridge.startIdentity !== lease.startUtc
+  // Identity corroboration is strict: BOTH records must carry a real start identity and they
+  // must agree (both are SDK-normalized process-start strings). One-sided or 'UNKNOWN'
+  // identity proves nothing; a disagreement means the pid was reused — never verified.
+  const identityAgreed = bridge.startIdentity !== undefined && lease.startUtc !== undefined && bridge.startIdentity === lease.startUtc
+  const identityMismatch = bridge.startIdentity !== undefined && lease.startUtc !== undefined && bridge.startIdentity !== lease.startUtc
   const corroborated =
-    bridge.state === 'present' && lease.kind === 'tui' && lease.pid !== undefined && lease.pid === bridge.pid && lease.alive === true && !identityMismatch
+    bridge.state === 'present' && lease.kind === 'tui' && lease.pid !== undefined && lease.pid === bridge.pid && lease.alive === true && identityAgreed && !lease.conflict && !lease.unreadable
   const bridgeState: WriterOwnerInfo['bridgeState'] = corroborated ? 'verified-owner' : bridge.state
   const leaseUsable = lease.pid !== undefined && lease.alive === true && !lease.conflict && lease.kind !== undefined
   let kind: WriterOwnerInfo['kind']
   let pid: number | undefined
   let ownerEpoch: number | undefined
-  const bridgeLive = bridge.state !== 'absent' && bridge.alive === true
-  if (lease.conflict || lease.kindInvalid || identityMismatch || (lease.unreadable && !corroborated)) {
+  // A malformed (unverified) advertisement never proves a TUI writer by itself; v1
+  // (unsupported) still counts as a live bridge advertisement for the display hint.
+  const bridgeLive = (bridge.state === 'present' || bridge.state === 'unsupported') && bridge.alive === true && bridge.pid !== undefined
+  if (lease.conflict || lease.kindInvalid || lease.unreadable || identityMismatch) {
     kind = 'unknown'
   } else if (bridgeLive && leaseUsable && lease.kind === 'lix-worker' && lease.pid !== bridge.pid) {
     // A live worker lease under a live bridge advertising a different pid: mid-flip or
@@ -298,7 +347,8 @@ function resolveWriterOwner(agentDir: string, sessionFile: string): ResolvedOwne
   } else if (bridgeLive) {
     kind = 'tui'
     pid = bridge.pid
-    ownerEpoch = leaseUsable && lease.kind === 'tui' ? lease.ownerEpoch : undefined
+    // Epoch only from the lease of the SAME process the bridge advertises.
+    ownerEpoch = leaseUsable && lease.kind === 'tui' && lease.pid === bridge.pid ? lease.ownerEpoch : undefined
   } else if (bridge.state === 'unverified' && !leaseUsable) {
     kind = 'unknown'
   } else if (leaseUsable) {
@@ -341,6 +391,8 @@ export class SessionHub {
   private rowsRefreshTimer: ReturnType<typeof setInterval> | null = null
   /** Last resolved writer-owner per session key + the signal fingerprint it was resolved from. */
   private readonly owners = new Map<string, ResolvedOwner>()
+  /** Lease-registry snapshot shared by watcher bulk refreshes (one scan per tick). */
+  private leaseSnap: LeaseSnapshot | null = null
   /** Monotonic hub ownership epoch; bumps when a re-resolution changes the served answer. */
   private ownerEpochCounter = 0
   private agentDirCache: string | undefined
@@ -380,15 +432,20 @@ export class SessionHub {
   }
 
   /**
-   * Current writer-owner answer for one session, epoch-consistent by construction: the
-   * signals are re-read synchronously on every call and compared with the cached
-   * fingerprint, so a flip the watcher (or a lease write) already landed can never be
-   * served stale from cache. A changed answer bumps the hub ownership epoch and dirties
-   * the session list so list subscribers re-poll within the same watcher cycle.
+   * Current writer-owner answer for one session, epoch-consistent by construction: plain
+   * reads rebuild the signals synchronously on every call; watcher bulk paths pass
+   * `shared: true` to reuse ONE lease-registry scan per tick (invalidated at tick start).
+   * The resolved fingerprint is compared with the cached one, so a flip the watcher (or a
+   * lease write) already landed can never be served stale from cache. A changed answer
+   * bumps the hub ownership epoch and dirties the session list so list subscribers re-poll
+   * within the same watcher cycle.
    */
-  writerOwnerFor(sessionFile: string, opts?: { notifyOnFirst?: boolean }): WriterOwnerInfo {
+  writerOwnerFor(sessionFile: string, opts?: { notifyOnFirst?: boolean; shared?: boolean }): WriterOwnerInfo {
     const key = normalizeSessionFileKey(sessionFile)
-    const resolved = resolveWriterOwner(this.agentDir(), sessionFile)
+    const agentDir = this.agentDir()
+    const getLeaseSignal = (pathHash: string) =>
+      leaseSignalFromSnapshot(opts?.shared ? (this.leaseSnap ??= buildLeaseSnapshot(agentDir)) : (this.leaseSnap = buildLeaseSnapshot(agentDir)), pathHash)
+    const resolved = resolveWriterOwner(agentDir, sessionFile, getLeaseSignal)
     const prev = this.owners.get(key)
     if (prev && prev.signal === resolved.signal) return { ...prev.info, epoch: this.ownerEpochCounter }
     this.owners.set(key, resolved)
@@ -412,6 +469,7 @@ export class SessionHub {
   onBridgeDiscoveryChange(appeared: string[], vanished: string[]): void {
     const hashes = new Set([...appeared, ...vanished])
     if (!hashes.size) return
+    this.leaseSnap = null // one fresh registry scan shared by every affected session below
     const files = new Map<string, string>()
     for (const e of this.entries.values()) files.set(e.key, e.sessionFile)
     for (const r of this.rows.values()) if (r.sessionFile) files.set(normalizeSessionFileKey(r.sessionFile), r.sessionFile)
@@ -422,7 +480,7 @@ export class SessionHub {
       } catch {
         continue
       }
-      if (hashes.has(hash)) this.writerOwnerFor(file, { notifyOnFirst: true })
+      if (hashes.has(hash)) this.writerOwnerFor(file, { notifyOnFirst: true, shared: true })
     }
   }
 
@@ -888,8 +946,9 @@ export class SessionHub {
     // appear/vanish) are invisible to the watcher dir-signal. Re-resolving the sessions
     // whose owner was actually polled before keeps those flips inside the watcher cycle
     // (epoch bump + list notify); sessions never polled resolve fresh on first read anyway.
+    this.leaseSnap = null // one fresh registry scan shared by the whole tick
     for (const entry of this.entries.values()) {
-      if (this.owners.has(entry.key)) this.writerOwnerFor(entry.sessionFile)
+      if (this.owners.has(entry.key)) this.writerOwnerFor(entry.sessionFile, { shared: true })
     }
     for (const entry of this.entries.values()) {
       // externalRunning entries re-derive too: an `open()` seed (slot probe) may have just

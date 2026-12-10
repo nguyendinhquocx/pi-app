@@ -127,7 +127,7 @@ describe('writerOwnerFor signal resolution', () => {
   })
 
   it('discovery v2 + corroborating tui lease → kind tui, bridgeState verified-owner, no secret material', async () => {
-    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5 }))
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
     await writeDiscovery(discoveryV2())
     await writeFile(join(bridgeDir, `${pathHash}.token`), 'super-secret-token', 'utf8')
     const info = hub.writerOwnerFor(sessionFile)
@@ -192,6 +192,43 @@ describe('writerOwnerFor signal resolution', () => {
     await writeDiscovery(discoveryV2())
     expect(hub.writerOwnerFor(sessionFile).bridgeState).toBe('verified-owner')
   })
+
+  it('UNKNOWN lease identity never corroborates → bridgeState present, not verified-owner', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5 })) // process_start_utc: 'UNKNOWN'
+    await writeDiscovery(discoveryV2())
+    const info = hub.writerOwnerFor(sessionFile)
+    expect(info).toMatchObject({ kind: 'tui', bridgeState: 'present', ownerEpoch: 5 })
+  })
+
+  it('malformed v2 discovery (missing sessionId) + live pid → kind unknown, never tui-from-bridge', async () => {
+    await writeDiscovery(discoveryV2({ sessionId: undefined }))
+    const info = hub.writerOwnerFor(sessionFile)
+    expect(info).toMatchObject({ kind: 'unknown', bridgeState: 'unverified' })
+    expect(info.pid).toBeUndefined()
+  })
+
+  it('corroborating pair + conflicting second lease → kind unknown, never verified-owner', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await mkdir(leasesDir, { recursive: true })
+    await writeFile(join(leasesDir, 'lease-2.json'), JSON.stringify(leaseRecord({ lease_id: 'lease-2', owner_kind: 'tui', owner_epoch: 9, pid: DEAD_PID })), 'utf8')
+    await writeDiscovery(discoveryV2())
+    const info = hub.writerOwnerFor(sessionFile)
+    expect(info).toMatchObject({ kind: 'unknown', bridgeState: 'present' })
+  })
+
+  it('corroborating pair + garbage lease file → kind unknown, never verified-owner (fail-closed registry)', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await mkdir(leasesDir, { recursive: true })
+    await writeFile(join(leasesDir, 'garbage.json'), '{broken', 'utf8')
+    await writeDiscovery(discoveryV2())
+    const info = hub.writerOwnerFor(sessionFile)
+    expect(info).toMatchObject({ kind: 'unknown', bridgeState: 'present' })
+  })
+
+  it('non-open lease_state on a matching record → kind unknown (malformed, never ignored)', async () => {
+    await writeLease(leaseRecord({ lease_state: 'bogus' }))
+    expect(hub.writerOwnerFor(sessionFile).kind).toBe('unknown')
+  })
 })
 
 describe('epoch consistency', () => {
@@ -223,7 +260,7 @@ describe('epoch consistency', () => {
     await watcher.tick() // seeds the discovery baseline (empty)
 
     // TUI takes over: bridge discovery appears + lease flips to tui.
-    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6 }))
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
     await writeDiscovery(discoveryV2())
     await watcher.tick()
 

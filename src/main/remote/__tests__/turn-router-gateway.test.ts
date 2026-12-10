@@ -358,7 +358,7 @@ describe('session.writerOwners (T5)', () => {
     await mkdir(leases, { recursive: true })
     await writeFile(join(leases, 'lease-1.json'), JSON.stringify({
       lease_id: 'lease-1', session_id: bridge.sessionId, path_hash: pathHash, runtime: 'desktop', build_hash: 'b',
-      opened_at: '2026-12-10T00:00:00.000000Z', pid: bridge.pid, process_start_utc: 'UNKNOWN',
+      opened_at: '2026-12-10T00:00:00.000000Z', pid: bridge.pid, process_start_utc: bridge.pidStartIdentity,
       lease_state: 'open', owner_kind: 'tui', owner_epoch: ownerEpoch, writer_state: 'idle',
     }), 'utf8')
   }
