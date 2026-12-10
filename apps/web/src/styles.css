@@ -252,7 +252,7 @@ video.qr-preview {
 
 .workbench-topbar { display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--bg-base); min-height: 56px; flex: none; border: 0; }
 .topbar-spacer { flex: 1 1 auto; min-width: 0; }
-.mobile-session-toggle, .rail-toggle, .inspector-toggle { width: 44px; min-width: 44px; height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--text-secondary); }
+.mobile-session-toggle, .rail-toggle, .inspector-toggle, .topbar-compose { width: 44px; min-width: 44px; height: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--text-secondary); }
 .mobile-session-toggle { display: inline-flex; }
 .rail-toggle { display: none; }
 .inspector-toggle { display: inline-flex; }
@@ -300,6 +300,7 @@ video.qr-preview {
 .rail-sep, .inspector-sep { align-self: stretch; }
 @media (min-width: 769px) {
   .mobile-session-toggle { display: none; }
+  .topbar-compose.rail-open { display: none; }
   .rail-toggle, .inspector-toggle { display: inline-flex; }
   .workbench-main.rail-open { grid-template-columns: minmax(240px, min(var(--rail-w, 280px), 50vw, calc(100% - 368px))) minmax(360px, 1fr); }
   .workbench-main.rail-closed { grid-template-columns: minmax(0, 1fr); }
@@ -490,6 +491,8 @@ button.tool-head:hover { background: transparent; }
 .mode-menu > button { text-transform: none; }
 .attach-btn { width: 44px; min-width: 44px; justify-content: center; padding: 0; }
 .composer .send-btn, .composer .danger { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border-radius: 9px; }
+.composer .send-btn { width: 44px; min-width: 44px; height: 44px; padding: 0; border-radius: 50%; }
+.composer .send-btn:hover:not(:disabled) { background: var(--bg-active); color: var(--text-primary); }
 .composer-context-cue { font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); }
 .composer-context-cue { font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); }
 .composer .danger { border-color: transparent; color: var(--text-primary); }
@@ -510,6 +513,8 @@ button.tool-head:hover { background: transparent; }
 .mode-popover, .thinking-popover { display: flex; flex-direction: column; min-width: 150px; }
 .mode-popover button, .thinking-popover button, .context-menu button { min-height: 44px; border: 0; background: transparent; text-align: left; padding: 0 12px; color: var(--text-primary); }
 .model-option[aria-selected='true'], .mode-popover button[aria-checked='true'], .thinking-popover button[aria-checked='true'] { background: var(--bg-active); }
+.mode-popover button[aria-checked='true'], .thinking-popover button[aria-checked='true'] { background: none; font-weight: 700; }
+.mode-popover button:hover, .thinking-popover button:hover { background: none; }
 .model-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow-y: auto; }
 .model-option { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: none; text-align: left; padding: 6px 8px; border-radius: 6px; font-size: 12px; }
 .model-popover .model-option[aria-selected='true'] { background: none; font-weight: 700; }
@@ -675,10 +680,11 @@ button.tool-head:hover { background: transparent; }
 
 @media (max-width: 768px) {
   .composer { padding: 9px 10px max(10px, env(safe-area-inset-bottom)); }
-  .composer-footer { align-items: flex-start; }
-  .composer-controls, .composer-actions { width: 100%; }
-  .composer-controls { justify-content: space-between; }
-  .composer-actions { justify-content: flex-end; margin-left: 0; }
+  .composer-footer { flex-wrap: nowrap; }
+  .composer-controls, .composer-actions { width: auto; flex-wrap: nowrap; }
+  .composer-controls { justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
+  .composer-controls::-webkit-scrollbar { display: none; }
+  .composer-actions { margin-left: auto; flex: none; }
   .turn-user { max-width: min(94%, 620px); }
 }
 @media (max-width: 480px) {

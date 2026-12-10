@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { ProjectInfo, SessionSummary } from '@shared/remote'
-import { Ellipsis, Plus } from 'lucide-react'
+import { Ellipsis, SquarePen } from 'lucide-react'
 import { useWorkbench } from './workbench-store'
 
 /**
@@ -91,7 +91,7 @@ export function SessionRail({
           aria-label="Tìm phiên hoặc tin nhắn đầu tiên"
         />
         <button className="new-session" aria-label="Tạo phiên mới" onClick={() => void run(() => actions.onCreate(firstProjectId))} title="Tạo phiên mới">
-          <Plus size={18} aria-hidden="true" />
+          <SquarePen size={18} aria-hidden="true" />
         </button>
       </div>
       {notice && (

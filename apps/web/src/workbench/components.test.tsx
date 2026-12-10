@@ -264,12 +264,12 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     expect(onSetThinking).toHaveBeenCalledWith('high')
   })
 
-  it('mode menu supports Escape and returns focus to its trigger', () => {
-    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={baseActions} />)
-    const trigger = screen.getByRole('button', { name: /Chế độ gửi: Gửi/ })
+  it('mode menu supports Escape and returns focus to its trigger (visible only while running)', () => {
+    render(<Composer sessionKey={sessionKey} running={true} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={baseActions} />)
+    const trigger = screen.getByRole('button', { name: /Chế độ gửi: Steer/ })
     trigger.focus()
     fireEvent.click(trigger)
-    const currentMode = screen.getByRole('menuitemradio', { name: /Gửi/ })
+    const currentMode = screen.getByRole('menuitemradio', { name: /Steer/ })
     expect(document.activeElement).toBe(currentMode)
 
     fireEvent.keyDown(currentMode, { key: 'Escape' })
@@ -292,6 +292,25 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     textarea.blur()
     fireEvent.keyDown(window, { key: 'c', ctrlKey: true })
     expect(document.activeElement).not.toBe(textarea)
+  })
+
+  it('paste without focus: text lands in the composer, files attach (owner UAT 2026-12-10)', async () => {
+    const onAttach = vi.fn(async () => ({ path: '/tmp/shot.png', name: 'shot.png', size: 3 }))
+    const actions = { ...baseActions, onAttach }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const textarea = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    textarea.blur()
+    expect(document.activeElement).not.toBe(textarea)
+
+    fireEvent.paste(document.body, { clipboardData: { files: [], items: [], getData: () => 'dán nè' } })
+    expect(document.activeElement).toBe(textarea)
+    expect(textarea.value).toBe('dán nè')
+
+    textarea.blur()
+    const img = new File([new Uint8Array([1, 2, 3])], 'shot.png', { type: 'image/png' })
+    fireEvent.paste(document.body, { clipboardData: { files: [img], items: [], getData: () => '' } })
+    await waitFor(() => expect(onAttach).toHaveBeenCalled())
+    expect(textarea.value).toContain('@/tmp/shot.png')
   })
 })
 

@@ -255,7 +255,7 @@ function ModeMenu({ mode, running, onMode }: { mode: 'prompt' | 'steer' | 'follo
               aria-checked={effectiveMode === m}
               onClick={() => { onMode(m); close() }}
             >
-              {MODE_LABEL[m]}{mode === m ? ' ✓' : ''}
+              {MODE_LABEL[m]}
             </button>
           ))}
         </div>
@@ -326,7 +326,7 @@ function ThinkingPicker({ level, levels, onSet, onError }: {
         <div ref={menuRef} className="thinking-popover" role="menu" aria-label="Mức thinking" onKeyDown={onMenuKeyDown}>
           {options.map((option) => (
             <button key={option} type="button" role="menuitemradio" aria-checked={level === option} onClick={() => void pick(option)}>
-              {option}{level === option ? ' ✓' : ''}
+              {option}
             </button>
           ))}
         </div>
@@ -478,7 +478,7 @@ export function Composer({
   }, [actions])
 
   /** Attach several files sequentially (paste/drop): one failure reports but does not stop the rest. */
-  const attachFiles = async (files: File[]): Promise<void> => {
+  const attachFiles = useCallback(async (files: File[]): Promise<void> => {
     if (files.length === 0) return
     setAttaching(true)
     setError(null)
@@ -494,7 +494,7 @@ export function Composer({
     } finally {
       setAttaching(false)
     }
-  }
+  }, [attachFile])
 
   const pickAttachment = async (): Promise<void> => {
     setAttaching(true)
@@ -533,6 +533,41 @@ export function Composer({
     e.preventDefault()
     void attachFiles(files)
   }
+
+  // Paste without focus: typing already routes into the composer (global keydown
+  // above), but Ctrl+V while nothing is focused used to vanish. Capture pastes at
+  // document level — editable surfaces (our textarea, terminal, dialogs, inputs)
+  // keep their native behavior; anywhere else, files attach and text lands in the
+  // composer at the end.
+  useEffect(() => {
+    const onGlobalPaste = (e: ClipboardEvent): void => {
+      const active = document.activeElement as HTMLElement | null
+      if (active) {
+        const tag = active.tagName.toLowerCase()
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || active.isContentEditable) return
+        if (active.closest('.terminal-pane, .xterm, [role="dialog"], .dialog-overlay, .host-dialog')) return
+        if (active.classList.contains('xterm-helper-textarea')) return
+      }
+      if (document.querySelector('[role="dialog"], .dialog-overlay, .host-dialog')) return
+      const el = inputRef.current
+      if (!el) return
+      const files = extractTransferFiles(e.clipboardData)
+      if (files.length > 0) {
+        e.preventDefault()
+        void attachFiles(files)
+        return
+      }
+      const pasted = e.clipboardData?.getData('text') ?? ''
+      if (!pasted) return
+      e.preventDefault()
+      el.focus()
+      const next = el.value + pasted
+      onTextChange(next)
+      requestAnimationFrame(() => el.setSelectionRange(next.length, next.length))
+    }
+    document.addEventListener('paste', onGlobalPaste)
+    return () => document.removeEventListener('paste', onGlobalPaste)
+  }, [attachFiles, onTextChange])
 
   const tokens = context?.tokens ?? 0
   const windowTokens = context?.window ?? 0
@@ -609,7 +644,7 @@ export function Composer({
           <div className="composer-controls">
             <ModelPicker models={models} current={model} sessionKey={sessionKey} onSetModel={onSetModel} onError={setError} />
             <ThinkingPicker level={thinking} levels={thinkingLevels} onSet={onSetThinking} onError={setError} />
-            <ModeMenu mode={mode} running={running} onMode={setMode} />
+            {running && <ModeMenu mode={mode} running={running} onMode={setMode} />}
             <button className="attach-btn" type="button" onClick={() => void pickAttachment()} disabled={attaching} aria-busy={attaching} aria-label="Đính kèm tệp (prompt-only, tối đa 10 MiB)">
               <Paperclip size={16} aria-hidden="true" />{attaching && <span>…</span>}
             </button>
@@ -632,7 +667,7 @@ export function Composer({
                 if (result.wasRunning && !result.stopped) setError('Host chưa xác nhận đã dừng — lượt vẫn có thể đang chạy.')
               }).catch((e) => setError(e.message))}>Abort</button>
             ) : (
-              <button className="primary send-btn" onClick={() => void send()} disabled={!text.trim()}><span>Gửi</span><ArrowUp size={16} aria-hidden="true" /></button>
+              <button className="primary send-btn" onClick={() => void send()} disabled={!text.trim()} aria-label="Gửi" title="Gửi"><ArrowUp size={17} aria-hidden="true" /></button>
             )}
           </div>
         </div>

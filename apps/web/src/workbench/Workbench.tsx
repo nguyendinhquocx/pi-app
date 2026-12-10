@@ -13,7 +13,7 @@ import { Inspector, downloadExport, type InspectorTab } from './Inspector'
 import { ExtensionDialogs } from './ExtensionDialogs'
 import { SettingsPanel, loadSettings, type SettingsData } from './SettingsPanel'
 import type { PreparedAttachment } from '../features/upload'
-import { Menu, Moon, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react'
+import { Menu, Moon, PanelRightClose, PanelRightOpen, SquarePen, Sun } from 'lucide-react'
 
 /**
  * Workbench shell (spec T4 UX contract): host rail → session rail → timeline/composer →
@@ -605,6 +605,19 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         >
           <Menu size={18} aria-hidden="true" />
         </button>
+        <button
+          className={layout.railOpen ? 'topbar-compose rail-open' : 'topbar-compose'}
+          aria-label="Tạo phiên mới"
+          title="Tạo phiên mới"
+          onClick={() => {
+            if (!active) return
+            setMobileSessionListOpen(false)
+            const projectId = slice?.selectedProjectId ?? slice?.projects[0]?.id ?? ''
+            void railActions.onCreate(projectId).catch((e) => useWorkbench.getState().setNotice('error', e instanceof Error ? e.message : String(e)))
+          }}
+        >
+          <SquarePen size={18} aria-hidden="true" />
+        </button>
         <div className="topbar-spacer" />
         <button
           className="inspector-toggle"
@@ -745,6 +758,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   // cannot overwrite it (scoped to this session).
                   modelUserOverrideRef.current = { sk: sessionKey, modelId }
                   setSessionMeta((m) => ({ ...m, model: modelId }))
+                  // Thinking levels and the effective level are per-model (the TUI keeps
+                  // the session level, clamped to what the new model supports): refresh
+                  // from the host so the thinking picker mirrors the TUI after a switch.
+                  try {
+                    const list = await rpc(active.conn, 'model.list', { sessionKey })
+                    setSessionMeta((m) => {
+                      const merged = mergeModelList(m, list, { modelId })
+                      return { ...merged, thinking: list.thinking ?? merged.thinking }
+                    })
+                    setModels(list.models.map((m) => ({ id: m.id, name: m.name ?? m.id, provider: m.provider, group: m.group })))
+                  } catch { /* pick already applied; levels re-sync on the next landing refresh */ }
                 }}
                 onSetThinking={async (level) => {
                   if (!active || !sessionKey) return
