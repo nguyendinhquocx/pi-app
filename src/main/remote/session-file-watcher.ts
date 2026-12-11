@@ -39,11 +39,34 @@ export interface ExternalChangeTarget {
    * (the hub) implement it; the first tick only seeds the baseline and never fires.
    */
   onBridgeDiscoveryChange?(appeared: string[], vanished: string[]): void
+  /**
+   * Fast-path eligibility (spec C/T6): session files the watcher should re-read/re-resolve at
+   * the 1s fast cadence instead of the 5s gate. Optional — absent or empty means baseline
+   * behavior. The TARGET owns policy (feature flag, visibility, writer ownership); the
+   * watcher owns only cadence + bounds. Called once per fast tick; implementations may
+   * resolve ownership fresh here (shared per-tick snapshot) — that resolution is what
+   * makes an ownership flip land inside the fast cadence. The full tick reuses the
+   * latest fast-tick result for its gate decision instead of re-resolving.
+   */
+  fastPathSessionFiles?(): string[]
 }
 
 const POLL_MS = 3000
 /** At most one full re-read + parse per file per 5s, even under continuous writes. */
 const REREAD_GATE_MS = 5000
+/** Fast-path poll cadence (spec C/T6): eligible sessions are statted/re-resolved every 1s. */
+export const FAST_POLL_MS = 1000
+/** Fast-path re-read gate: eligible sessions re-read at 1s spacing instead of the 5s gate. */
+export const FAST_REREAD_GATE_MS = 1000
+/** Fast reconciles per fast tick: bounds fast-path work so a crowd of eligible sessions
+ *  degrades by round-robin instead of starving the normal reconcile budget/tick loop. */
+export const MAX_FAST_PER_TICK = 4
+/** Wall-clock budget for one fast tick: new stats/reconciles stop starting past this
+ *  deadline (one already-running reconcile may still finish within its own timeout —
+ *  the same bound the baseline full tick already lives with). Deferred files keep their
+ *  uncommitted stamp and retry next fast tick. Bounds how long a fast tick can hold the
+ *  shared polling guard in front of a queued full tick. */
+export const FAST_TICK_BUDGET_MS = 2000
 /** Reconciles (full reads) per tick: bounds a large rows seed to a drain over several ticks,
  *  newest sessions first, so a startup flood cannot starve live sessions. */
 const MAX_RECONCILES_PER_TICK = 12
@@ -117,10 +140,22 @@ type FileWatchState = {
   lastRereadAt: number | null
 }
 
+type ChangedFile = { key: string; stamp: string; file: string; target: ExternalChangeTarget; mtimeMs: number }
+
 export class SessionFileWatcher {
   private timer: ReturnType<typeof setInterval> | null = null
+  private fastTimer: ReturnType<typeof setInterval> | null = null
   private readonly states = new Map<string, FileWatchState>()
   private polling = false
+  /** Which tick kind currently holds the polling guard (null when idle). */
+  private pollingKind: 'full' | 'fast' | null = null
+  /** A full tick attempted during a fast tick: runs immediately after it (never dropped). */
+  private pendingFullTick = false
+  /** Eligible keys from the most recent collectFastPathFiles() (fast tick refreshes it every
+   *  ~1s; the full tick reuses it instead of re-resolving/re-scanning in the same cycle). */
+  private fastEligibleKeys = new Set<string>()
+  /** Round-robin cursor into the fast-path file list (see selectFastFiles). */
+  private fastCursor = 0
   /** Bridge discovery basenames (`<pathHash>.json`) seen last tick; null until the first tick seeds it. */
   private bridgeSeen: Set<string> | null = null
 
@@ -133,19 +168,53 @@ export class SessionFileWatcher {
      * created bridge dir is picked up without a watcher restart.
      */
     private readonly bridgeDir: (() => string | null) | null = null,
+    /**
+     * Fast-path enable predicate (spec C/T6 feature flag). Absent = enabled (targets decide
+     * eligibility per tick). When provided and false at start(), the fast timer is never
+     * armed and tickFastPath() is a no-op — flag-off lifecycle stays baseline-identical
+     * (no 1s wakeups). A throwing predicate fails closed to baseline.
+     */
+    private readonly fastEnabled: (() => boolean) | null = null,
   ) {}
 
+  private fastPathEnabled(): boolean {
+    if (!this.fastEnabled) return true
+    try {
+      return this.fastEnabled()
+    } catch {
+      return false
+    }
+  }
+
   start(): void {
-    if (this.timer) return
-    this.timer = setInterval(() => void this.tick(), POLL_MS)
-    // Never keep the process alive just for polling (matters for CLI-ish embedders).
-    this.timer.unref?.()
-    externalWatchTrace('lifecycle', `watcher started (poll=${POLL_MS}ms)`)
+    if (!this.timer) {
+      this.timer = setInterval(() => void this.tick(), POLL_MS)
+      // Never keep the process alive just for polling (matters for CLI-ish embedders).
+      this.timer.unref?.()
+    }
+    // Sync the fast timer with the CURRENT predicate on every start(): arm when enabled,
+    // disarm when disabled/thrown — a re-start after a flag flip must not resurrect (or
+    // keep) 1s wakeups the baseline lifecycle would not have.
+    if (this.fastPathEnabled()) {
+      if (!this.fastTimer) {
+        this.fastTimer = setInterval(() => void this.tickFastPath(), FAST_POLL_MS)
+        this.fastTimer.unref?.()
+      }
+    } else if (this.fastTimer) {
+      clearInterval(this.fastTimer)
+      this.fastTimer = null
+    }
+    externalWatchTrace('lifecycle', `watcher started (poll=${POLL_MS}ms fast=${FAST_POLL_MS}ms)`)
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer)
+    if (this.fastTimer) clearInterval(this.fastTimer)
     this.timer = null
+    this.fastTimer = null
+    this.pendingFullTick = false
+    this.fastEligibleKeys.clear()
+    this.fastCursor = 0
     this.states.clear()
     this.bridgeSeen = null
   }
@@ -156,12 +225,176 @@ export class SessionFileWatcher {
 
   /** One poll cycle; public so tests drive it without waiting for the interval. */
   async tick(): Promise<void> {
-    if (this.polling) return
+    if (this.polling) {
+      // A full tick landing during a FAST tick is queued, not dropped: dropping it would
+      // delay non-fast sessions by a whole 3s poll period behind fast-path work.
+      if (this.pollingKind === 'fast') this.pendingFullTick = true
+      return
+    }
     this.polling = true
+    this.pollingKind = 'full'
     try {
       await this.pollOnce()
     } finally {
       this.polling = false
+      this.pollingKind = null
+    }
+  }
+
+  /**
+   * Fast-path poll cycle (spec C/T6): stat + re-read ONLY the currently eligible sessions
+   * at the 1s cadence (the target's fastPathSessionFiles() already re-resolved their
+   * writer ownership for this tick, so lease/discovery flips land here too). No-op when
+   * nothing is eligible — baseline behavior is then byte-identical. Never runs concurrently
+   * with a full tick (shared `polling` guard): a fast attempt during a full tick is dropped
+   * and retried at the next 1s boundary. Work is bounded by MAX_FAST_PER_TICK reconciles
+   * with round-robin across a larger eligible set, so fast-path sessions cannot starve the
+   * normal budget; non-eligible sessions are not even statted here.
+   */
+  async tickFastPath(): Promise<void> {
+    if (this.polling) return
+    if (!this.fastPathEnabled()) {
+      this.fastEligibleKeys.clear()
+      return
+    }
+    const eligible = this.collectFastPathFiles()
+    if (!eligible.length) return
+    this.polling = true
+    this.pollingKind = 'fast'
+    try {
+      await this.pollFastOnce(eligible)
+    } finally {
+      this.polling = false
+      this.pollingKind = null
+      if (this.pendingFullTick) {
+        this.pendingFullTick = false
+        await this.tick()
+      }
+    }
+  }
+
+  /** Eligible (file, target) pairs, deduped by normalized key (first target wins). One call per tick. */
+  private collectFastPathFiles(): Array<{ key: string; file: string; target: ExternalChangeTarget }> {
+    const out: Array<{ key: string; file: string; target: ExternalChangeTarget }> = []
+    const seen = new Set<string>()
+    for (const target of targets) {
+      let files: string[] | undefined
+      try {
+        files = target.fastPathSessionFiles?.()
+      } catch (error) {
+        externalWatchTrace('fastpath', `fastPathSessionFiles threw: ${String(error).slice(0, 120)}`)
+        continue
+      }
+      for (const file of files ?? []) {
+        const key = normalizeSessionFileKey(file)
+        if (!key || seen.has(key)) continue
+        seen.add(key)
+        out.push({ key, file, target })
+      }
+    }
+    this.fastEligibleKeys = new Set(out.map((f) => f.key))
+    return out
+  }
+
+  /** At most MAX_FAST_PER_TICK files per fast tick; a larger eligible set rotates round-robin.
+   *  Also returns the rotation start so a deadline-deferred file can become next tick's head. */
+  private selectFastFiles<T>(files: T[]): { picked: T[]; start: number } {
+    if (!files.length) return { picked: [], start: 0 }
+    const start = this.fastCursor % files.length
+    const picked = [...files.slice(start), ...files.slice(0, start)].slice(0, MAX_FAST_PER_TICK)
+    this.fastCursor = (start + picked.length) % files.length
+    if (files.length > MAX_FAST_PER_TICK) {
+      externalWatchTrace('fastpath', `${files.length} eligible; fast tick polls ${picked.length}, round-robin cursor=${this.fastCursor}`)
+    }
+    return { picked, start }
+  }
+
+  private async pollFastOnce(eligible: Array<{ key: string; file: string; target: ExternalChangeTarget }>): Promise<void> {
+    const { picked, start } = this.selectFastFiles(eligible)
+    const deadlineAt = this.now() + FAST_TICK_BUDGET_MS
+    const signals: SessionFileChangeSignal[] = []
+    // Interleaved stat -> reconcile per file (not stat-all then reconcile-all): with slow
+    // stats, a two-phase tick could burn the whole budget statting and reconcile nothing,
+    // every tick, forever. Interleaving guarantees early files progress within the budget;
+    // the file where the budget runs out becomes next tick's head via fastCursor, so every
+    // eligible file eventually gets first slot instead of starving behind slow stats.
+    let deferredAt: number | null = null
+    for (let j = 0; j < picked.length; j++) {
+      const { key, file, target } = picked[j] as { key: string; file: string; target: ExternalChangeTarget }
+      if (this.now() > deadlineAt) {
+        deferredAt = j
+        break
+      }
+      const remainingMs = Math.max(1, deadlineAt - this.now())
+      const stamp = await withTimeout(this.stampOf(file), Math.min(STAT_TIMEOUT_MS, remainingMs), () => null)
+      if (!stamp) {
+        externalWatchTrace('stat:' + key, 'stat failed or timed out')
+        continue
+      }
+      const state = this.stateFor(key)
+      if (state.lastRereadStamp === stamp) continue
+      if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < FAST_REREAD_GATE_MS) continue
+      if (this.now() > deadlineAt) {
+        deferredAt = j
+        break
+      }
+      const mtimeMs = Number(stamp.slice(0, stamp.indexOf(':'))) || 0
+      await this.reconcileChanges([{ key, stamp, file, target, mtimeMs }], signals, deadlineAt)
+    }
+    if (deferredAt !== null && eligible.length) {
+      this.fastCursor = (start + deferredAt) % eligible.length
+      externalWatchTrace('fastpath', `tick budget ${FAST_TICK_BUDGET_MS}ms exhausted at file ${deferredAt}; it heads the next fast tick`)
+    }
+    externalWatchTrace('fasttick', `eligible=${eligible.length} polled=${picked.length}`)
+    // Discovery flips still surface to every target here, but bounded by the budget left:
+    // a hung readdir must not hold the guard past the deadline in front of a queued full
+    // tick. Exhausted budget skips discovery this tick (baseline diffing makes the next
+    // poll, fast or full, see the accumulated appear/vanish correctly).
+    const remainingAfter = deadlineAt - this.now()
+    if (remainingAfter > 0) {
+      await this.pollBridgeDiscovery(remainingAfter)
+    } else {
+      externalWatchTrace('fastpath', `tick budget exhausted; discovery poll deferred to next tick`)
+    }
+    for (const signal of signals) this.emit(signal)
+  }
+
+  /** Reconcile the given changed files in order, committing gate/stamp state per outcome.
+   *  With a deadline (fast tick only), no NEW reconcile starts past it — unstarted files
+   *  keep their uncommitted stamp/gate and retry next tick, so a queued full tick waits
+   *  at most one in-flight reconcile beyond the fast budget. */
+  private async reconcileChanges(changes: ChangedFile[], signals: SessionFileChangeSignal[], deadlineAt?: number): Promise<void> {
+    for (let idx = 0; idx < changes.length; idx++) {
+      const { key, stamp, file, target } = changes[idx] as ChangedFile
+      if (deadlineAt !== undefined && this.now() > deadlineAt) {
+        externalWatchTrace('fastpath', `tick budget ${FAST_TICK_BUDGET_MS}ms exhausted; deferring ${changes.length - idx} reconciles to next fast tick`)
+        break
+      }
+      const state = this.stateFor(key)
+      externalWatchTrace('change:' + key, `stamp changed -> ${stamp}`)
+      let result: ExternalChangeResult
+      try {
+        result = await withTimeout(target.onExternalChange(file), RECONCILE_TIMEOUT_MS, () => ({ status: 'deferred' }))
+      } catch (error) {
+        // A throwing target must not kill the poll loop (other sessions still need live sync).
+        externalWatchTrace('ext:' + key, `onExternalChange threw: ${String(error).slice(0, 120)}`)
+        continue
+      }
+      if (result.status === 'deferred') continue // slot arbitration/timeout: no file read, so do not spend/commit the gate
+      // Stat after the read: if the file moved underneath us, drop the signal — the next
+      // cycle re-reads the newer stamp after the gate. Torn-tail failures also consume a gate
+      // interval but deliberately do NOT commit the stamp, so they get retried.
+      const after = await withTimeout(this.stampOf(file), STAT_TIMEOUT_MS, () => null)
+      state.lastRereadAt = this.now()
+      if (after !== stamp) {
+        externalWatchTrace('gate:' + key, 'stamp moved during read; drop signal, retry next tick')
+        continue
+      }
+      if (result.status === 'processed') {
+        state.lastRereadStamp = stamp
+        if (result.signal) signals.push(result.signal)
+      }
+      externalWatchTrace('ext:' + key, `onExternalChange -> ${result.status}${result.status === 'processed' && result.signal ? ` running=${result.signal.running}` : ''}`)
     }
   }
 
@@ -191,46 +424,45 @@ export class SessionFileWatcher {
     // Collect changed stamps first, then reconcile NEWEST-first with a per-tick budget: the first
     // observation of a large rows set would otherwise full-read every file in ONE tick (startup
     // flood). Budgeting spreads the seed drain over ticks while active sessions keep priority.
-    const changes: Array<{ key: string; stamp: string; file: string; target: ExternalChangeTarget; mtimeMs: number }> = []
+    // Fast-path sessions use the 1s gate here too (the dedicated fast tick normally serves them
+    // every 1s; this keeps a full tick from imposing the 5s gate on an eligible session). The
+    // eligible set is refreshed by the fast tick every ~1s; when it is non-empty we REVALIDATE
+    // it here (one collect) so a flip-away/flag-off/close since the last fast tick reverts to
+    // the 5s gate on THIS tick instead of riding a stale fast gate. When empty there is
+    // nothing to revalidate and no resolution cost is paid.
+    if (this.fastEligibleKeys.size) {
+      if (this.fastPathEnabled()) this.collectFastPathFiles()
+      else this.fastEligibleKeys.clear() // predicate flipped/threw since the last fast tick: baseline gate now
+    }
+    const fastKeys = this.fastEligibleKeys
+    const changes: ChangedFile[] = []
     for (const target of targets) {
       for (const [key, stamp] of stamps) {
         const state = this.stateFor(key)
         if (state.lastRereadStamp === stamp) continue // nothing new on disk
-        if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < REREAD_GATE_MS) continue // gate closed; retry next tick
+        const gateMs = fastKeys.has(key) ? FAST_REREAD_GATE_MS : REREAD_GATE_MS
+        if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < gateMs) continue // gate closed; retry next tick
         changes.push({ key, stamp, file: rawPaths.get(key) as string, target, mtimeMs: Number(stamp.slice(0, stamp.indexOf(':'))) || 0 })
       }
     }
     changes.sort((a, b) => b.mtimeMs - a.mtimeMs)
     if (changes.length > MAX_RECONCILES_PER_TICK) {
-      externalWatchTrace('budget', `${changes.length} changed; reconciling ${MAX_RECONCILES_PER_TICK} newest, deferring ${changes.length - MAX_RECONCILES_PER_TICK}`)
+      externalWatchTrace('budget', `${changes.length} changed; reconciling up to ${MAX_RECONCILES_PER_TICK} this tick, deferring ${changes.length - MAX_RECONCILES_PER_TICK}`)
     }
-    for (const { key, stamp, file, target } of changes.slice(0, MAX_RECONCILES_PER_TICK)) {
-      const state = this.stateFor(key)
-      externalWatchTrace('change:' + key, `stamp changed -> ${stamp}`)
-      let result: ExternalChangeResult
-      try {
-        result = await withTimeout(target.onExternalChange(file), RECONCILE_TIMEOUT_MS, () => ({ status: 'deferred' }))
-      } catch (error) {
-        // A throwing target must not kill the poll loop (other sessions still need live sync).
-        externalWatchTrace('ext:' + key, `onExternalChange threw: ${String(error).slice(0, 120)}`)
-        continue
-      }
-      if (result.status === 'deferred') continue // slot arbitration/timeout: no file read, so do not spend/commit the gate
-      // Stat after the read: if the file moved underneath us, drop the signal — the next
-      // cycle re-reads the newer stamp after the gate. Torn-tail failures also consume a gate
-      // interval but deliberately do NOT commit the stamp, so they get retried.
-      const after = await withTimeout(this.stampOf(file), STAT_TIMEOUT_MS, () => null)
-      state.lastRereadAt = this.now()
-      if (after !== stamp) {
-        externalWatchTrace('gate:' + key, 'stamp moved during read; drop signal, retry next tick')
-        continue
-      }
-      if (result.status === 'processed') {
-        state.lastRereadStamp = stamp
-        if (result.signal) signals.push(result.signal)
-      }
-      externalWatchTrace('ext:' + key, `onExternalChange -> ${result.status}${result.status === 'processed' && result.signal ? ` running=${result.signal.running}` : ''}`)
+    // Fast sessions get at most MAX_FAST_PER_TICK slots of the full-tick budget (they are
+    // already served every 1s by fast ticks); the remaining slots are reserved for normal
+    // sessions so a crowd of continuously-written fast files cannot starve a slow pending
+    // session out of every full tick. Normal sessions reconcile FIRST (baseline priority);
+    // with no fast changes this is exactly the baseline newest-first slice.
+    const fastChanges = changes.filter((c) => fastKeys.has(c.key))
+    const slowChanges = changes.filter((c) => !fastKeys.has(c.key))
+    const fastSlots = Math.min(fastChanges.length, MAX_FAST_PER_TICK)
+    const slowSlots = Math.max(0, MAX_RECONCILES_PER_TICK - fastSlots)
+    if (fastChanges.length > fastSlots) {
+      externalWatchTrace('budget', `${fastChanges.length} fast changed; full tick takes ${fastSlots}, rest defer to fast ticks`)
     }
+    await this.reconcileChanges(slowChanges.slice(0, slowSlots), signals)
+    await this.reconcileChanges(fastChanges.slice(0, fastSlots), signals)
 
     // Running re-evaluation runs every tick regardless of stamp changes (idle backstop).
     for (const target of targets) {
@@ -250,7 +482,7 @@ export class SessionFileWatcher {
    * unreadable dir reads as empty: every previously seen bridge vanished (TUI closed while
    * the dir was removed, or the dir never existed). Never throws into the poll loop.
    */
-  private async pollBridgeDiscovery(): Promise<void> {
+  private async pollBridgeDiscovery(timeoutMs: number = STAT_TIMEOUT_MS): Promise<void> {
     if (!this.bridgeDir) return
     let dir: string | null
     try {
@@ -263,7 +495,7 @@ export class SessionFileWatcher {
       now = new Set()
     } else {
       try {
-        const entries = await withTimeout(readdir(dir), STAT_TIMEOUT_MS, () => null)
+        const entries = await withTimeout(readdir(dir), Math.min(STAT_TIMEOUT_MS, Math.max(1, timeoutMs)), () => null)
         now = new Set((entries ?? []).filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -'.json'.length)))
       } catch {
         now = new Set()
@@ -312,8 +544,9 @@ let shared: SessionFileWatcher | null = null
 export function startSessionFileWatcher(
   emit?: (signal: SessionFileChangeSignal) => void,
   bridgeDir?: (() => string | null) | null,
+  fastEnabled?: (() => boolean) | null,
 ): SessionFileWatcher {
-  if (!shared) shared = new SessionFileWatcher(emit, Date.now, bridgeDir ?? null)
+  if (!shared) shared = new SessionFileWatcher(emit, Date.now, bridgeDir ?? null, fastEnabled ?? null)
   shared.start()
   return shared
 }

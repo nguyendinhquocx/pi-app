@@ -15,6 +15,7 @@ import { capLines, parsePiDiff, parseUnifiedDiff, type ParsedDiffFile } from './
 import { outputText } from './render-node'
 import { registerExternalChangeTarget, externalWatchTrace, type ExternalChangeResult, type SessionFileChangeSignal } from './session-file-watcher'
 import { canonicalTranscriptPathHashSync } from './tui-bridge-client'
+import { isTuiPromptInjectEnabled } from './turn-router'
 import { resolveActiveAgentDir } from '../agent-dir'
 import type { UiRouter } from './ui-router'
 
@@ -418,6 +419,7 @@ export class SessionHub {
       onExternalChange: (file) => this.onExternalChange(file),
       onWatchTick: (stamps) => this.onWatchTick(stamps),
       onBridgeDiscoveryChange: (appeared, vanished) => this.onBridgeDiscoveryChange(appeared, vanished),
+      fastPathSessionFiles: () => this.fastPathSessionFiles(),
     })
     // Keep rows fresh even with no phone connected so the observation set covers newly created
     // TUI sessions; header scan only (no preview enrichment), cheap at 30s.
@@ -458,6 +460,61 @@ export class SessionHub {
       this.markDirty(key)
     }
     return { ...resolved.info, epoch: this.ownerEpochCounter }
+  }
+
+  /** Diagnostic/test seam: current hub ownership epoch WITHOUT resolving anything (pure
+   *  read). Tests use it to prove the watcher tick itself bumped the epoch — calling
+   *  `writerOwnerFor` to observe would re-resolve and could bump it from the probe. */
+  writerOwnerEpochRevision(): number {
+    return this.ownerEpochCounter
+  }
+
+  /**
+   * Fast-path eligibility (spec C/T6), consulted by the watcher at most once per poll tick.
+   * A session qualifies iff ALL hold:
+   * - flag `LI_TUI_PROMPT_INJECT` on (off => [] => watcher behavior is baseline-identical);
+   * - VISIBLE: a remote client currently has it open (`entry.subscribers` non-empty, set by
+   *   `open()`/`subscribe()`) OR it is the session the desktop renderer is showing
+   *   (`currentVisibleSessionFile()`, the same signal `observedSessionFiles` uses — the
+   *   renderer-visible file qualifies even before any hub entry exists for it, since the
+   *   watcher already tracks it directly). Row-only sessions (listed, never opened) and
+   *   entries created behind the scenes by enrichment/external reconcile do NOT qualify
+   *   on entry existence alone;
+   * - TUI-owned through a live bridge: fresh writer-owner resolution (one shared lease scan
+   *   for the whole candidate set, invalidated here) says `kind: 'tui'` with
+   *   `bridgeState: 'present' | 'verified-owner'`. Lease-only TUI (`absent` bridge) and
+   *   legacy v1 advertisements (`unsupported`) resolve to kind `tui` too but have no live
+   *   v2 bridge to follow, so they stay on the baseline cadence.
+   * Resolving fresh here is deliberate: an ownership flip (lease-only or discovery) for a
+   * visible session bumps the hub epoch + dirties the list at this call, and dropping out
+   * (flip away, close/unsubscribe, renderer moved on) simply stops the session appearing
+   * here — the watcher then falls back to the 5s gate with no stale fast state to clear.
+   */
+  fastPathSessionFiles(): string[] {
+    if (!isTuiPromptInjectEnabled()) return []
+    const visibleFile = currentVisibleSessionFile()
+    const visibleKey = visibleFile ? normalizeSessionFileKey(visibleFile) : null
+    const candidates: string[] = []
+    const seen = new Set<string>()
+    for (const e of this.entries.values()) {
+      if (e.subscribers.size > 0 || (visibleKey !== null && e.key === visibleKey)) {
+        candidates.push(e.sessionFile)
+        seen.add(e.key)
+      }
+    }
+    if (visibleFile && visibleKey && !seen.has(visibleKey)) candidates.push(visibleFile)
+    if (!candidates.length) return []
+    this.leaseSnap = null // one fresh registry scan shared by every candidate below
+    const out: string[] = []
+    for (const file of candidates) {
+      // notifyOnFirst: this is a watcher-driven resolution — a first sight for a visible
+      // session (bridge just appeared, nobody polled owners yet) is new information for
+      // list subscribers and must bump/dirty here. Otherwise the discovery callback later
+      // in the same fast tick would find the owner already cached and stay silent.
+      const info = this.writerOwnerFor(file, { shared: true, notifyOnFirst: true })
+      if (info.kind === 'tui' && (info.bridgeState === 'present' || info.bridgeState === 'verified-owner')) out.push(file)
+    }
+    return out
   }
 
   /**

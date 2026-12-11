@@ -22,6 +22,7 @@ import { notifyForegroundChanged } from './completion-notification-events'
 import { disposeCompletionDelivery, focusCompletionNotificationHost } from './completion-notification-delivery'
 import { isCompletionNotificationShortcut } from './completion-notification-shortcut'
 import { startSessionFileWatcher, stopSessionFileWatcher, setExternalWatchTrace, externalWatchTrace } from './remote/session-file-watcher'
+import { isTuiPromptInjectEnabled } from './remote/turn-router'
 import { resolveActiveAgentDir } from './agent-dir'
 import { join as pathJoin } from 'node:path'
 import log from 'electron-log'
@@ -129,7 +130,7 @@ app.whenReady().then(() => {
       sessionFile: signal.sessionFile,
       running: signal.running,
     })
-  }, (() => { let dir: string | null = null; return () => (dir ??= pathJoin(resolveActiveAgentDir(), 'owner-bridge')) })())
+  }, (() => { let dir: string | null = null; return () => (dir ??= pathJoin(resolveActiveAgentDir(), 'owner-bridge')) })(), () => isTuiPromptInjectEnabled())
 
   // Login-item hidden launch: keep the window hidden, gateway/tray still run.
   const hiddenStartup = isHiddenStartupLaunch()

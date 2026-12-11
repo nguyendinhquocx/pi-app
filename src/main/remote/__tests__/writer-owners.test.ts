@@ -9,6 +9,7 @@ import { SessionHub, type HubClient } from '../session-hub'
 import { FakeHost } from '../testing/fake-host'
 import { canonicalTranscriptPathHashSync } from '../tui-bridge-client'
 import { SessionFileWatcher } from '../session-file-watcher'
+import { setVisibleSessionFile } from '../../completion-notification-events'
 
 /**
  * T5 writer-owner resolution (spec C): passive lease + bridge-discovery signals under a
@@ -313,5 +314,212 @@ describe('epoch consistency', () => {
     const after = hub.writerOwnerFor(sessionFile)
     expect(after.epoch).toBe(before.epoch)
     expect(existsSync(join(bridgeDir, `${pathHash}.json`))).toBe(true)
+  })
+})
+
+describe('fastPathSessionFiles (T6)', () => {
+  const ENV = 'LI_TUI_PROMPT_INJECT'
+  let prevEnv: string | undefined
+  beforeEach(() => {
+    prevEnv = process.env[ENV]
+    process.env[ENV] = '1'
+  })
+  afterEach(() => {
+    if (prevEnv === undefined) delete process.env[ENV]
+    else process.env[ENV] = prevEnv
+    setVisibleSessionFile(null)
+  })
+
+  async function tuiSignals(): Promise<void> {
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await writeDiscovery(discoveryV2())
+  }
+  async function openVisible(id = 'vis'): Promise<FakeClient> {
+    const c = new FakeClient(id)
+    await hub.open(c, sessionFile)
+    return c
+  }
+
+  it('flag off => no fast-path sessions even when visible + verified tui', async () => {
+    await tuiSignals()
+    await openVisible()
+    delete process.env[ENV]
+    expect(hub.fastPathSessionFiles()).toEqual([])
+  })
+
+  it('tui-owned but not visible (never opened, renderer elsewhere) => excluded', async () => {
+    await tuiSignals()
+    expect(hub.writerOwnerFor(sessionFile)).toMatchObject({ kind: 'tui', bridgeState: 'verified-owner' })
+    expect(hub.fastPathSessionFiles()).toEqual([])
+  })
+
+  it('visible via an open client (subscriber) => included; close() drops eligibility', async () => {
+    await tuiSignals()
+    const c = await openVisible()
+    expect(hub.fastPathSessionFiles()).toEqual([sessionFile])
+    hub.close(c, sessionFile)
+    expect(hub.fastPathSessionFiles()).toEqual([])
+  })
+
+  it('visible via the desktop renderer session => included without any subscriber or hub entry', async () => {
+    await tuiSignals()
+    // No authorize/open: the hub has NO entry for this session yet. The renderer-visible
+    // file alone (which the watcher already tracks via observedSessionFiles) qualifies it.
+    setVisibleSessionFile(sessionFile)
+    expect(hub.fastPathSessionFiles()).toEqual([sessionFile])
+  })
+
+  it('bridgeState present (v2 discovery, uncorroborated) => included', async () => {
+    await writeDiscovery(discoveryV2())
+    await openVisible()
+    expect(hub.fastPathSessionFiles()).toEqual([sessionFile])
+  })
+
+  it('legacy unsupported bridge (kind tui, no v2) => excluded (baseline cadence)', async () => {
+    const adv = discoveryV2()
+    delete adv.protocolVersion
+    await writeDiscovery(adv)
+    await openVisible()
+    expect(hub.writerOwnerFor(sessionFile)).toMatchObject({ kind: 'tui', bridgeState: 'unsupported' })
+    expect(hub.fastPathSessionFiles()).toEqual([])
+  })
+
+  it('lease-only tui (no bridge advertisement) => excluded (baseline cadence)', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 5 }))
+    await openVisible()
+    expect(hub.writerOwnerFor(sessionFile)).toMatchObject({ kind: 'tui', bridgeState: 'absent' })
+    expect(hub.fastPathSessionFiles()).toEqual([])
+  })
+
+  it('ownership flip lands via tickFastPath (epoch bump + list notify) and flip-back reverts eligibility', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'lix-worker', owner_epoch: 2 }))
+    const listClient = new FakeClient('lister')
+    await hub.watchList(listClient, '/work/pi-app')
+    await openVisible()
+    watcher = new SessionFileWatcher(() => {}, Date.now, () => bridgeDir)
+    await watcher.tick() // seed discovery baseline (empty)
+    const before = hub.writerOwnerFor(sessionFile)
+    expect(before.kind).toBe('worker')
+    expect(hub.fastPathSessionFiles()).toEqual([])
+
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await writeDiscovery(discoveryV2())
+    const revBefore = hub.writerOwnerEpochRevision()
+    await watcher.tickFastPath()
+    // Pure-read revision first: the tick itself must have bumped it (writerOwnerFor below
+    // re-resolves and could otherwise mask a tick that missed the flip).
+    expect(hub.writerOwnerEpochRevision()).toBeGreaterThan(revBefore)
+    const after = hub.writerOwnerFor(sessionFile)
+    expect(after).toMatchObject({ kind: 'tui', bridgeState: 'verified-owner', ownerEpoch: 6 })
+    expect(after.epoch).toBeGreaterThan(before.epoch)
+    expect(hub.fastPathSessionFiles()).toEqual([sessionFile])
+    await vi.waitFor(() => {
+      expect(listClient.events.some((e) => e.m === 'sessions.update')).toBe(true)
+    })
+
+    await rm(join(bridgeDir, `${pathHash}.json`), { force: true })
+    await writeLease(leaseRecord({ owner_kind: 'lix-worker', owner_epoch: 7 }))
+    await watcher.tickFastPath()
+    expect(hub.writerOwnerFor(sessionFile)).toMatchObject({ kind: 'worker', bridgeState: 'absent', ownerEpoch: 7 })
+    expect(hub.fastPathSessionFiles()).toEqual([]) // reverted: baseline 5s gate from here on
+  })
+
+  it('flag off: tickFastPath alone never propagates an ownership flip (main tick still does, baseline)', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'lix-worker', owner_epoch: 2 }))
+    await openVisible()
+    watcher = new SessionFileWatcher(() => {}, Date.now, () => bridgeDir)
+    await watcher.tick()
+    const before = hub.writerOwnerFor(sessionFile)
+    delete process.env[ENV]
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await writeDiscovery(discoveryV2())
+    const revBefore = hub.writerOwnerEpochRevision()
+    await watcher.tickFastPath()
+    // Flag off: the fast tick must not propagate the flip (pure-read revision unchanged —
+    // a resolving probe here could bump it and fake a pass).
+    expect(hub.writerOwnerEpochRevision()).toBe(revBefore)
+    expect(hub.fastPathSessionFiles()).toEqual([])
+    await watcher.tick()
+    expect(hub.writerOwnerEpochRevision()).toBeGreaterThan(revBefore) // baseline main tick lands it
+    expect(hub.writerOwnerFor(sessionFile).kind).toBe('tui')
+    expect(hub.writerOwnerFor(sessionFile).epoch).toBeGreaterThan(before.epoch)
+  })
+
+  it('first-sight flip for a visible session notifies list subscribers from the fast tick (no prior owner poll)', async () => {
+    await writeLease(leaseRecord({ owner_kind: 'lix-worker', owner_epoch: 2 }))
+    const listClient = new FakeClient('first-sight')
+    await hub.watchList(listClient, '/work/pi-app')
+    await openVisible()
+    watcher = new SessionFileWatcher(() => {}, Date.now, () => bridgeDir)
+    await watcher.tick() // seed discovery baseline; owner never resolved on this hub yet
+    const revBefore = hub.writerOwnerEpochRevision()
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await writeDiscovery(discoveryV2())
+    await watcher.tickFastPath()
+    // No writerOwnerFor call before these assertions: notification must come from the tick.
+    expect(hub.writerOwnerEpochRevision()).toBeGreaterThan(revBefore)
+    await vi.waitFor(() => {
+      expect(listClient.events.some((e) => e.m === 'sessions.update')).toBe(true)
+    })
+  })
+
+  it('SLO harness: ownership-flip -> hub epoch latency, fast tick (1s) vs baseline tick (3s)', async () => {
+    const offsets = [100, 900, 1500, 2100, 2900]
+    async function measure(fast: boolean, offsetMs: number): Promise<number> {
+      let nowMs = 0
+      const hub2 = new SessionHub(host, new UiRouter(host, () => {}), () => ['/work/pi-app'], () => nowMs, { agentDir: () => agentDir })
+      const w2 = new SessionFileWatcher(() => {}, () => nowMs, () => bridgeDir)
+      try {
+        const c = new FakeClient('slo')
+        await hub2.open(c, sessionFile) // visible: subscriber on hub2's entry
+        await rm(join(bridgeDir, `${pathHash}.json`), { force: true })
+        await writeLease(leaseRecord({ owner_kind: 'lix-worker', owner_epoch: 2 }))
+        const before = hub2.writerOwnerFor(sessionFile)
+        expect(before.kind).toBe('worker')
+        const beforeRevision = hub2.writerOwnerEpochRevision()
+        if (fast) await w2.tickFastPath()
+        else await w2.tick()
+        let flipped = false
+        for (let t = 100; t <= 12000; t += 100) {
+          nowMs = t
+          if (!flipped && t >= offsetMs) {
+            await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+            await writeDiscovery(discoveryV2())
+            flipped = true
+          }
+          let ticked = false
+          if (fast && t % 1000 === 0) {
+            await w2.tickFastPath()
+            ticked = true
+          }
+          if (!fast && t % 3000 === 0) {
+            await w2.tick()
+            ticked = true
+          }
+          // Checked only at tick boundaries via the pure-read revision: discovery/lease
+          // re-resolution inside the tick is what bumps it. (writerOwnerFor re-resolves on
+          // every call, so probing with it could fake a pass if the tick had missed.)
+          if (ticked && hub2.writerOwnerEpochRevision() > beforeRevision) return t - offsetMs
+        }
+        throw new Error('ownership flip never propagated within the harness window')
+      } finally {
+        w2.stop()
+        hub2.disposeExternalWatch()
+        hub2.dispose()
+      }
+    }
+    const pct = (xs: number[], q: number) => {
+      const s = [...xs].sort((a, b) => a - b)
+      return s[Math.max(0, Math.ceil(q * s.length) - 1)] as number
+    }
+    const baseline: number[] = []
+    const fastPath: number[] = []
+    for (const off of offsets) baseline.push(await measure(false, off))
+    for (const off of offsets) fastPath.push(await measure(true, off))
+    expect(baseline).toEqual([2900, 2100, 1500, 900, 100])
+    expect(fastPath).toEqual([900, 100, 500, 900, 100])
+    expect([pct(baseline, 0.5), pct(baseline, 0.95)]).toEqual([1500, 2900])
+    expect([pct(fastPath, 0.5), pct(fastPath, 0.95)]).toEqual([500, 900])
+    expect(pct(fastPath, 0.95)).toBeLessThan(pct(baseline, 0.95))
   })
 })
