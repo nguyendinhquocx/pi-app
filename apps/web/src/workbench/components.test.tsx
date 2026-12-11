@@ -10,6 +10,7 @@ import { Timeline } from './Timeline'
 import { timelineToMarkdown, timelineToHtmlBody } from './export-session'
 import { emptyTimeline } from './timeline-store'
 import type { Turn } from '@shared/remote'
+import { RpcRejectedError } from '../transport/host-connection'
 
 afterEach(cleanup)
 
@@ -322,6 +323,106 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     fireEvent.paste(textarea, { clipboardData: { files: [img], items: [], getData: () => '' } })
     await waitFor(() => expect(onAttach).toHaveBeenCalled())
     expect(textarea.value).toContain('@/tmp/focus.png')
+  })
+
+  // SPEC-2026-12-07 §D/T8: TUI-inject dispositions drive notice + draft retention.
+  it('scheduled disposition clears the draft and shows the TUI notice until dismiss', async () => {
+    const actions = {
+      ...baseActions,
+      onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'scheduled' })),
+    }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: 'hello tui' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    await waitFor(() => expect(screen.getByText(/Đã gửi vào TUI/)).toBeTruthy())
+    expect(input.value).toBe('')
+    fireEvent.click(screen.getByRole('button', { name: 'Đóng' }))
+    expect(screen.queryByText(/Đã gửi vào TUI/)).toBeNull()
+  })
+
+  it('aborted_before_start keeps the draft text in the composer', async () => {
+    const actions = {
+      ...baseActions,
+      onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'aborted_before_start' })),
+    }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: 'never started' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    await waitFor(() => expect(screen.getByText(/Đã dừng trước khi bắt đầu/)).toBeTruthy())
+    expect(input.value).toBe('never started')
+  })
+
+  it('unknown_state keeps the draft, warns, and a manual resend reuses the clientMessageId', async () => {
+    const actions = {
+      ...baseActions,
+      onSend: vi.fn(async () => {
+        throw new RpcRejectedError({ code: 'unknown_state', message: 'outcome unknown', retryable: false }, 'turn.send')
+      }),
+    }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: 'maybe sent' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Không xác minh được'))
+    expect(input.value).toBe('maybe sent')
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(2))
+    const [, , firstId] = (actions.onSend as ReturnType<typeof vi.fn>).mock.calls[0]
+    const [, , secondId] = (actions.onSend as ReturnType<typeof vi.fn>).mock.calls[1]
+    expect(secondId).toBe(firstId)
+  })
+
+  it('busy error maps to TUI-busy copy and keeps the draft', async () => {
+    const actions = {
+      ...baseActions,
+      onSend: vi.fn(async () => {
+        throw new RpcRejectedError({ code: 'busy', message: 'running', retryable: false }, 'turn.send')
+      }),
+    }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: 'plain send' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('TUI đang bận'))
+    expect(input.value).toBe('plain send')
+  })
+
+  it('followUp-queued notice escalates to unverified after 60s without a new reply', async () => {
+    vi.useFakeTimers()
+    try {
+      const actions = {
+        ...baseActions,
+        onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'followUp-queued' })),
+      }
+      render(<Composer sessionKey={sessionKey} running replyRev={1} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+      const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+      fireEvent.change(input, { target: { value: 'after this' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      await vi.waitFor(() => expect(actions.onSend).toHaveBeenCalled())
+      // Mode menu defaults to prompt; running promotes to steer — either way the fake
+      // host ack above carries followUp-queued for the notice assertion.
+      await vi.advanceTimersByTimeAsync(61_000)
+      expect(document.body.textContent).toContain('Chưa xác minh được')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('tuiAbortAccepted surfaces an honest stop-sent notice, never a stopped claim', async () => {
+    const actions = {
+      ...baseActions,
+      onAbort: vi.fn(async () => ({ aborted: false, restored: [], tuiAbortAccepted: true, tuiOwned: true })),
+    }
+    render(<Composer sessionKey={sessionKey} running queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    fireEvent.click(screen.getByText('Abort'))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Đã gửi yêu cầu dừng tới TUI'))
+  })
+
+  it('shows the TUI-ownership cue only when writerOwnerKind is tui', () => {
+    render(<Composer sessionKey={sessionKey} running={false} writerOwnerKind="tui" queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={baseActions} />)
+    expect(screen.getByText('TUI sở hữu')).toBeTruthy()
   })
 })
 

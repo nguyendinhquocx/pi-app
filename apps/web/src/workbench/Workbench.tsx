@@ -4,7 +4,7 @@ import { useWorkbench, activeSlice, activeTimeline, connectStore, forgetLastSess
 import { openSessionInStore } from './workbench-store'
 import { fetchOlderPageIfCurrent } from './timeline-store'
 import { latestTurnMeta, mergeModelList } from './session-context'
-import type { HostConnection } from '../transport/host-connection'
+import { RpcRejectedError, type HostConnection } from '../transport/host-connection'
 import { rpc } from './workbench-store'
 import { SessionRail, type SessionRailActions } from './SessionRail'
 import { Timeline } from './Timeline'
@@ -22,6 +22,19 @@ import { Menu, PanelRightClose, PanelRightOpen, SquarePen } from 'lucide-react'
  */
 
 export type WorkbenchConnection = { hostId: string; conn: HostConnection }
+
+/**
+ * `clientCaps: ["tuiInject"]` is declared per request, read from the live hello at call
+ * time (spec B2): after a reconnect the fresh hello re-declares automatically, and an
+ * old host whose hello lacks the feature makes every send byte-identical legacy.
+ */
+function tuiInjectCaps(conn: HostConnection): ['tuiInject'] | undefined {
+  return conn.online && conn.hello?.features?.includes('tuiInject') ? ['tuiInject'] : undefined
+}
+
+function tuiInjectOn(conn: HostConnection): boolean {
+  return conn.hello?.features?.includes('tuiInject') === true
+}
 
 const FOCUSABLE_SELECTOR = 'a[href],button:not([disabled]):not([tabindex="-1"]),input:not([disabled]):not([tabindex="-1"]),select:not([disabled]):not([tabindex="-1"]),textarea:not([disabled]):not([tabindex="-1"]),[tabindex]:not([tabindex="-1"])'
 
@@ -99,9 +112,27 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     if (timeline.turns.some((t) => t.user.text === pendingEcho.text)) setPendingEcho(null)
   }, [timeline, pendingEcho])
   const selectedSummary = useMemo(
-    () => slice?.sessions.find((s) => s.sessionKey === sessionKey) ?? null,
+    () => slice?.sessions?.find((s) => s.sessionKey === sessionKey) ?? null,
     [slice, sessionKey],
   )
+  // Writer-owner display hint (spec C/T8): poll session.writerOwners on session open and
+  // whenever sessions.update refreshes the selected row (updatedAt changes). Gated on the
+  // live hello advertising tuiInject — an old host is never called with the new method.
+  const [writerOwnerKind, setWriterOwnerKind] = useState<string | null>(null)
+  const selectedUpdatedAt = selectedSummary?.updatedAt ?? null
+  useEffect(() => {
+    if (!active || !sessionKey || !tuiInjectOn(active.conn)) {
+      setWriterOwnerKind(null)
+      return
+    }
+    let cancelled = false
+    rpc(active.conn, 'session.writerOwners', { sessionKey })
+      .then((r) => { if (!cancelled) setWriterOwnerKind(r.kind) })
+      .catch(() => { if (!cancelled) setWriterOwnerKind(null) })
+    return () => { cancelled = true }
+    // slice.state in deps: a reconnect re-hellos, so re-poll with the fresh feature set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.hostId, sessionKey, selectedUpdatedAt, slice?.state])
 
   useEffect(() => {
     // These details belong to one host/session; never let a fast host switch flash stale
@@ -223,7 +254,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // the session generation) must still discard an in-flight foreign catalog (GLM/Luna/Gemini R4).
   useEffect(() => {
     if (sessionKey || !active || models.length > 0) return
-    const borrowed = slice?.sessions[0]?.sessionKey
+    const borrowed = slice?.sessions?.[0]?.sessionKey
     if (!borrowed) return
     const requestHostId = active.hostId
     const generation = sessionContextGeneration.current
@@ -298,7 +329,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       if (previous && previous !== sk) void conn.closeSession(previous).catch(() => undefined)
       useWorkbench.getState().selectSession(hostId, sk)
       try {
-        const session = useWorkbench.getState().slices[hostId]?.sessions.find((item) => item.sessionKey === sk)
+        const session = useWorkbench.getState().slices[hostId]?.sessions?.find((item) => item.sessionKey === sk)
         if (session) useWorkbench.getState().selectProject(hostId, session.projectId)
         const opened = await openSessionInStore(conn, hostId, sk)
         const current = useWorkbench.getState()
@@ -456,26 +487,31 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           // sessionKey), but the turn must NOT wait for the landing context RPCs — send and
           // openSession (history + context refresh) run in parallel.
           await refreshSessions(active.conn)
-          const sendPromise = rpc(active.conn, 'turn.send', { sessionKey: created.sessionKey, text, mode: 'prompt', clientMessageId })
+          const caps = tuiInjectCaps(active.conn)
+          const sendPromise = rpc(active.conn, 'turn.send', { sessionKey: created.sessionKey, text, mode: 'prompt', clientMessageId, ...(caps ? { clientCaps: caps } : {}) })
           void openSession(active.conn, active.hostId, created.sessionKey).catch(() => undefined)
-          await sendPromise
-          return
+          return sendPromise
         }
-        const send = () => rpc(active.conn, 'turn.send', { sessionKey, text, mode, clientMessageId })
+        const caps = tuiInjectCaps(active.conn)
+        const send = () => rpc(active.conn, 'turn.send', { sessionKey, text, mode, clientMessageId, ...(caps ? { clientCaps: caps } : {}) })
         try {
-          await send()
+          return await send()
         } catch (e) {
+          const code = e instanceof RpcRejectedError ? e.rpcError.code : null
           const message = e instanceof Error ? e.message : String(e)
           // A desktop restart drops the in-memory session registry ("No session") even though
-          // the transcript still exists: reopen from disk and retry exactly once.
-          if (!/no session/i.test(message)) throw e
+          // the transcript still exists: reopen from disk and retry exactly once. This is a
+          // definitive pre-admission rejection (same clientMessageId, never admitted), NOT an
+          // ambiguous outcome — unknown_state/timeout/disconnect never enter this branch.
+          if (code !== 'not_found' && !/no session/i.test(message)) throw e
           await openSession(active.conn, active.hostId, sessionKey)
-          await send()
+          return send()
         }
       },
       onAbort: async () => {
         if (!active || !sessionKey) throw new Error('Chưa chọn phiên')
-        return rpc(active.conn, 'turn.abort', { sessionKey })
+        const caps = tuiInjectCaps(active.conn)
+        return rpc(active.conn, 'turn.abort', { sessionKey, ...(caps ? { clientCaps: caps } : {}) })
       },
       onDequeue: async () => {
         if (!active || !sessionKey) throw new Error('Chưa chọn phiên')
@@ -502,7 +538,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   const inspectorProps = {
     // Terminal chỉ cần một sessionKey hợp lệ để host resolve project (PTY là host-level);
     // ở phiên mới mới ta mượn session đầu trong slice để terminal mở được ngay (owner UAT R3).
-    sessionKey: sessionKey ?? slice?.sessions[0]?.sessionKey ?? '',
+    sessionKey: sessionKey ?? slice?.sessions?.[0]?.sessionKey ?? '',
     tab: inspectorTab,
     onTab: setInspectorTab,
     reviewDiff,
@@ -543,15 +579,18 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     },
     onAgentSteer: async (text: string) => {
       if (!active || !sessionKey) return
-      await rpc(active.conn, 'turn.send', { sessionKey, text, mode: 'steer', clientMessageId: webMessageId() })
+      const caps = tuiInjectCaps(active.conn)
+      await rpc(active.conn, 'turn.send', { sessionKey, text, mode: 'steer', clientMessageId: webMessageId(), ...(caps ? { clientCaps: caps } : {}) })
     },
     onAgentAbort: async () => {
       if (!active || !sessionKey) return
-      await rpc(active.conn, 'turn.abort', { sessionKey })
+      const caps = tuiInjectCaps(active.conn)
+      await rpc(active.conn, 'turn.abort', { sessionKey, ...(caps ? { clientCaps: caps } : {}) })
     },
     onAgentResume: async (text: string) => {
       if (!active || !sessionKey) return
-      await rpc(active.conn, 'turn.send', { sessionKey, text, mode: 'followUp', clientMessageId: webMessageId() })
+      const caps = tuiInjectCaps(active.conn)
+      await rpc(active.conn, 'turn.send', { sessionKey, text, mode: 'followUp', clientMessageId: webMessageId(), ...(caps ? { clientCaps: caps } : {}) })
     },
     conn: active?.conn ?? null,
     onExport: (format: 'markdown' | 'html') => {
@@ -753,6 +792,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
               <Composer
                 sessionKey={sessionKey}
                 running={timeline.state.running}
+                replyRev={timeline.turns.filter((t) => t.answer.trim()).length}
+                writerOwnerKind={writerOwnerKind}
                 queue={timeline.state.queue ?? { steering: [], followUp: [] }}
                 commands={commands}
                 context={sessionMeta.context}

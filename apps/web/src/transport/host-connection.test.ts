@@ -161,9 +161,10 @@ describe('HostConnection (spec T3)', () => {
       socketFactory: () => sim.newSocket() as unknown as WebSocket,
     })
     conn.start()
+    // beforeSend=true: the frame provably never left this client (spec B3 retry policy).
     await expect(
       conn.request('turn.send', { sessionKey: 's.jsonl', text: 'hi', mode: 'prompt', clientMessageId: 'm1' }),
-    ).rejects.toBeInstanceOf(DisconnectedError)
+    ).rejects.toMatchObject({ name: 'DisconnectedError', beforeSend: true })
   })
 
   it('allows a cold turn.send worker-init window without extending ordinary RPC deadlines', async () => {

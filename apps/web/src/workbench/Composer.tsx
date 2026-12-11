@@ -3,6 +3,18 @@ import { ArrowUp, ChevronDown, Paperclip } from 'lucide-react'
 import type { CommandInfo } from '@shared/remote'
 import type { ContextStats, SessionUsage } from '@shared/remote'
 import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
+import {
+  dispositionOf,
+  scheduledReplyArrived,
+  sendErrorNotice,
+  shouldWarnFollowUpUnverified,
+  DISPOSITION_NOTICE,
+  FOLLOWUP_UNVERIFIED_NOTICE,
+  TUI_STOP_SENT_NOTICE,
+  FOLLOWUP_WARN_MS,
+  type TuiDisposition,
+  type TuiSendOutcome,
+} from './tui-send'
 
 /**
  * Composer (spec T4): send/steer/followUp modes behind a compact menu (mode menu only
@@ -15,8 +27,9 @@ import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type 
 export type ModelOption = { id: string; name: string; provider?: string; group?: string }
 
 export type ComposerActions = {
-  onSend(text: string, mode: 'prompt' | 'steer' | 'followUp', clientMessageId: string): Promise<void>
-  onAbort(): Promise<{ aborted: boolean; wasRunning?: boolean; stopped?: boolean; restored?: string[] }>
+  /** Resolves with the turn.send ack when the host routed it (TUI-inject); undefined = legacy accept. */
+  onSend(text: string, mode: 'prompt' | 'steer' | 'followUp', clientMessageId: string): Promise<TuiSendOutcome | void>
+  onAbort(): Promise<{ aborted: boolean; wasRunning?: boolean; stopped?: boolean; restored?: string[]; tuiAbortAccepted?: boolean; tuiOwned?: boolean }>
   onDequeue(): Promise<string[]>
   onFileSearch(query: string): Promise<{ path: string }[]>
   onAttach(att: PreparedAttachment): Promise<{ path: string; name: string; size: number }>
@@ -340,6 +353,8 @@ function ThinkingPicker({ level, levels, onSet, onError }: {
 export function Composer({
   sessionKey,
   running,
+  replyRev = 0,
+  writerOwnerKind,
   queue,
   commands,
   context,
@@ -353,6 +368,10 @@ export function Composer({
 }: {
   sessionKey: string
   running: boolean
+  /** Count of turns with an assistant answer; drives the TUI notice clear/warn transitions. */
+  replyRev?: number
+  /** session.writerOwners kind for display (spec C); `tui` shows the ownership cue. */
+  writerOwnerKind?: string | null
   queue: { steering: string[]; followUp: string[] }
   commands: CommandInfo[]
   context: ContextStats | null
@@ -368,6 +387,16 @@ export function Composer({
   const [text, setText] = useState('')
   const [mode, setMode] = useState<'prompt' | 'steer' | 'followUp'>('prompt')
   const [error, setError] = useState<string | null>(null)
+  // TUI-inject disposition notice (spec §D). Draft text and this notice live in component
+  // memory only — a tab restart loses both (the turn may already be running in the TUI);
+  // documented Phase-1 limitation, never a silent success claim.
+  const [notice, setNotice] = useState<{ kind: string; text: string; sentAt: number; replyRevAtSend: number; warned: boolean } | null>(null)
+  // Ambiguous-outcome resend guard: after unknown_state/timeout/disconnect the next manual
+  // send of the SAME text reuses the same clientMessageId so host dedupe replays the
+  // original ack instead of delivering twice (spec §D). Changed text = fresh id.
+  const ambiguousResend = useRef<{ text: string; id: string } | null>(null)
+  const replyRevRef = useRef(replyRev)
+  replyRevRef.current = replyRev
   const [attaching, setAttaching] = useState(false)
   const [mention, setMention] = useState<{ query: string; results: { path: string }[] } | null>(null)
   const [slashIndex, setSlashIndex] = useState(0)
@@ -381,17 +410,61 @@ export function Composer({
     const trimmed = text.trim()
     if (!trimmed) return
     const effectiveMode = running && mode === 'prompt' ? 'steer' : mode
+    const remembered = ambiguousResend.current
+    const clientMessageId = remembered && remembered.text === trimmed ? remembered.id : messageId()
     try {
-      await actions.onSend(trimmed, effectiveMode, messageId())
+      const outcome = await actions.onSend(trimmed, effectiveMode, clientMessageId)
+      ambiguousResend.current = null
+      const disposition = dispositionOf(outcome)
+      if (disposition) {
+        // Routed into the TUI (spec §D): notice carries the disposition; steered/followUp
+        // keep the original text in the notice, aborted_before_start keeps the draft.
+        setNotice({ kind: disposition, text: trimmed, sentAt: Date.now(), replyRevAtSend: replyRevRef.current, warned: false })
+        if (disposition !== 'aborted_before_start') setText('')
+      } else {
+        setNotice(null)
+        setText('')
+      }
       // Only clear the error on success — wiping it before the attempt makes the banner flash
       // and the layout jump every time the user re-presses Enter on a failing send.
       setError(null)
-      setText('')
       setMode(running ? 'followUp' : 'prompt')
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      // Draft stays (text is only cleared on success). Ambiguous outcomes remember the
+      // clientMessageId so a manual resend of the same text dedupes host-side.
+      const mapped = sendErrorNotice(e)
+      setError(mapped.message)
+      ambiguousResend.current = mapped.ambiguous ? { text: trimmed, id: clientMessageId } : null
     }
   }
+
+  // scheduled clears when the assistant reply lands; followUp-queued escalates to the
+  // unverified warning after 60s without a new reply (spec §D timers).
+  useEffect(() => {
+    if (!notice) return
+    if (scheduledReplyArrived({ kind: notice.kind, replyRev, replyRevAtSend: notice.replyRevAtSend })) {
+      setNotice(null)
+      return
+    }
+    if (notice.kind !== 'followUp-queued' || notice.warned) return
+    const remaining = notice.sentAt + FOLLOWUP_WARN_MS - Date.now()
+    const timer = window.setTimeout(() => {
+      setNotice((cur) =>
+        cur &&
+        shouldWarnFollowUpUnverified({
+          kind: cur.kind,
+          sentAt: cur.sentAt,
+          warned: cur.warned,
+          replyRev: replyRevRef.current,
+          replyRevAtSend: cur.replyRevAtSend,
+          now: Date.now(),
+        })
+          ? { ...cur, warned: true }
+          : cur,
+      )
+    }, Math.max(0, remaining))
+    return () => window.clearTimeout(timer)
+  }, [notice, replyRev])
 
   const onTextChange = useCallback((value: string): void => {
     setText(value)
@@ -656,8 +729,11 @@ export function Composer({
               <details className="composer-queue">
                 <summary>Hàng đợi ({queuedMessages.length})</summary>
                 <ul>{queuedMessages.map((item, index) => <li key={`${index}:${item}`}>{item}</li>)}</ul>
-                <button onClick={() => void actions.onDequeue().then((restored) => setText(restored.join('\n')))} title="Lấy nội dung khỏi hàng đợi">Lấy lại</button>
+                <button onClick={() => void actions.onDequeue().then((restored) => setText(restored.join('\n'))).catch((e) => setError(sendErrorNotice(e).message))} title="Lấy nội dung khỏi hàng đợi">Lấy lại</button>
               </details>
+            )}
+            {writerOwnerKind === 'tui' && (
+              <span className="composer-context-cue" role="status" title="Phiên đang do Li TUI sở hữu — tin nhắn sẽ vào TUI">TUI sở hữu</span>
             )}
             {nearWindowLimit && (
               <span className="composer-context-cue" role="status" title="Context sắp đầy — cân nhắc /compact">
@@ -666,14 +742,22 @@ export function Composer({
             )}
             {running ? (
               <button className="danger" onClick={() => void actions.onAbort().then((result) => {
-                if (result.wasRunning && !result.stopped) setError('Host chưa xác nhận đã dừng — lượt vẫn có thể đang chạy.')
-              }).catch((e) => setError(e.message))}>Abort</button>
+                if (result.tuiAbortAccepted) setError(TUI_STOP_SENT_NOTICE)
+                else if (result.wasRunning && !result.stopped) setError('Host chưa xác nhận đã dừng — lượt vẫn có thể đang chạy.')
+              }).catch((e) => setError(sendErrorNotice(e).message))}>Abort</button>
             ) : (
               <button className="primary send-btn" onClick={() => void send()} disabled={!text.trim()} aria-label="Gửi" title="Gửi"><ArrowUp size={17} aria-hidden="true" /></button>
             )}
           </div>
         </div>
       </div>
+      {notice && (
+        <p className="notice" role="status">
+          {notice.warned ? FOLLOWUP_UNVERIFIED_NOTICE : DISPOSITION_NOTICE[notice.kind as TuiDisposition]}
+          {(notice.kind === 'steered' || notice.kind === 'followUp-queued') && notice.text && <> — “{notice.text}”</>}
+          <button type="button" className="notice-dismiss" onClick={() => setNotice(null)}>Đóng</button>
+        </p>
+      )}
       {error && <p className="notice error" role="alert">{error}</p>}
     </section>
   )

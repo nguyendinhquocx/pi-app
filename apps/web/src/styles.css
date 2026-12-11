@@ -200,6 +200,7 @@ textarea:focus { outline: none; }
 
 .notice { font-size: 12px; line-height: 18px; color: var(--text-secondary); }
 .notice.error, .notice.success { color: var(--text-secondary); }
+.notice-dismiss { margin-left: 8px; font-size: 11px; color: var(--text-secondary); }
 
 .pair-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 

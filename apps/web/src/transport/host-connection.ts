@@ -25,7 +25,13 @@ export type ConnState = 'idle' | 'connecting' | 'handshaking' | 'online' | 'reco
 
 export class DisconnectedError extends Error {
   readonly code = 'disconnected'
-  constructor(message = 'host connection is not online') {
+  /**
+   * True when the request provably never left this client (offline at call time, or no
+   * channel when the frame was about to be sent) — resending cannot duplicate. False
+   * means the request was in flight when the connection dropped: delivery is ambiguous
+   * and callers must not auto-retry (SPEC-2026-12-07 B3/D unknown-state policy).
+   */
+  constructor(message = 'host connection is not online', readonly beforeSend = false) {
     super(message)
     this.name = 'DisconnectedError'
   }
@@ -206,7 +212,7 @@ export class HostConnection {
   }
 
   async request<M extends RemoteMethod>(method: M, params: MethodParams<M>): Promise<MethodResult<M>> {
-    if (!this.online || !this.channel) throw new DisconnectedError()
+    if (!this.online || !this.channel) throw new DisconnectedError(undefined, true)
     const schema = REMOTE_METHODS[method]
     const id = `w${++this.reqId}`
     const frame = makeReq(id, method, schema.params.parse(params))
@@ -532,7 +538,7 @@ export class HostConnection {
   }
 
   private sendEncrypted(frame: Frame): void {
-    if (!this.channel || !this.ws) throw new DisconnectedError()
+    if (!this.channel || !this.ws) throw new DisconnectedError(undefined, true)
     this.ws.send(this.channel.encrypt(frame))
   }
 }

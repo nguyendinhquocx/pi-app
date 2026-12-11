@@ -439,7 +439,9 @@ export async function rpc<M extends RemoteMethod>(
   try {
     return (await conn.request(method, params)) as MethodResult<M>
   } catch (e) {
-    if (e instanceof DisconnectedError) throw new Error('Mất kết nối với host — đang thử kết nối lại')
+    // Keep the typed error: `beforeSend` distinguishes "never left this client" from an
+    // ambiguous in-flight drop, which the send path needs for its no-auto-retry policy.
+    if (e instanceof DisconnectedError) throw new DisconnectedError('Mất kết nối với host — đang thử kết nối lại', e.beforeSend)
     if (e instanceof RpcRejectedError) {
       if (e.rpcError.code === 'writer_conflict') throw new Error('Session đang có writer khác chạy — chỉ xem, chờ handoff')
       if (e.rpcError.code === 'owner_unavailable') throw new Error('Không chứng minh được quyền ghi (strict mode) — thử lại')
