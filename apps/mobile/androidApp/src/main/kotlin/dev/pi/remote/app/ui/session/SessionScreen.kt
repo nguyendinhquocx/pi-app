@@ -78,6 +78,8 @@ import androidx.compose.ui.unit.dp
 import dev.pi.remote.R
 import dev.pi.remote.app.data.RemoteRepository
 import dev.pi.remote.app.data.SendOutcome
+import dev.pi.remote.app.data.TuiNoticeState
+import dev.pi.remote.app.data.TuiSend
 import dev.pi.remote.app.theme.Pi
 import dev.pi.remote.app.theme.PiIcon
 import dev.pi.remote.app.theme.PiIcons
@@ -121,12 +123,16 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val settingsVersion by repo.settingsVersion.collectAsState()
     val syncVersion by repo.syncVersion.collectAsState()
     val pendingSends by repo.pendingSends.collectAsState()
+    val writerOwner by repo.writerOwner.collectAsState()
     val scope = rememberCoroutineScope()
     val timeline = timelines[sessionId]
     val sessionReady = remember(sessionId, timeline, syncVersion) { timeline != null && repo.canSendSession(sessionId) }
     val summary = inbox.sessions.firstOrNull { canonicalSessionKey(it.sessionKey) == sessionId }
     var draft by remember(sessionKey) { mutableStateOf(TextFieldValue("")) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // TUI-inject disposition notice (spec §D). Draft + notice are memory-only state: a
+    // process restart loses both while the turn may already run in the TUI (documented).
+    var tuiNotice by remember { mutableStateOf<TuiNoticeState?>(null) }
     var sheet by remember { mutableStateOf<String?>(null) }
     var caps by remember { mutableStateOf<List<CapabilityRow>>(emptyList()) }
     var cache by remember { mutableStateOf<String?>(null) }
@@ -225,8 +231,65 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         draft = TextFieldValue(merged, androidx.compose.ui.text.TextRange(merged.length))
     }
     val maybeLost = stringResource(R.string.maybe_not_sent)
+    // TUI-inject copy (spec §D), resolved once per composition for use in callbacks.
+    val tuiStopSent = stringResource(R.string.tui_stop_sent)
+    val tuiBusyCopy = stringResource(R.string.tui_busy)
+    val tuiUnknownCopy = stringResource(R.string.tui_unknown_state)
+    val tuiSlashCopy = stringResource(R.string.tui_slash_not_supported)
+    val tuiStaleCopy = stringResource(R.string.tui_stale_owner)
+    val tuiNotSupportedCopy = stringResource(R.string.tui_not_supported)
+    val tuiAbortedCopy = stringResource(R.string.tui_notice_aborted)
+    val tuiScheduledCopy = stringResource(R.string.tui_notice_scheduled)
+    val tuiSteeredCopy = stringResource(R.string.tui_notice_steered)
+    val tuiFollowupCopy = stringResource(R.string.tui_notice_followup)
+    val tuiHandledCopy = stringResource(R.string.tui_notice_handled)
+    /** Definitive host rejection codes → §D copy; null keeps the host message verbatim. */
+    fun tuiCodeCopy(code: String?): String? = when (code) {
+        "busy" -> tuiBusyCopy
+        "unknown_state" -> tuiUnknownCopy
+        "slash_not_supported" -> tuiSlashCopy
+        "generation_stale", "not_owner" -> tuiStaleCopy
+        "not_supported" -> tuiNotSupportedCopy
+        "aborted_before_start" -> tuiAbortedCopy
+        else -> null
+    }
+    fun tuiDispositionCopy(kind: String): String = when (kind) {
+        "scheduled" -> tuiScheduledCopy
+        "steered" -> tuiSteeredCopy
+        "handled" -> tuiHandledCopy
+        else -> tuiFollowupCopy
+    }
+    /** Mutation rejections on TUI-owned sessions surface the §D banner copy, not raw host text. */
+    fun mutationFailureCopy(t: Throwable?, fallback: String): String =
+        if ((t as? HostConnection.CallException)?.code == "not_supported") tuiNotSupportedCopy else fallback
+    val tuiFollowupUnverified = stringResource(R.string.tui_followup_unverified)
+    /** Answered-turn count driving the §D clear/warn transitions. */
+    val replyRev = timeline?.turns?.count { it.answer.isNotBlank() } ?: 0
+    val replyRevNow by androidx.compose.runtime.rememberUpdatedState(replyRev)
 
     LaunchedEffect(sessionId, ready) { repo.openSession(sessionId) }
+    // Writer-owner hint (spec C): poll on open and whenever sessions.update refreshes this
+    // row; the repository refuses to call the method without the tuiInject hello feature.
+    LaunchedEffect(sessionId, ready, summary?.updatedAt) {
+        if (ready) repo.pollWriterOwner(sessionId)
+    }
+    // scheduled clears when the assistant reply lands (spec §D).
+    LaunchedEffect(replyRev, tuiNotice?.kind, tuiNotice?.sentAt) {
+        val n = tuiNotice ?: return@LaunchedEffect
+        if (TuiSend.scheduledReplyArrived(n.kind, replyRev, n.replyRevAtSend)) tuiNotice = null
+    }
+    // followUp-queued escalates to the unverified warning after 60s without a new reply.
+    LaunchedEffect(tuiNotice?.kind, tuiNotice?.sentAt) {
+        val n = tuiNotice ?: return@LaunchedEffect
+        if (n.kind != "followUp-queued" || n.warned) return@LaunchedEffect
+        kotlinx.coroutines.delay(TuiSend.FOLLOWUP_WARN_MS)
+        val cur = tuiNotice
+        if (cur != null && cur.sentAt == n.sentAt &&
+            TuiSend.shouldWarnFollowUp(cur.kind, cur.sentAt, cur.warned, replyRevNow, cur.replyRevAtSend, System.currentTimeMillis())
+        ) {
+            tuiNotice = cur.copy(warned = true)
+        }
+    }
     LaunchedEffect(sessionKey, ready, settingsVersion) {
         if (ready) {
             caps = repo.capabilities(sessionKey)
@@ -280,6 +343,11 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     }
     androidx.compose.runtime.DisposableEffect(sessionId) { onDispose { repo.closeSession(sessionId) } }
 
+    val tuiNoticeText = tuiNotice?.let { n ->
+        val base = if (n.warned) tuiFollowupUnverified else tuiDispositionCopy(n.kind)
+        if ((n.kind == "steered" || n.kind == "followUp-queued") && n.text.isNotBlank()) "$base — “${n.text}”" else base
+    }
+
     SessionContent(
         title = timeline?.title?.ifEmpty { null } ?: summary?.title?.ifEmpty { null } ?: stringResource(R.string.session_untitled),
         project = summary?.projectId?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty(),
@@ -289,6 +357,9 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         draft = draft,
         onDraft = { draft = it },
         notice = notice,
+        writerOwnerKind = writerOwner?.kind,
+        tuiNoticeText = tuiNoticeText,
+        onDismissTuiNotice = { tuiNotice = null },
         toolsOn = caps.count { it.enabled },
         deferredUi = deferred,
         pendingSends = pendingSends[sessionId].orEmpty(),
@@ -296,10 +367,15 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         onRetryPending = { messageId ->
             scope.launch {
                 when (val r = repo.retryPendingSend(sessionId, messageId)) {
-                    SendOutcome.Sent -> notice = null
+                    is SendOutcome.Sent -> {
+                        notice = null
+                        tuiNotice = r.disposition?.let { d ->
+                            TuiNoticeState(kind = d, text = "", sentAt = System.currentTimeMillis(), replyRevAtSend = replyRev)
+                        }
+                    }
                     SendOutcome.Unknown -> notice = maybeLost
                     SendOutcome.SessionNotReady -> notice = sessionSyncing
-                    is SendOutcome.Failed -> notice = r.message
+                    is SendOutcome.Failed -> notice = tuiCodeCopy(r.code) ?: r.message
                 }
             }
         },
@@ -335,7 +411,14 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                     draft = TextFieldValue("")
                     attachments.clear()
                     when (val r = repo.send(sessionId, text, mode)) {
-                        SendOutcome.Sent -> notice = null
+                        is SendOutcome.Sent -> {
+                            notice = null
+                            // Routed into the TUI (spec §D): the notice carries the disposition
+                            // (and the original text for steered/followUp); legacy accepts clear it.
+                            tuiNotice = r.disposition?.let { d ->
+                                TuiNoticeState(kind = d, text = text, sentAt = System.currentTimeMillis(), replyRevAtSend = replyRev)
+                            }
+                        }
                         SendOutcome.Unknown -> notice = maybeLost
                         SendOutcome.SessionNotReady -> {
                             notice = sessionSyncing
@@ -343,7 +426,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                             attachments.addAll(sent)
                         }
                         is SendOutcome.Failed -> {
-                            notice = r.message
+                            notice = tuiCodeCopy(r.code) ?: r.message
                             draft = TextFieldValue(typed)
                             attachments.addAll(sent)
                         }
@@ -356,11 +439,15 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             if (!stopping) {
                 stopping = true
                 scope.launch {
-                    val restored = repo.abort(sessionKey)
-                    if (restored == null) {
+                    val outcome = repo.abort(sessionKey)
+                    if (outcome == null) {
                         stopping = false
                         notice = stopFailed
-                    } else restore(restored)
+                    } else {
+                        restore(outcome.restored)
+                        // Bridge lane accepted the signal — never claim the TUI run stopped.
+                        if (outcome.tuiAbortAccepted) notice = tuiStopSent
+                    }
                 }
             }
         },
@@ -400,7 +487,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                         if (body.isNotBlank()) repo.share(SharedContent(body, emptyList()))
                         onOpenSession(r.sessionKey)
                     }
-                    .onFailure { notice = forkFailed.replace("%s", it.message ?: "") }
+                    .onFailure { notice = mutationFailureCopy(it, forkFailed.replace("%s", it.message ?: "")) }
             }
         },
         changes = changes,
@@ -413,7 +500,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                         if (body.isNotBlank()) draft = TextFieldValue(body, androidx.compose.ui.text.TextRange(body.length))
                         notice = null
                     }
-                    .onFailure { notice = rewindFailed.replace("%s", it.message ?: "") }
+                    .onFailure { notice = mutationFailureCopy(it, rewindFailed.replace("%s", it.message ?: "")) }
             }
         },
         onDequeue = { scope.launch { repo.dequeue(sessionKey)?.let(::restore) } },
@@ -442,7 +529,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                 scope.launch {
                     repo.switchBranch(sessionKey, leaf)
                         .onSuccess { notice = null; branches = null; loadBranches() }
-                        .onFailure { notice = switchFailed.replace("%s", it.message ?: "") }
+                        .onFailure { notice = mutationFailureCopy(it, switchFailed.replace("%s", it.message ?: "")) }
                 }
             },
             onDismiss = { branchSheet = false },
@@ -582,6 +669,11 @@ fun SessionContent(
     loadDetail: suspend (ToolStep) -> String?,
     listState: LazyListState = rememberLazyListState(),
     initialExpanded: Set<String> = emptySet(),
+    /** Writer-owner display hint (spec C): `tui` adds the ownership cue to the subtitle. */
+    writerOwnerKind: String? = null,
+    /** Rendered TUI disposition notice text (spec §D), null when no notice is active. */
+    tuiNoticeText: String? = null,
+    onDismissTuiNotice: () -> Unit = {},
 ) {
     val turns = timeline?.turns.orEmpty()
     val state = timeline?.state
@@ -652,9 +744,10 @@ fun SessionContent(
                         running -> Pi.c.blue to stringResource(R.string.status_running)
                         else -> Pi.c.fg3 to stringResource(R.string.status_idle)
                     }
+                    val tuiCue = if (writerOwnerKind == "tui") stringResource(R.string.tui_owned_cue) else ""
                     Dot(color, 6.dp)
                     Spacer(Modifier.width(6.dp))
-                    Text(listOf(project, text).filter { it.isNotEmpty() }.joinToString(" · "), style = Pi.t.meta.copy(color = Pi.c.fg3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(listOf(project, text, tuiCue).filter { it.isNotEmpty() }.joinToString(" · "), style = Pi.t.meta.copy(color = Pi.c.fg3), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             },
             onBack = onBack,
@@ -662,6 +755,7 @@ fun SessionContent(
         ) { IconAction(PiIcons.More, stringResource(R.string.panel_title), { settlePanel(-1000f) }) }
         ConnectionBanner(connection, onRetry)
         notice?.let { Banner(it) }
+        tuiNoticeText?.let { Banner(it, action = stringResource(R.string.tui_dismiss), onAction = onDismissTuiNotice) }
         if (!canWrite) Banner(stringResource(R.string.readonly))
         else if (!sessionReady && connection is HostConnection.State.Ready) Banner(stringResource(R.string.session_syncing))
 

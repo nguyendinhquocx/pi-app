@@ -29,6 +29,7 @@ import dev.pi.remote.protocol.SettingsChanged
 import dev.pi.remote.protocol.ToolDetailResult
 import dev.pi.remote.protocol.TurnPatchEvent
 import dev.pi.remote.protocol.UiDismiss
+import dev.pi.remote.protocol.WriterOwnerInfo
 import dev.pi.remote.protocol.UiRequest
 import dev.pi.remote.protocol.UiResponse
 import dev.pi.remote.sync.ApplyResult
@@ -71,11 +72,13 @@ data class InboxState(
 )
 
 sealed interface SendOutcome {
-    data object Sent : SendOutcome
+    /** Accepted; [disposition] is the trusted TUI-inject disposition (spec §D) or null on the legacy lane. */
+    data class Sent(val disposition: String? = null) : SendOutcome
     data object SessionNotReady : SendOutcome
     /** The socket dropped before the answer: the message may or may not have arrived. */
     data object Unknown : SendOutcome
-    data class Failed(val message: String) : SendOutcome
+    /** Definitive rejection: the draft is restored by the caller. [code] maps to §D copy when present. */
+    data class Failed(val message: String, val code: String? = null) : SendOutcome
 }
 
 /**
@@ -106,6 +109,9 @@ class RemoteRepository(
     private val _pendingSends = MutableStateFlow<Map<String, List<PendingSend>>>(emptyMap())
     /** Per-session optimistic bubbles, tracked until a matching host turn is observed. */
     val pendingSends: StateFlow<Map<String, List<PendingSend>>> = _pendingSends
+    private val _writerOwner = MutableStateFlow<WriterOwnerInfo?>(null)
+    /** Passive writer-owner hint for the open session (spec C); display-only, polled by the UI. */
+    val writerOwner: StateFlow<WriterOwnerInfo?> = _writerOwner
     private val timelineSyncLock = Any()
     /** Mutable reducer state is owned by timelineSyncLock; UI observes the immutable StateFlow. */
     private val timelineSync = HashMap<String, SessionTimelineSync>()
@@ -750,19 +756,34 @@ class RemoteRepository(
         retainPendingOnFailure: Boolean = false,
     ): SendOutcome {
         return try {
-            val result = a.send(key, text, mode, messageId)
-            if (!result.accepted) {
+            val result = a.send(key, text, mode, messageId, TuiSend.capsFor(hello?.features))
+            val disposition = TuiSend.dispositionOf(result.tuiOwned, result.disposition)
+            if (!result.accepted || disposition == "aborted_before_start") {
+                // Definitive non-delivery: aborted_before_start never entered the transcript,
+                // so the pending bubble must not pretend it is on its way (spec §D).
                 pending?.let {
                     updatePending(key, it.messageId) { current ->
                         if (retainPendingOnFailure) current.copy(status = PendingSendStatus.Unknown) else null
                     }
                 }
-                SendOutcome.Failed("host did not accept the message")
+                if (disposition == "aborted_before_start") SendOutcome.Failed("aborted_before_start", code = "aborted_before_start")
+                else SendOutcome.Failed("host did not accept the message")
             } else {
                 pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Accepted) } }
                 pending?.let { schedulePendingReconcile(key) }
-                SendOutcome.Sent
+                SendOutcome.Sent(disposition)
             }
+        } catch (e: HostConnection.CallException) {
+            // Coded host rejection (spec §D): Failed restores the draft in the UI; an
+            // unknown_state keeps the pending bubble Unknown so an explicit retry reuses
+            // the same messageId and host dedupe can replay instead of double-sending.
+            val keepUnknown = retainPendingOnFailure || e.code == "unknown_state"
+            pending?.let {
+                updatePending(key, it.messageId) { current ->
+                    if (keepUnknown) current.copy(status = PendingSendStatus.Unknown) else null
+                }
+            }
+            SendOutcome.Failed(e.message ?: "send failed", code = e.code)
         } catch (e: HostConnection.ConnectionLost) {
             pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Unknown) } }
             pending?.let { schedulePendingReconcile(key) }
@@ -800,8 +821,25 @@ class RemoteRepository(
         }
     }
 
-    /** Queued texts the host pulled back, or null when the stop did not reach it. */
-    suspend fun abort(rawKey: String): List<String>? = runCatching { api?.abort(sessionKey(rawKey))?.let { it.restored.orEmpty() } }.getOrNull()
+    /** Stop outcome for the open session: restored queue texts plus bridge-lane honesty (spec §D). */
+    suspend fun abort(rawKey: String): AbortOutcome? = runCatching {
+        api?.abort(sessionKey(rawKey), TuiSend.capsFor(hello?.features))?.let {
+            AbortOutcome(restored = it.restored.orEmpty(), tuiAbortAccepted = it.tuiAbortAccepted == true, aborted = it.aborted)
+        }
+    }.getOrNull()
+
+    /**
+     * Poll `session.writerOwners` for display (spec C/T9). Only ever called behind the
+     * `tuiInject` hello feature — an old host never sees the method. Failures clear the hint.
+     */
+    suspend fun pollWriterOwner(rawKey: String) {
+        val a = api ?: return
+        if (TuiSend.capsFor(hello?.features) == null) {
+            _writerOwner.value = null
+            return
+        }
+        _writerOwner.value = runCatching { a.writerOwners(sessionKey(rawKey)) }.getOrNull()
+    }
 
     private val commandCache = HashMap<String, Pair<Long, List<CommandInfo>>>()
 
