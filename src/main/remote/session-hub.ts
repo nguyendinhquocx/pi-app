@@ -517,6 +517,19 @@ export class SessionHub {
     return out
   }
 
+  /** Fresh per-file fast-path re-check (watcher flip-away race guard): visible (subscriber
+   *  or renderer) AND still TUI-owned through a live v2 bridge. Plain resolve — the watcher
+   *  calls this at most once per file it is about to fast-gate, inside its tick budget. */
+  fastPathStillEligible(sessionFile: string): boolean {
+    if (!isTuiPromptInjectEnabled()) return false
+    const key = normalizeSessionFileKey(sessionFile)
+    const visibleFile = currentVisibleSessionFile()
+    const visible = (visibleFile ? normalizeSessionFileKey(visibleFile) === key : false) || (this.entries.get(key)?.subscribers.size ?? 0) > 0
+    if (!visible) return false
+    const info = this.writerOwnerFor(sessionFile)
+    return info.kind === 'tui' && (info.bridgeState === 'present' || info.bridgeState === 'verified-owner')
+  }
+
   /**
    * Watcher dir-signal (spec C): bridge discovery appeared/vanished for some pathHashes.
    * Affected tracked sessions are re-resolved synchronously inside this call (their cache

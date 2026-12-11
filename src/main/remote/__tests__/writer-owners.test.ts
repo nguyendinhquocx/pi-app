@@ -361,6 +361,20 @@ describe('fastPathSessionFiles (T6)', () => {
     expect(hub.fastPathSessionFiles()).toEqual([])
   })
 
+  it('fastPathStillEligible: fresh re-check follows flip-away, flip-back, and close', async () => {
+    await tuiSignals()
+    const c = await openVisible()
+    expect(hub.fastPathStillEligible(sessionFile)).toBe(true)
+    await rm(join(bridgeDir, `${pathHash}.json`), { force: true })
+    await writeLease(leaseRecord({ owner_kind: 'lix-worker', owner_epoch: 8 }))
+    expect(hub.fastPathStillEligible(sessionFile)).toBe(false)
+    await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 9, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
+    await writeDiscovery(discoveryV2())
+    expect(hub.fastPathStillEligible(sessionFile)).toBe(true)
+    hub.close(c, sessionFile)
+    expect(hub.fastPathStillEligible(sessionFile)).toBe(false)
+  })
+
   it('visible via the desktop renderer session => included without any subscriber or hub entry', async () => {
     await tuiSignals()
     // No authorize/open: the hub has NO entry for this session yet. The renderer-visible
@@ -405,6 +419,7 @@ describe('fastPathSessionFiles (T6)', () => {
     await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
     await writeDiscovery(discoveryV2())
     const revBefore = hub.writerOwnerEpochRevision()
+    listClient.events.length = 0 // drop pre-flip noise: only a NEW sessions.update may satisfy the assertion below
     await watcher.tickFastPath()
     // Pure-read revision first: the tick itself must have bumped it (writerOwnerFor below
     // re-resolves and could otherwise mask a tick that missed the flip).
@@ -414,7 +429,7 @@ describe('fastPathSessionFiles (T6)', () => {
     expect(after.epoch).toBeGreaterThan(before.epoch)
     expect(hub.fastPathSessionFiles()).toEqual([sessionFile])
     await vi.waitFor(() => {
-      expect(listClient.events.some((e) => e.m === 'sessions.update')).toBe(true)
+      expect(listClient.events.some((e) => e.m === 'sessions.update' && JSON.stringify(e.p).includes(sessionFile))).toBe(true)
     })
 
     await rm(join(bridgeDir, `${pathHash}.json`), { force: true })
@@ -455,11 +470,12 @@ describe('fastPathSessionFiles (T6)', () => {
     const revBefore = hub.writerOwnerEpochRevision()
     await writeLease(leaseRecord({ owner_kind: 'tui', owner_epoch: 6, process_start_utc: '2026-12-10T00:00:00.000000Z' }))
     await writeDiscovery(discoveryV2())
+    listClient.events.length = 0 // drop pre-flip noise: only a NEW sessions.update may satisfy the assertion below
     await watcher.tickFastPath()
     // No writerOwnerFor call before these assertions: notification must come from the tick.
     expect(hub.writerOwnerEpochRevision()).toBeGreaterThan(revBefore)
     await vi.waitFor(() => {
-      expect(listClient.events.some((e) => e.m === 'sessions.update')).toBe(true)
+      expect(listClient.events.some((e) => e.m === 'sessions.update' && JSON.stringify(e.p).includes(sessionFile))).toBe(true)
     })
   })
 

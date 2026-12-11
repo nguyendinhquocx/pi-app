@@ -49,6 +49,14 @@ export interface ExternalChangeTarget {
    * latest fast-tick result for its gate decision instead of re-resolving.
    */
   fastPathSessionFiles?(): string[]
+  /**
+   * Fresh per-file re-check consulted right before the watcher applies the 1s fast gate
+   * (spec C/T6 flip-away race guard): an ownership flip/close landing during the tick's
+   * stat await must demote the file to the 5s baseline gate immediately. Optional — absent
+   * means the watcher trusts the tick's collected eligible set. Any throw fails closed to
+   * the baseline gate.
+   */
+  fastPathStillEligible?(sessionFile: string): boolean
 }
 
 const POLL_MS = 3000
@@ -257,12 +265,22 @@ export class SessionFileWatcher {
       this.fastEligibleKeys.clear()
       return
     }
-    const eligible = this.collectFastPathFiles()
-    if (!eligible.length) return
+    // Budget first, guard before the eligibility scan: the scan resolves ownership with
+    // synchronous fs reads, so it must run INSIDE the tick budget + polling guard — a slow
+    // scan then defers fast work (and queues a full tick) instead of blocking unguarded
+    // in front of the full-tick timer. The scan itself stays sync (hub resolution is sync
+    // by design, lease registry already capped); the deadline bounds what happens after it.
+    const deadlineAt = this.now() + FAST_TICK_BUDGET_MS
     this.polling = true
     this.pollingKind = 'fast'
     try {
-      await this.pollFastOnce(eligible)
+      const eligible = this.collectFastPathFiles()
+      if (!eligible.length) return
+      if (this.now() > deadlineAt) {
+        externalWatchTrace('fastpath', 'eligibility scan exhausted the tick budget; fast work deferred to next tick')
+        return
+      }
+      await this.pollFastOnce(eligible, deadlineAt)
     } finally {
       this.polling = false
       this.pollingKind = null
@@ -296,6 +314,17 @@ export class SessionFileWatcher {
     return out
   }
 
+  /** Fresh per-file eligibility re-check (flip-away race guard): targets with a
+   *  `fastPathStillEligible` resolve ownership again; others fall back to the tick's
+   *  collected set. Any throw fails closed to the baseline gate. */
+  private fastEligibleNow(target: ExternalChangeTarget, file: string, key: string): boolean {
+    try {
+      return target.fastPathStillEligible ? target.fastPathStillEligible(file) : this.fastEligibleKeys.has(key)
+    } catch {
+      return false
+    }
+  }
+
   /** At most MAX_FAST_PER_TICK files per fast tick; a larger eligible set rotates round-robin.
    *  Also returns the rotation start so a deadline-deferred file can become next tick's head. */
   private selectFastFiles<T>(files: T[]): { picked: T[]; start: number } {
@@ -309,9 +338,8 @@ export class SessionFileWatcher {
     return { picked, start }
   }
 
-  private async pollFastOnce(eligible: Array<{ key: string; file: string; target: ExternalChangeTarget }>): Promise<void> {
+  private async pollFastOnce(eligible: Array<{ key: string; file: string; target: ExternalChangeTarget }>, deadlineAt: number): Promise<void> {
     const { picked, start } = this.selectFastFiles(eligible)
-    const deadlineAt = this.now() + FAST_TICK_BUDGET_MS
     const signals: SessionFileChangeSignal[] = []
     // Interleaved stat -> reconcile per file (not stat-all then reconcile-all): with slow
     // stats, a two-phase tick could burn the whole budget statting and reconcile nothing,
@@ -333,7 +361,10 @@ export class SessionFileWatcher {
       }
       const state = this.stateFor(key)
       if (state.lastRereadStamp === stamp) continue
-      if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < FAST_REREAD_GATE_MS) continue
+      // Revalidate right before applying the fast gate: an ownership flip/close/flag-off
+      // landing during the stat await must fall back to the 5s baseline gate on this tick.
+      const gateMs = this.fastPathEnabled() && this.fastEligibleNow(target, file, key) ? FAST_REREAD_GATE_MS : REREAD_GATE_MS
+      if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < gateMs) continue
       if (this.now() > deadlineAt) {
         deferredAt = j
         break
@@ -440,7 +471,7 @@ export class SessionFileWatcher {
       for (const [key, stamp] of stamps) {
         const state = this.stateFor(key)
         if (state.lastRereadStamp === stamp) continue // nothing new on disk
-        const gateMs = fastKeys.has(key) ? FAST_REREAD_GATE_MS : REREAD_GATE_MS
+        const gateMs = fastKeys.has(key) && this.fastEligibleNow(target, rawPaths.get(key) as string, key) ? FAST_REREAD_GATE_MS : REREAD_GATE_MS
         if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < gateMs) continue // gate closed; retry next tick
         changes.push({ key, stamp, file: rawPaths.get(key) as string, target, mtimeMs: Number(stamp.slice(0, stamp.indexOf(':'))) || 0 })
       }
@@ -495,8 +526,20 @@ export class SessionFileWatcher {
       now = new Set()
     } else {
       try {
-        const entries = await withTimeout(readdir(dir), Math.min(STAT_TIMEOUT_MS, Math.max(1, timeoutMs)), () => null)
-        now = new Set((entries ?? []).filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -'.json'.length)))
+      type DirRead = { state: 'ok'; entries: string[] } | { state: 'error' } | { state: 'timeout' }
+      const read = await withTimeout<DirRead>(
+        readdir(dir).then((entries): DirRead => ({ state: 'ok', entries })).catch((): DirRead => ({ state: 'error' })),
+        Math.min(STAT_TIMEOUT_MS, Math.max(1, timeoutMs)),
+        () => ({ state: 'timeout' }),
+      )
+      if (read.state === 'timeout') {
+        // Timeout ≠ empty dir: keep the previous baseline and emit no diff this tick
+        // (treating it as empty would false-report every bridge as vanished, then
+        // appeared again next tick — owner churn and spurious epoch bumps).
+        externalWatchTrace('bridge', 'discovery poll timed out; keeping previous baseline, no diff emitted')
+        return
+      }
+      now = read.state === 'ok' ? new Set(read.entries.filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -'.json'.length))) : new Set()
       } catch {
         now = new Set()
       }

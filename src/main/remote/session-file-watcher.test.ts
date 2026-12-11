@@ -1,5 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+
+// Controllable readdir hang for the discovery-timeout regression test (all other
+// fs/promises functions stay real via importOriginal spread).
+const readdirCtl = vi.hoisted(() => ({ hang: false }))
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readdir: (...args: Parameters<typeof actual.readdir>) =>
+      readdirCtl.hang ? new Promise<never>(() => {}) : actual.readdir(...args),
+  }
+})
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FAST_POLL_MS, FAST_REREAD_GATE_MS, FAST_TICK_BUDGET_MS, MAX_FAST_PER_TICK, SessionFileWatcher, registerExternalChangeTarget, registeredExternalChangeTargetCount, type ExternalChangeTarget, type SessionFileChangeSignal } from './session-file-watcher'
@@ -681,5 +693,86 @@ describe('SessionFileWatcher fast-path (T6)', () => {
     expect([bP50, bP95]).toEqual([4500, 5900])
     expect([fP50, fP95]).toEqual([500, 900])
     expect(fP95).toBeLessThan(bP95)
+  })
+})
+
+describe('SessionFileWatcher parent-gate regressions (T6 reviews)', () => {
+  it('eligibility scan blowing the tick budget defers fast work and still queues the full tick', async () => {
+    const wRef: { current?: SessionFileWatcher } = {}
+    let scans = 0
+    const t = target({
+      fastPathSessionFiles: () => {
+        scans++
+        if (scans === 1) {
+          clock += FAST_TICK_BUDGET_MS + 1 // the scan itself burned the whole tick budget
+          void wRef.current?.tick() // full tick lands mid-scan: must queue behind the guard, not deadlock/drop
+        }
+        return scans === 1 ? [file] : []
+      },
+    })
+    const w = watcher(t)
+    wRef.current = w
+    await w.tick() // first sighting at t=0
+    expect(reads).toBe(1)
+    await touch('b', 1000)
+    clock = 1000
+    await w.tickFastPath() // scan jumps clock past the deadline: zero fast reconciles this tick
+    expect(reads).toBe(1)
+    clock = 6000
+    await w.tick() // watcher un-wedged: full tick progresses normally afterwards
+    expect(reads).toBe(2)
+  })
+
+  it('flip-away revalidation demotes to the 5s gate inside the fast tick', async () => {
+    const t = target({
+      fastPathSessionFiles: () => [file],
+      fastPathStillEligible: () => false, // ownership flipped away after collect
+    })
+    const w = watcher(t)
+    await w.tick() // sighting at t=0, gate committed at 0
+    expect(reads).toBe(1)
+    await touch('b', 2000)
+    clock = 2000
+    await w.tickFastPath() // 1s fast gate would open; demoted 5s baseline gate stays closed
+    expect(reads).toBe(1)
+    clock = 6000
+    await w.tickFastPath() // baseline gate open now
+    expect(reads).toBe(2)
+  })
+
+  it('discovery poll timeout keeps the baseline (no false vanish/appear churn)', async () => {
+    const discoveryDir = join(dir, 'bridge')
+    await mkdir(discoveryDir, { recursive: true })
+    await writeFile(join(discoveryDir, 'abc.json'), '{}', 'utf8')
+    const calls: Array<{ appeared: string[]; vanished: string[] }> = []
+    const t = target({
+      fastPathSessionFiles: () => [file],
+      onExternalChange: async (f) => {
+        reads++
+        clock += 1999 // burn (deadline-1ms) of fast budget inside every reconcile
+        return { status: 'processed', signal: { sessionFile: f, running: false } }
+      },
+      onBridgeDiscoveryChange: (appeared, vanished) => {
+        calls.push({ appeared, vanished })
+      },
+    })
+    cleanups.push(registerExternalChangeTarget(t))
+    const w = new SessionFileWatcher(() => {}, () => clock, () => discoveryDir)
+    await w.tick() // seeds discovery baseline {abc} silently; first sighting reconciles (gate commits at t=1999)
+    expect(calls).toEqual([])
+    expect(reads).toBe(1)
+    await touch('b', 3000)
+    clock = 3000
+    readdirCtl.hang = true
+    try {
+      await w.tickFastPath() // fast gate open (3000-1999>=1000); reconcile burns to deadline-1ms; discovery readdir hangs -> 1ms timeout
+    } finally {
+      readdirCtl.hang = false
+    }
+    expect(reads).toBe(2)
+    expect(calls).toEqual([]) // timeout must NOT report abc vanished
+    await rm(join(discoveryDir, 'abc.json'))
+    await w.tick() // baseline survived the timeout: the real removal now diffs exactly once
+    expect(calls).toEqual([{ appeared: [], vanished: ['abc'] }])
   })
 })
