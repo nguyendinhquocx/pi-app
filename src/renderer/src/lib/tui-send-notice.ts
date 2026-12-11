@@ -39,22 +39,42 @@ export interface TuiNoticeTimingInput {
   warned: boolean
   assistantCount: number
   assistantCountAtSend: number
+  /** The queued text has been consumed (appears as a new user item) — proven delivery. */
+  consumed: boolean
   now: number
 }
 
-/** True once a `followUp-queued` notice must escalate to the unverified warning. */
+/**
+ * True once a `followUp-queued` notice must escalate to the unverified warning. Delivery
+ * proof is the queued text appearing as a NEW user item in the timeline (consumed), not
+ * merely "some reply happened" — the running turn finishing must not mask a lost followUp.
+ */
 export function shouldWarnFollowUpUnverified(input: TuiNoticeTimingInput): boolean {
   return (
     input.kind === 'followUp-queued' &&
     !input.warned &&
-    input.now - input.sentAt >= TUI_FOLLOWUP_WARN_MS &&
-    input.assistantCount === input.assistantCountAtSend
+    !input.consumed &&
+    input.now - input.sentAt >= TUI_FOLLOWUP_WARN_MS
   )
 }
 
 /** `scheduled` clears when the assistant reply lands in the timeline (spec §D). */
 export function scheduledReplyArrived(input: TuiNoticeTimingInput): boolean {
   return input.kind === 'scheduled' && input.assistantCount > input.assistantCountAtSend
+}
+
+/** Count timeline user items whose trimmed text exactly matches `text` (consumption proof). */
+export function countUserTextOccurrences(
+  items: readonly { type?: unknown; text?: unknown }[],
+  text: string,
+): number {
+  const wanted = text.trim()
+  if (!wanted) return 0
+  let n = 0
+  for (const item of items) {
+    if (item?.type === 'user-message' && typeof item.text === 'string' && item.text.trim() === wanted) n += 1
+  }
+  return n
 }
 
 /** Count assistant replies currently visible (streaming partials still count as one item). */

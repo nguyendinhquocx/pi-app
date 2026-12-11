@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { normalizeSessionFileKey } from '@renderer/lib/session-file-key'
-import { countAssistantReplies, scheduledReplyArrived, shouldWarnFollowUpUnverified } from '@renderer/lib/tui-send-notice'
+import { countAssistantReplies, countUserTextOccurrences, scheduledReplyArrived, shouldWarnFollowUpUnverified } from '@renderer/lib/tui-send-notice'
 import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import { useUIStore } from '@renderer/stores/ui-store'
 
@@ -29,6 +29,8 @@ export function ComposerTuiNotice() {
   const markWarned = useTuiSendNoticeStore((s) => s.markWarned)
   const sessionFile = useUIStore((s) => s.historySessionFile)
   const assistantCount = useUIStore((s) => countAssistantReplies(s.timelineItems))
+  const noticeText = notice?.text ?? ''
+  const userTextCount = useUIStore((s) => countUserTextOccurrences(s.timelineItems, noticeText))
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -48,16 +50,18 @@ export function ComposerTuiNotice() {
       warned: notice.warned,
       assistantCount,
       assistantCountAtSend: notice.assistantCountAtSend,
+      consumed: userTextCount > notice.userTextCountAtSend,
       now: Date.now(),
     }
     if (scheduledReplyArrived(timing)) clearNotice(sessionFile)
     else if (shouldWarnFollowUpUnverified(timing)) markWarned(sessionFile)
-  }, [notice, sessionFile, assistantCount, now, clearNotice, markWarned])
+  }, [notice, sessionFile, assistantCount, userTextCount, now, clearNotice, markWarned])
 
   if (!notice || !sessionFile) return null
 
   const warned = notice.warned
-  const showText = (notice.kind === 'steered' || notice.kind === 'followUp-queued') && notice.text.trim()
+  // Original text stays visible in the notice until reply/dismiss (spec §D draft column).
+  const showText = notice.kind !== 'handled' && notice.kind !== 'aborted_before_start' && notice.text.trim()
   const label = warned && notice.kind === 'followUp-queued'
     ? t('composer:tuiNotice.followUpUnverified')
     : t(`composer:tuiNotice.${notice.kind}`)

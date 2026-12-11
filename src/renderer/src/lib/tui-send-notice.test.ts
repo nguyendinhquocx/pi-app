@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   countAssistantReplies,
+  countUserTextOccurrences,
   isTuiInFlightKind,
   scheduledReplyArrived,
   shouldWarnFollowUpUnverified,
@@ -44,18 +45,22 @@ describe('followUp 60s unverified warning (spec §D)', () => {
     sentAt: 1_000_000,
     warned: false,
     assistantCountAtSend: 2,
+    assistantCount: 2,
+    consumed: false,
   }
 
-  it('warns only after 60s with no new reply', () => {
-    expect(shouldWarnFollowUpUnverified({ ...base, assistantCount: 2, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS - 1 })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, assistantCount: 2, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
-    expect(shouldWarnFollowUpUnverified({ ...base, assistantCount: 3, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, assistantCount: 2, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+  it('warns only after 60s while unconsumed', () => {
+    expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS - 1 })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
+    // The running turn finishing (assistantCount growth) must not mask an unconsumed followUp.
+    expect(shouldWarnFollowUpUnverified({ ...base, assistantCount: 3, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
   })
 
   it('never warns for other dispositions', () => {
     expect(
-      shouldWarnFollowUpUnverified({ ...base, kind: 'steered', assistantCount: 2, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS }),
+      shouldWarnFollowUpUnverified({ ...base, kind: 'steered', now: 1_000_000 + TUI_FOLLOWUP_WARN_MS }),
     ).toBe(false)
   })
 
@@ -64,6 +69,19 @@ describe('followUp 60s unverified warning (spec §D)', () => {
     expect(scheduledReplyArrived({ ...at, assistantCount: 2 })).toBe(false)
     expect(scheduledReplyArrived({ ...at, assistantCount: 3 })).toBe(true)
     expect(scheduledReplyArrived({ ...base, assistantCount: 3, now: 0 })).toBe(false)
+  })
+})
+
+describe('countUserTextOccurrences', () => {
+  it('counts exact trimmed user-text matches only', () => {
+    const items = [
+      { type: 'user-message', text: 'later please' },
+      { type: 'user-message', text: ' later please ' },
+      { type: 'user-message', text: 'later please!' },
+      { type: 'assistant-message', text: 'later please' },
+    ]
+    expect(countUserTextOccurrences(items, 'later please')).toBe(2)
+    expect(countUserTextOccurrences(items, '  ')).toBe(0)
   })
 })
 
@@ -101,6 +119,7 @@ describe('tui send notice store', () => {
       text: 'later please',
       sentAt: 42,
       assistantCountAtSend: 1,
+      userTextCountAtSend: 0,
       warned: false,
     })
     expect(tuiNoticeFor('/tmp/A.jsonl')?.text).toBe('later please')

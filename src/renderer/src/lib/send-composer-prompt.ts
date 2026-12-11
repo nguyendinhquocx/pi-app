@@ -2,7 +2,7 @@ import { ipcClient } from '@renderer/lib/ipc-client'
 import { throwIfIpcError } from '@renderer/lib/ipc-result'
 import { useUIStore } from '@renderer/stores/ui-store'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
-import { countAssistantReplies, tuiDispositionOf } from '@renderer/lib/tui-send-notice'
+import { countAssistantReplies, countUserTextOccurrences, tuiDispositionOf } from '@renderer/lib/tui-send-notice'
 import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
 export async function sendComposerPrompt(text: string): Promise<boolean> {
@@ -39,6 +39,7 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
         text: trimmed,
         sentAt: Date.now(),
         assistantCountAtSend: countAssistantReplies(useUIStore.getState().timelineItems ?? []),
+        userTextCountAtSend: countUserTextOccurrences(useUIStore.getState().timelineItems ?? [], trimmed),
         warned: false,
       })
     }

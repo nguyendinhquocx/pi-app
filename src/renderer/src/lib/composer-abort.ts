@@ -2,7 +2,7 @@ import { toast } from 'sonner'
 import { ipcClient } from '@renderer/lib/ipc-client'
 import i18n from '@renderer/lib/i18n'
 import { isTuiInFlightKind } from '@renderer/lib/tui-send-notice'
-import { tuiNoticeFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+import { tuiNoticeFor } from '@renderer/stores/tui-send-notice-store'
 import { applyComposerAbortUi } from '@renderer/lib/composer-queue-restore'
 import { abortUiHoldRemainingMs, isAbortUiHoldActive } from '@renderer/lib/abort-ui-hold'
 import { applyLiveSnapshotToView, composerTurnActive, fetchWorkerLiveSnapshot } from '@renderer/lib/session-worker-sync'
@@ -46,7 +46,10 @@ export async function abortAgentTurn(opts?: {
   const queued = [...store.pendingSteering, ...store.pendingFollowUp].filter(Boolean)
   const merged = [queued.join('\n'), (opts?.restoreEditorText || '').trim()].filter(Boolean).join('\n')
 
-  applyComposerAbortUi(sessionFile)
+  // On the TUI lane the optimistic idle chrome of applyComposerAbortUi would claim a stop
+  // that has not happened — the TUI may keep running. Skip it there; the notice + honest
+  // toast carry the state until the reply (or lack of it) settles things (spec §D).
+  if (!tuiInFlight) applyComposerAbortUi(sessionFile)
 
   if (merged && opts?.setEditorText) opts.setEditorText(merged)
 
@@ -56,10 +59,11 @@ export async function abortAgentTurn(opts?: {
       sessionFile: sessionFile ?? undefined,
     })
     // Bridge lane accepted the stop signal (spec §D): say exactly that — never claim the
-    // TUI run stopped. The notice has served its purpose either way once Stop is pressed.
+    // TUI run stopped, never force the chrome idle, and keep the in-flight notice (it
+    // clears on reply arrival and keeps Stop reachable while the TUI may still run).
     if (result && (result as { tuiAbortAccepted?: boolean }).tuiAbortAccepted) {
       toast.message(i18n.t('composer:toast.tuiStopSent'))
-      useTuiSendNoticeStore.getState().clearNotice(sessionFile)
+      return
     }
     if (result && (result as { ignored?: boolean }).ignored) {
       console.warn('[composer-abort] prompt.abort ignored by main', result)

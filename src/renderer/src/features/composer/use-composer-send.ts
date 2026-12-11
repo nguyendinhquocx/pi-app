@@ -14,7 +14,7 @@ import type { useComposerInputHistory } from './use-composer-input-history'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
 import { getSessionNavigationToken, isSessionNavigationCurrent } from '@renderer/lib/session-navigation'
 import { sessionFilesEqual } from '@renderer/lib/session-file-key'
-import { countAssistantReplies, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
+import { countAssistantReplies, countUserTextOccurrences, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
 import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import {
   composerDraftContextKey,
@@ -109,6 +109,7 @@ export function useComposerSend(opts: {
         // Baseline for the TUI-notice timers (spec §D): reply-arrival clear / 60s warning
         // compare against the assistant-reply count before this send.
         const assistantCountAtSend = countAssistantReplies(store.timelineItems)
+        const userTextCountAtSend = countUserTextOccurrences(store.timelineItems, displayText.trim())
         const currentWorkspace = store.currentWorkspace
         if (!currentWorkspace && !draft) return
         let sessionFile = store.historySessionFile ?? undefined
@@ -191,6 +192,7 @@ export function useComposerSend(opts: {
             text: pendMsg,
             sentAt: Date.now(),
             assistantCountAtSend,
+            userTextCountAtSend,
             warned: false,
           })
           if (disposition === 'aborted_before_start') {

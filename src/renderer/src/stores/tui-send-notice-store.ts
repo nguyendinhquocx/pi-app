@@ -9,6 +9,8 @@ export interface TuiSendNotice {
   sentAt: number
   /** Assistant-reply count in the timeline at send time; drives clear/warn transitions. */
   assistantCountAtSend: number
+  /** Occurrences of `text` as a user item at send time; growth proves followUp consumption. */
+  userTextCountAtSend: number
   warned: boolean
 }
 
