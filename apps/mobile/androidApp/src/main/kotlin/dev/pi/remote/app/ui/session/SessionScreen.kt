@@ -261,10 +261,11 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     }
     /** Mutation rejections on TUI-owned sessions surface the §D banner copy, not raw host text. */
     fun mutationFailureCopy(t: Throwable?, fallback: String): String =
-        if ((t as? HostConnection.CallException)?.code == "not_supported") tuiNotSupportedCopy else fallback
+        if (TuiSend.isNotSupported(t)) tuiNotSupportedCopy else fallback
     val tuiFollowupUnverified = stringResource(R.string.tui_followup_unverified)
-    /** Answered-turn count driving the §D clear/warn transitions. */
-    val replyRev = timeline?.turns?.count { it.answer.isNotBlank() } ?: 0
+    val tuiAwaitingCopy = stringResource(R.string.tui_awaiting)
+    /** Anchor of the newest answered turn; identity (not count) anchors scheduled settle. */
+    val lastAnsweredAnchor = timeline?.turns?.lastOrNull { it.answer.isNotBlank() }?.anchor
     /** User-turn texts for exact-text followUp consumption proof (spec §D). */
     val userTexts = timeline?.turns?.map { it.user.text }.orEmpty()
     val userTextsNow by androidx.compose.runtime.rememberUpdatedState(userTexts)
@@ -282,10 +283,10 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     LaunchedEffect(sessionId, ready, summary?.updatedAt) {
         if (ready) repo.pollWriterOwner(sessionId)
     }
-    // scheduled clears when the assistant reply lands (spec §D).
-    LaunchedEffect(replyRev, tuiNotice?.kind, tuiNotice?.sentAt) {
+    // scheduled settles when a NEW answered-turn identity appears (spec §D).
+    LaunchedEffect(lastAnsweredAnchor, tuiNotice?.kind, tuiNotice?.sentAt) {
         val n = tuiNotice ?: return@LaunchedEffect
-        if (TuiSend.scheduledReplyArrived(n.kind, replyRev, n.replyRevAtSend)) tuiNotice = null
+        if (TuiSend.scheduledSettled(n.kind, lastAnsweredAnchor, n.lastAnsweredAnchorAtSend)) tuiNotice = null
     }
     // followUp-queued escalates to the unverified warning after 60s unconsumed: proof is
     // the queued text appearing as a NEW user turn, not any reply landing (spec §D).
@@ -306,13 +307,39 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             tuiNotice = cur.copy(warned = true)
         }
     }
-    // Transport-unknown notice escalates to the unverified warning at 60s (spec §D);
-    // the pending bubble (same-id retry) remains the retention channel meanwhile.
+    // Transport-unknown notice escalates to the unverified warning at 60s FROM SEND START
+    // (spec §D) — the RPC itself may have consumed 30s of that window already.
     LaunchedEffect(unknownNoticeAt) {
         val at = unknownNoticeAt
         if (at <= 0L) return@LaunchedEffect
-        kotlinx.coroutines.delay(TuiSend.FOLLOWUP_WARN_MS)
+        val remaining = TuiSend.FOLLOWUP_WARN_MS - (System.currentTimeMillis() - at)
+        if (remaining > 0) kotlinx.coroutines.delay(remaining)
         if (unknownNoticeAt == at && notice == maybeLost) notice = tuiUnknownCopy
+    }
+    // Waiting notice (spec §D transport row): from send start, at 5s with no ack the
+    // awaiting notice appears; at 60s from send start it escalates to unverified.
+    var awaitingSince by remember { mutableStateOf(0L) }
+    var awaitingText by remember { mutableStateOf("") }
+    LaunchedEffect(awaitingSince) {
+        val at = awaitingSince
+        if (at <= 0L) return@LaunchedEffect
+        kotlinx.coroutines.delay(5_000)
+        if (awaitingSince != at) return@LaunchedEffect
+        if (tuiNotice == null) {
+            tuiNotice = TuiNoticeState(
+                kind = "awaiting",
+                text = awaitingText,
+                sentAt = at,
+                lastAnsweredAnchorAtSend = lastAnsweredAnchor,
+                userTextCountAtSend = TuiSend.countTextOccurrences(userTextsNow, awaitingText),
+            )
+        }
+        val remaining = TuiSend.FOLLOWUP_WARN_MS - (System.currentTimeMillis() - at)
+        if (remaining > 0) kotlinx.coroutines.delay(remaining)
+        val cur = tuiNotice
+        if (awaitingSince == at && cur != null && cur.kind == "awaiting" && cur.sentAt == at && !cur.warned) {
+            tuiNotice = cur.copy(warned = true)
+        }
     }
     LaunchedEffect(sessionKey, ready, settingsVersion) {
         if (ready) {
@@ -368,8 +395,13 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     androidx.compose.runtime.DisposableEffect(sessionId) { onDispose { repo.closeSession(sessionId) } }
 
     val tuiNoticeText = tuiNotice?.let { n ->
-        val base = if (n.warned) tuiFollowupUnverified else tuiDispositionCopy(n.kind)
-        if (n.kind != "handled" && n.kind != "aborted_before_start" && n.text.isNotBlank()) "$base — “${n.text}”" else base
+        val base = when {
+            n.kind == "awaiting" && n.warned -> tuiUnknownCopy
+            n.kind == "awaiting" -> tuiAwaitingCopy
+            n.warned -> tuiFollowupUnverified
+            else -> tuiDispositionCopy(n.kind)
+        }
+        if (n.kind != "handled" && n.kind != "aborted_before_start" && n.kind != "awaiting" && n.text.isNotBlank()) "$base — “${n.text}”" else base
     }
 
     SessionContent(
@@ -390,25 +422,30 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         sessionReady = sessionReady,
         onRetryPending = { messageId ->
             scope.launch {
+                awaitingText = pendingSends[sessionId]?.firstOrNull { it.messageId == messageId }?.text.orEmpty()
+                awaitingSince = System.currentTimeMillis()
                 when (val r = repo.retryPendingSend(sessionId, messageId)) {
                     is SendOutcome.Sent -> {
+                        awaitingSince = 0L
                         notice = null
                         tuiNotice = r.disposition?.let { d ->
                             TuiNoticeState(
                                 kind = d,
                                 text = r.text,
                                 sentAt = System.currentTimeMillis(),
-                                replyRevAtSend = replyRev,
+                                lastAnsweredAnchorAtSend = lastAnsweredAnchor,
                                 userTextCountAtSend = TuiSend.countTextOccurrences(userTexts, r.text),
                             )
                         }
                     }
                     SendOutcome.Unknown -> {
+                        val sendStartedAt = awaitingSince; awaitingSince = 0L
                         notice = maybeLost
-                        unknownNoticeAt = System.currentTimeMillis()
+                        unknownNoticeAt = if (sendStartedAt > 0L) sendStartedAt else System.currentTimeMillis()
                     }
-                    SendOutcome.SessionNotReady -> notice = sessionSyncing
+                    SendOutcome.SessionNotReady -> { awaitingSince = 0L; notice = sessionSyncing }
                     is SendOutcome.Failed -> {
+                        awaitingSince = 0L
                         notice = tuiCodeCopy(r.code) ?: r.message
                         // Definitive verdict: the bubble is gone — restore its text to the draft.
                         if (r.text.isNotBlank()) restoreDraftText(r.text)
@@ -447,8 +484,11 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                     if (text.isEmpty()) return@launch
                     draft = TextFieldValue("")
                     attachments.clear()
+                    awaitingText = text
+                    awaitingSince = System.currentTimeMillis()
                     when (val r = repo.send(sessionId, text, mode)) {
                         is SendOutcome.Sent -> {
+                            awaitingSince = 0L
                             notice = null
                             // Routed into the TUI (spec §D): the notice carries the disposition
                             // (and the original text); legacy accepts clear it.
@@ -457,21 +497,24 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                                     kind = d,
                                     text = r.text.ifBlank { text },
                                     sentAt = System.currentTimeMillis(),
-                                    replyRevAtSend = replyRev,
+                                    lastAnsweredAnchorAtSend = lastAnsweredAnchor,
                                     userTextCountAtSend = TuiSend.countTextOccurrences(userTexts, text),
                                 )
                             }
                         }
                         SendOutcome.Unknown -> {
+                            val sendStartedAt = awaitingSince; awaitingSince = 0L
                             notice = maybeLost
-                            unknownNoticeAt = System.currentTimeMillis()
+                            unknownNoticeAt = if (sendStartedAt > 0L) sendStartedAt else System.currentTimeMillis()
                         }
                         SendOutcome.SessionNotReady -> {
+                            awaitingSince = 0L
                             notice = sessionSyncing
                             restoreDraftText(typed)
                             attachments.addAll(sent)
                         }
                         is SendOutcome.Failed -> {
+                            awaitingSince = 0L
                             notice = tuiCodeCopy(r.code) ?: r.message
                             restoreDraftText(typed)
                             attachments.addAll(sent)
@@ -549,7 +592,17 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                     .onFailure { notice = mutationFailureCopy(it, rewindFailed.replace("%s", it.message ?: "")) }
             }
         },
-        onDequeue = { scope.launch { repo.dequeue(sessionKey)?.let(::restore) } },
+        onDequeue = {
+            scope.launch {
+                repo.dequeue(sessionKey)
+                    .onSuccess { restore(it) }
+                    .onFailure { e ->
+                        // not_supported (TUI-owned queue) must surface, never swallow (A-P2c).
+                        val copy = mutationFailureCopy(e, e.message ?: "")
+                        if (copy.isNotBlank()) notice = copy
+                    }
+            }
+        },
         onModel = {
             sheet = "model"
             scope.launch { models = repo.models(sessionKey) }

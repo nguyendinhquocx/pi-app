@@ -72,6 +72,7 @@
     <string name="stop">停止</string>
     <string name="followup_done">已排到这轮之后</string>
     <string name="maybe_not_sent">连接中断，可能未送达，恢复后确认一下</string>
+    <string name="tui_awaiting">等待主机/TUI 确认…</string>
     <string name="tui_notice_scheduled">已发送到 TUI，处理中</string>
     <string name="tui_notice_steered">已插入 TUI 正在运行的轮次</string>
     <string name="tui_notice_followup">已排在 TUI 当前轮次之后</string>

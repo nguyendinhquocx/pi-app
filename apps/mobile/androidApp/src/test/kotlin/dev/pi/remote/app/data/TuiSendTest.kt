@@ -58,9 +58,19 @@ class TuiSendTest {
     }
 
     @Test
-    fun scheduledClearsOnlyOnReplyArrival() {
-        assertFalse(TuiSend.scheduledReplyArrived("scheduled", replyRev = 3, replyRevAtSend = 3))
-        assertTrue(TuiSend.scheduledReplyArrived("scheduled", replyRev = 4, replyRevAtSend = 3))
-        assertFalse(TuiSend.scheduledReplyArrived("steered", replyRev = 4, replyRevAtSend = 3))
+    fun scheduledSettlesOnlyOnNewAnsweredIdentity() {
+        assertFalse(TuiSend.scheduledSettled("scheduled", lastAnsweredNow = "a1", lastAnsweredAtSend = "a1"))
+        assertTrue(TuiSend.scheduledSettled("scheduled", lastAnsweredNow = "a2", lastAnsweredAtSend = "a1"))
+        assertFalse(TuiSend.scheduledSettled("scheduled", lastAnsweredNow = null, lastAnsweredAtSend = null))
+        assertTrue(TuiSend.scheduledSettled("scheduled", lastAnsweredNow = "a1", lastAnsweredAtSend = null))
+        assertFalse(TuiSend.scheduledSettled("steered", lastAnsweredNow = "a2", lastAnsweredAtSend = "a1"))
+    }
+
+    @Test
+    fun detectsCodedNotSupportedRejections() {
+        assertTrue(TuiSend.isNotSupported(dev.pi.remote.net.HostConnection.CallException("not_supported", "no", false)))
+        assertFalse(TuiSend.isNotSupported(dev.pi.remote.net.HostConnection.CallException("busy", "no", false)))
+        assertFalse(TuiSend.isNotSupported(RuntimeException("not_supported: fake")))
+        assertFalse(TuiSend.isNotSupported(null))
     }
 }

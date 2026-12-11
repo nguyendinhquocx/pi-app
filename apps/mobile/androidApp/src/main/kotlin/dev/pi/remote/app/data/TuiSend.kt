@@ -43,9 +43,13 @@ object TuiSend {
         return texts.count { it.trim() == wanted }
     }
 
-    /** `scheduled` clears once an assistant reply lands in the timeline (spec §D). */
-    fun scheduledReplyArrived(kind: String, replyRev: Int, replyRevAtSend: Int): Boolean =
-        kind == "scheduled" && replyRev > replyRevAtSend
+    /** `scheduled` settles when a NEW answered-turn identity appears after send time. */
+    fun scheduledSettled(kind: String, lastAnsweredNow: String?, lastAnsweredAtSend: String?): Boolean =
+        kind == "scheduled" && lastAnsweredNow != null && lastAnsweredNow != lastAnsweredAtSend
+
+    /** True for a coded `not_supported` rejection (TUI-owned mutation refusal, spec §D). */
+    fun isNotSupported(t: Throwable?): Boolean =
+        (t as? dev.pi.remote.net.HostConnection.CallException)?.code == "not_supported"
 }
 
 /** Per-disposition notice held by SessionScreen until reply-arrival, warning, or dismiss. */
@@ -53,7 +57,8 @@ data class TuiNoticeState(
     val kind: String,
     val text: String,
     val sentAt: Long,
-    val replyRevAtSend: Int,
+    /** Anchor of the newest answered turn at send time; identity (not count) anchors settle. */
+    val lastAnsweredAnchorAtSend: String? = null,
     /** Occurrences of [text] as a user turn at send time; growth proves followUp consumption. */
     val userTextCountAtSend: Int = 0,
     val warned: Boolean = false,

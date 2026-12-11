@@ -791,21 +791,23 @@ class RemoteRepository(
                 pending?.let { updatePending(key, it.messageId) { null } }
                 if (disposition == "aborted_before_start") SendOutcome.Failed("aborted_before_start", code = "aborted_before_start", text = text)
                 else SendOutcome.Failed("host did not accept the message", text = text)
+            } else if (disposition == "handled") {
+                // Extension swallowed the text: it never enters the transcript, so the
+                // pending bubble must end now — never park it awaiting a turn (spec §D).
+                pending?.let { updatePending(key, it.messageId) { null } }
+                SendOutcome.Sent(disposition, text = text)
             } else {
                 pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Accepted) } }
                 pending?.let { schedulePendingReconcile(key) }
                 SendOutcome.Sent(disposition, text = text)
             }
         } catch (e: HostConnection.CallException) {
-            // Coded host rejection (spec §D): Failed restores the draft in the UI. Only
-            // unknown_state is ambiguous — it retains the pending bubble (all modes) so an
-            // explicit retry reuses the same id+mode and host dedupe can replay. Every
-            // other code is a terminal verdict: drop the bubble even on the retry path.
-            if (e.code == "unknown_state") {
-                pending?.let { retainUnknownPending(key, it); schedulePendingReconcile(key) }
-            } else {
-                pending?.let { updatePending(key, it.messageId) { null } }
-            }
+            // Coded host rejection (spec §D): ONE resend channel — the pending bubble is
+            // always dropped (unknown_state included) and Failed carries the text so the
+            // UI restores the draft exactly once; resending happens only explicitly from
+            // the composer. (Transport-unknown below keeps the bubble instead: there the
+            // draft was never restored, so the bubble is the single retention channel.)
+            pending?.let { updatePending(key, it.messageId) { null } }
             SendOutcome.Failed(e.message ?: "send failed", code = e.code, text = text)
         } catch (e: HostConnection.ConnectionLost) {
             pending?.let { retainUnknownPending(key, it) }
@@ -920,7 +922,9 @@ class RemoteRepository(
 
     suspend fun sessionStats(rawKey: String): SessionStatsResult? = runCatching { api?.stats(sessionKey(rawKey)) }.getOrNull()
 
-    suspend fun dequeue(rawKey: String): List<String>? = runCatching { api?.dequeue(sessionKey(rawKey))?.restored }.getOrNull()
+    suspend fun dequeue(rawKey: String): Result<List<String>> = runCatching {
+        (api ?: error("offline")).dequeue(sessionKey(rawKey)).restored.orEmpty()
+    }
 
     suspend fun respondUi(rawKey: String, response: UiResponse): Boolean {
         val key = sessionKey(rawKey)

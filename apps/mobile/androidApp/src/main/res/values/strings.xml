@@ -73,6 +73,7 @@
     <string name="stop">Stop</string>
     <string name="followup_done">Queued after this turn</string>
     <string name="maybe_not_sent">Connection dropped — check whether it arrived</string>
+    <string name="tui_awaiting">Waiting for host/TUI confirmation…</string>
     <string name="tui_notice_scheduled">Sent to the TUI, processing</string>
     <string name="tui_notice_steered">Steered into the running TUI turn</string>
     <string name="tui_notice_followup">Queued after the current TUI turn</string>

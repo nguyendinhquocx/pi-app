@@ -72,6 +72,7 @@
     <string name="stop">Dừng</string>
     <string name="followup_done">Đã xếp hàng sau lượt này</string>
     <string name="maybe_not_sent">Mất kết nối — hãy kiểm tra xem tin đã tới chưa</string>
+    <string name="tui_awaiting">Chờ host/TUI xác nhận…</string>
     <string name="tui_notice_scheduled">Đã gửi vào TUI, đang xử lý</string>
     <string name="tui_notice_steered">Đã chen vào lượt đang chạy trong TUI</string>
     <string name="tui_notice_followup">Đã xếp hàng sau lượt hiện tại trong TUI</string>
