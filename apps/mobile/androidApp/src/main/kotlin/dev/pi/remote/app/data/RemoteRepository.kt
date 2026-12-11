@@ -73,12 +73,15 @@ data class InboxState(
 
 sealed interface SendOutcome {
     /** Accepted; [disposition] is the trusted TUI-inject disposition (spec §D) or null on the legacy lane. */
-    data class Sent(val disposition: String? = null) : SendOutcome
+    data class Sent(val disposition: String? = null, val text: String = "") : SendOutcome
     data object SessionNotReady : SendOutcome
     /** The socket dropped before the answer: the message may or may not have arrived. */
     data object Unknown : SendOutcome
-    /** Definitive rejection: the draft is restored by the caller. [code] maps to §D copy when present. */
-    data class Failed(val message: String, val code: String? = null) : SendOutcome
+    /**
+     * Definitive rejection: the draft is restored by the caller. [code] maps to §D copy
+     * when present; [text] carries the original send text for draft restoration on retries.
+     */
+    data class Failed(val message: String, val code: String? = null, val text: String = "") : SendOutcome
 }
 
 /**
@@ -109,9 +112,9 @@ class RemoteRepository(
     private val _pendingSends = MutableStateFlow<Map<String, List<PendingSend>>>(emptyMap())
     /** Per-session optimistic bubbles, tracked until a matching host turn is observed. */
     val pendingSends: StateFlow<Map<String, List<PendingSend>>> = _pendingSends
-    private val _writerOwner = MutableStateFlow<WriterOwnerInfo?>(null)
-    /** Passive writer-owner hint for the open session (spec C); display-only, polled by the UI. */
-    val writerOwner: StateFlow<WriterOwnerInfo?> = _writerOwner
+    private val _writerOwners = MutableStateFlow<Map<String, WriterOwnerInfo?>>(emptyMap())
+    /** Passive writer-owner hints keyed by canonical session key (spec C); display-only. */
+    val writerOwners: StateFlow<Map<String, WriterOwnerInfo?>> = _writerOwners
     private val timelineSyncLock = Any()
     /** Mutable reducer state is owned by timelineSyncLock; UI observes the immutable StateFlow. */
     private val timelineSync = HashMap<String, SessionTimelineSync>()
@@ -720,18 +723,20 @@ class RemoteRepository(
             return SendOutcome.SessionNotReady
         }
         val messageId = "m_${UUID.randomUUID()}"
-        val pending = if (mode == "prompt") {
-            PendingSend(
-                messageId = messageId,
-                text = text.trim(),
-                status = PendingSendStatus.Sending,
-                baselineAnchors = timeline.turns.mapTo(HashSet()) { it.anchor },
-                baselineTailAnchor = timeline.turns.lastOrNull()?.anchor,
-                createdAt = System.currentTimeMillis(),
-            ).also { item ->
-                _pendingSends.update { current -> current + (key to (current[key].orEmpty() + item)) }
-            }
-        } else null
+        // Pending identity exists for every mode (same-id retry after an ambiguous outcome
+        // must reuse mode + id, spec §D); only prompt inserts the optimistic bubble upfront.
+        val pending = PendingSend(
+            messageId = messageId,
+            text = text.trim(),
+            status = PendingSendStatus.Sending,
+            baselineAnchors = timeline.turns.mapTo(HashSet()) { it.anchor },
+            baselineTailAnchor = timeline.turns.lastOrNull()?.anchor,
+            createdAt = System.currentTimeMillis(),
+            mode = mode,
+        )
+        if (mode == "prompt") {
+            _pendingSends.update { current -> current + (key to (current[key].orEmpty() + pending)) }
+        }
         return sendWithId(a, key, text, mode, messageId, pending)
     }
 
@@ -743,7 +748,28 @@ class RemoteRepository(
         val a = api ?: return SendOutcome.Unknown
         if (!canSendSession(key)) return SendOutcome.SessionNotReady
         updatePending(key, messageId) { it.copy(status = PendingSendStatus.Sending) }
-        return sendWithId(a, key, pending.text, "prompt", messageId, pending, retainPendingOnFailure = true)
+        return sendWithId(a, key, pending.text, pending.mode, messageId, pending, retainPendingOnFailure = true)
+    }
+
+    /**
+     * Caps bound to the hello of the currently published Ready connection state — never a
+     * separately-mutated hello var, so a reconnect/host switch can neither leak the old
+     * host's feature set nor drop the new host's (spec B2).
+     */
+    private fun tuiCapsNow(): List<String>? =
+        TuiSend.capsFor((_connection.value as? HostConnection.State.Ready)?.hello?.features)
+
+    /** Insert-or-update the pending entry as Unknown (retention channel for ambiguous outcomes). */
+    private fun retainUnknownPending(key: String, pending: PendingSend) {
+        _pendingSends.update { current ->
+            val sends = current[key].orEmpty()
+            val next = if (sends.any { it.messageId == pending.messageId }) {
+                sends.map { if (it.messageId == pending.messageId) it.copy(status = PendingSendStatus.Unknown) else it }
+            } else {
+                sends + pending.copy(status = PendingSendStatus.Unknown)
+            }
+            current + (key to next)
+        }
     }
 
     private suspend fun sendWithId(
@@ -756,44 +782,41 @@ class RemoteRepository(
         retainPendingOnFailure: Boolean = false,
     ): SendOutcome {
         return try {
-            val result = a.send(key, text, mode, messageId, TuiSend.capsFor(hello?.features))
+            val result = a.send(key, text, mode, messageId, tuiCapsNow())
             val disposition = TuiSend.dispositionOf(result.tuiOwned, result.disposition)
             if (!result.accepted || disposition == "aborted_before_start") {
-                // Definitive non-delivery: aborted_before_start never entered the transcript,
-                // so the pending bubble must not pretend it is on its way (spec §D).
-                pending?.let {
-                    updatePending(key, it.messageId) { current ->
-                        if (retainPendingOnFailure) current.copy(status = PendingSendStatus.Unknown) else null
-                    }
-                }
-                if (disposition == "aborted_before_start") SendOutcome.Failed("aborted_before_start", code = "aborted_before_start")
-                else SendOutcome.Failed("host did not accept the message")
+                // Definitive non-delivery (also terminal on retry): the pending bubble is
+                // dropped — an Unknown bubble must never suggest retrying a settled verdict.
+                // aborted_before_start never entered the transcript either (spec §D).
+                pending?.let { updatePending(key, it.messageId) { null } }
+                if (disposition == "aborted_before_start") SendOutcome.Failed("aborted_before_start", code = "aborted_before_start", text = text)
+                else SendOutcome.Failed("host did not accept the message", text = text)
             } else {
                 pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Accepted) } }
                 pending?.let { schedulePendingReconcile(key) }
-                SendOutcome.Sent(disposition)
+                SendOutcome.Sent(disposition, text = text)
             }
         } catch (e: HostConnection.CallException) {
-            // Coded host rejection (spec §D): Failed restores the draft in the UI; an
-            // unknown_state keeps the pending bubble Unknown so an explicit retry reuses
-            // the same messageId and host dedupe can replay instead of double-sending.
-            val keepUnknown = retainPendingOnFailure || e.code == "unknown_state"
-            pending?.let {
-                updatePending(key, it.messageId) { current ->
-                    if (keepUnknown) current.copy(status = PendingSendStatus.Unknown) else null
-                }
+            // Coded host rejection (spec §D): Failed restores the draft in the UI. Only
+            // unknown_state is ambiguous — it retains the pending bubble (all modes) so an
+            // explicit retry reuses the same id+mode and host dedupe can replay. Every
+            // other code is a terminal verdict: drop the bubble even on the retry path.
+            if (e.code == "unknown_state") {
+                pending?.let { retainUnknownPending(key, it); schedulePendingReconcile(key) }
+            } else {
+                pending?.let { updatePending(key, it.messageId) { null } }
             }
-            SendOutcome.Failed(e.message ?: "send failed", code = e.code)
+            SendOutcome.Failed(e.message ?: "send failed", code = e.code, text = text)
         } catch (e: HostConnection.ConnectionLost) {
-            pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Unknown) } }
+            pending?.let { retainUnknownPending(key, it) }
             pending?.let { schedulePendingReconcile(key) }
             SendOutcome.Unknown
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Unknown) } }
+            pending?.let { retainUnknownPending(key, it) }
             pending?.let { schedulePendingReconcile(key) }
             SendOutcome.Unknown
         } catch (e: kotlinx.coroutines.CancellationException) {
-            pending?.let { updatePending(key, it.messageId) { it.copy(status = PendingSendStatus.Unknown) } }
+            pending?.let { retainUnknownPending(key, it) }
             pending?.let { schedulePendingReconcile(key) }
             throw e
         } catch (e: Exception) {
@@ -802,7 +825,7 @@ class RemoteRepository(
                     if (retainPendingOnFailure) current.copy(status = PendingSendStatus.Unknown) else null
                 }
             }
-            SendOutcome.Failed(e.message ?: "send failed")
+            SendOutcome.Failed(e.message ?: "send failed", text = text)
         }
     }
 
@@ -823,22 +846,25 @@ class RemoteRepository(
 
     /** Stop outcome for the open session: restored queue texts plus bridge-lane honesty (spec §D). */
     suspend fun abort(rawKey: String): AbortOutcome? = runCatching {
-        api?.abort(sessionKey(rawKey), TuiSend.capsFor(hello?.features))?.let {
+        api?.abort(sessionKey(rawKey), tuiCapsNow())?.let {
             AbortOutcome(restored = it.restored.orEmpty(), tuiAbortAccepted = it.tuiAbortAccepted == true, aborted = it.aborted)
         }
     }.getOrNull()
 
     /**
-     * Poll `session.writerOwners` for display (spec C/T9). Only ever called behind the
-     * `tuiInject` hello feature — an old host never sees the method. Failures clear the hint.
+     * Poll `session.writerOwners` for display (spec C/T9), scoped to the canonical session
+     * key so a slow answer can never paint another session's ownership cue. Only ever
+     * called behind the `tuiInject` hello feature — an old host never sees the method.
      */
     suspend fun pollWriterOwner(rawKey: String) {
+        val key = sessionKey(rawKey)
         val a = api ?: return
-        if (TuiSend.capsFor(hello?.features) == null) {
-            _writerOwner.value = null
+        if (tuiCapsNow() == null) {
+            _writerOwners.update { it - key }
             return
         }
-        _writerOwner.value = runCatching { a.writerOwners(sessionKey(rawKey)) }.getOrNull()
+        val info = runCatching { a.writerOwners(key) }.getOrNull()
+        _writerOwners.update { it + (key to info) }
     }
 
     private val commandCache = HashMap<String, Pair<Long, List<CommandInfo>>>()

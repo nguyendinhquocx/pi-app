@@ -23,15 +23,25 @@ object TuiSend {
 
     const val FOLLOWUP_WARN_MS = 60_000L
 
-    /** followUp-queued escalates to the unverified warning after 60s without a new reply. */
+    /**
+     * followUp-queued escalates to the unverified warning after 60s without consumption.
+     * Delivery proof is the queued text appearing as a NEW user turn ([consumed]), not
+     * merely "some reply happened" — the running turn finishing must not mask a lost followUp.
+     */
     fun shouldWarnFollowUp(
         kind: String,
         sentAt: Long,
         warned: Boolean,
-        replyRev: Int,
-        replyRevAtSend: Int,
+        consumed: Boolean,
         now: Long,
-    ): Boolean = kind == "followUp-queued" && !warned && now - sentAt >= FOLLOWUP_WARN_MS && replyRev == replyRevAtSend
+    ): Boolean = kind == "followUp-queued" && !warned && !consumed && now - sentAt >= FOLLOWUP_WARN_MS
+
+    /** Exact-text occurrences in a user-text list (trimmed compare, consumption proof). */
+    fun countTextOccurrences(texts: List<String>, text: String): Int {
+        val wanted = text.trim()
+        if (wanted.isEmpty()) return 0
+        return texts.count { it.trim() == wanted }
+    }
 
     /** `scheduled` clears once an assistant reply lands in the timeline (spec §D). */
     fun scheduledReplyArrived(kind: String, replyRev: Int, replyRevAtSend: Int): Boolean =
@@ -44,6 +54,8 @@ data class TuiNoticeState(
     val text: String,
     val sentAt: Long,
     val replyRevAtSend: Int,
+    /** Occurrences of [text] as a user turn at send time; growth proves followUp consumption. */
+    val userTextCountAtSend: Int = 0,
     val warned: Boolean = false,
 )
 

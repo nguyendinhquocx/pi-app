@@ -123,7 +123,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val settingsVersion by repo.settingsVersion.collectAsState()
     val syncVersion by repo.syncVersion.collectAsState()
     val pendingSends by repo.pendingSends.collectAsState()
-    val writerOwner by repo.writerOwner.collectAsState()
+    val writerOwners by repo.writerOwners.collectAsState()
     val scope = rememberCoroutineScope()
     val timeline = timelines[sessionId]
     val sessionReady = remember(sessionId, timeline, syncVersion) { timeline != null && repo.canSendSession(sessionId) }
@@ -265,7 +265,16 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val tuiFollowupUnverified = stringResource(R.string.tui_followup_unverified)
     /** Answered-turn count driving the §D clear/warn transitions. */
     val replyRev = timeline?.turns?.count { it.answer.isNotBlank() } ?: 0
-    val replyRevNow by androidx.compose.runtime.rememberUpdatedState(replyRev)
+    /** User-turn texts for exact-text followUp consumption proof (spec §D). */
+    val userTexts = timeline?.turns?.map { it.user.text }.orEmpty()
+    val userTextsNow by androidx.compose.runtime.rememberUpdatedState(userTexts)
+    /** When the current `maybe_not_sent` notice started; 60s later it escalates (spec §D). */
+    var unknownNoticeAt by remember { mutableStateOf(0L) }
+    /** Restore an original send text ahead of anything typed meanwhile — never clobber it. */
+    fun restoreDraftText(original: String) {
+        val merged = listOf(original.trim(), draft.text.trim()).filter { it.isNotBlank() }.joinToString("\n")
+        if (merged.isNotBlank()) draft = TextFieldValue(merged)
+    }
 
     LaunchedEffect(sessionId, ready) { repo.openSession(sessionId) }
     // Writer-owner hint (spec C): poll on open and whenever sessions.update refreshes this
@@ -278,17 +287,32 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         val n = tuiNotice ?: return@LaunchedEffect
         if (TuiSend.scheduledReplyArrived(n.kind, replyRev, n.replyRevAtSend)) tuiNotice = null
     }
-    // followUp-queued escalates to the unverified warning after 60s without a new reply.
+    // followUp-queued escalates to the unverified warning after 60s unconsumed: proof is
+    // the queued text appearing as a NEW user turn, not any reply landing (spec §D).
     LaunchedEffect(tuiNotice?.kind, tuiNotice?.sentAt) {
         val n = tuiNotice ?: return@LaunchedEffect
         if (n.kind != "followUp-queued" || n.warned) return@LaunchedEffect
         kotlinx.coroutines.delay(TuiSend.FOLLOWUP_WARN_MS)
         val cur = tuiNotice
         if (cur != null && cur.sentAt == n.sentAt &&
-            TuiSend.shouldWarnFollowUp(cur.kind, cur.sentAt, cur.warned, replyRevNow, cur.replyRevAtSend, System.currentTimeMillis())
+            TuiSend.shouldWarnFollowUp(
+                kind = cur.kind,
+                sentAt = cur.sentAt,
+                warned = cur.warned,
+                consumed = TuiSend.countTextOccurrences(userTextsNow, cur.text) > cur.userTextCountAtSend,
+                now = System.currentTimeMillis(),
+            )
         ) {
             tuiNotice = cur.copy(warned = true)
         }
+    }
+    // Transport-unknown notice escalates to the unverified warning at 60s (spec §D);
+    // the pending bubble (same-id retry) remains the retention channel meanwhile.
+    LaunchedEffect(unknownNoticeAt) {
+        val at = unknownNoticeAt
+        if (at <= 0L) return@LaunchedEffect
+        kotlinx.coroutines.delay(TuiSend.FOLLOWUP_WARN_MS)
+        if (unknownNoticeAt == at && notice == maybeLost) notice = tuiUnknownCopy
     }
     LaunchedEffect(sessionKey, ready, settingsVersion) {
         if (ready) {
@@ -345,7 +369,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
 
     val tuiNoticeText = tuiNotice?.let { n ->
         val base = if (n.warned) tuiFollowupUnverified else tuiDispositionCopy(n.kind)
-        if ((n.kind == "steered" || n.kind == "followUp-queued") && n.text.isNotBlank()) "$base — “${n.text}”" else base
+        if (n.kind != "handled" && n.kind != "aborted_before_start" && n.text.isNotBlank()) "$base — “${n.text}”" else base
     }
 
     SessionContent(
@@ -357,7 +381,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         draft = draft,
         onDraft = { draft = it },
         notice = notice,
-        writerOwnerKind = writerOwner?.kind,
+        writerOwnerKind = writerOwners[sessionId]?.kind,
         tuiNoticeText = tuiNoticeText,
         onDismissTuiNotice = { tuiNotice = null },
         toolsOn = caps.count { it.enabled },
@@ -370,12 +394,25 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                     is SendOutcome.Sent -> {
                         notice = null
                         tuiNotice = r.disposition?.let { d ->
-                            TuiNoticeState(kind = d, text = "", sentAt = System.currentTimeMillis(), replyRevAtSend = replyRev)
+                            TuiNoticeState(
+                                kind = d,
+                                text = r.text,
+                                sentAt = System.currentTimeMillis(),
+                                replyRevAtSend = replyRev,
+                                userTextCountAtSend = TuiSend.countTextOccurrences(userTexts, r.text),
+                            )
                         }
                     }
-                    SendOutcome.Unknown -> notice = maybeLost
+                    SendOutcome.Unknown -> {
+                        notice = maybeLost
+                        unknownNoticeAt = System.currentTimeMillis()
+                    }
                     SendOutcome.SessionNotReady -> notice = sessionSyncing
-                    is SendOutcome.Failed -> notice = tuiCodeCopy(r.code) ?: r.message
+                    is SendOutcome.Failed -> {
+                        notice = tuiCodeCopy(r.code) ?: r.message
+                        // Definitive verdict: the bubble is gone — restore its text to the draft.
+                        if (r.text.isNotBlank()) restoreDraftText(r.text)
+                    }
                 }
             }
         },
@@ -414,20 +451,29 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                         is SendOutcome.Sent -> {
                             notice = null
                             // Routed into the TUI (spec §D): the notice carries the disposition
-                            // (and the original text for steered/followUp); legacy accepts clear it.
+                            // (and the original text); legacy accepts clear it.
                             tuiNotice = r.disposition?.let { d ->
-                                TuiNoticeState(kind = d, text = text, sentAt = System.currentTimeMillis(), replyRevAtSend = replyRev)
+                                TuiNoticeState(
+                                    kind = d,
+                                    text = r.text.ifBlank { text },
+                                    sentAt = System.currentTimeMillis(),
+                                    replyRevAtSend = replyRev,
+                                    userTextCountAtSend = TuiSend.countTextOccurrences(userTexts, text),
+                                )
                             }
                         }
-                        SendOutcome.Unknown -> notice = maybeLost
+                        SendOutcome.Unknown -> {
+                            notice = maybeLost
+                            unknownNoticeAt = System.currentTimeMillis()
+                        }
                         SendOutcome.SessionNotReady -> {
                             notice = sessionSyncing
-                            draft = TextFieldValue(typed)
+                            restoreDraftText(typed)
                             attachments.addAll(sent)
                         }
                         is SendOutcome.Failed -> {
                             notice = tuiCodeCopy(r.code) ?: r.message
-                            draft = TextFieldValue(typed)
+                            restoreDraftText(typed)
                             attachments.addAll(sent)
                         }
                     }

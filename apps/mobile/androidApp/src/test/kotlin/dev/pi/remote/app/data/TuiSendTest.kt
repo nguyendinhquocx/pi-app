@@ -32,23 +32,29 @@ class TuiSendTest {
     }
 
     @Test
-    fun followUpWarnsOnlyAfter60SecondsWithoutReply() {
+    fun followUpWarnsOnlyAfter60SecondsWhileUnconsumed() {
         val sentAt = 1_000_000L
         assertFalse(
-            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, false, replyRev = 3, replyRevAtSend = 3, now = sentAt + TuiSend.FOLLOWUP_WARN_MS - 1),
+            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, warned = false, consumed = false, now = sentAt + TuiSend.FOLLOWUP_WARN_MS - 1),
         )
         assertTrue(
-            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, false, replyRev = 3, replyRevAtSend = 3, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
+            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, warned = false, consumed = false, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
         )
         assertFalse(
-            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, false, replyRev = 4, replyRevAtSend = 3, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
+            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, warned = false, consumed = true, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
         )
         assertFalse(
-            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, true, replyRev = 3, replyRevAtSend = 3, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
+            TuiSend.shouldWarnFollowUp("followUp-queued", sentAt, warned = true, consumed = false, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
         )
         assertFalse(
-            TuiSend.shouldWarnFollowUp("steered", sentAt, false, replyRev = 3, replyRevAtSend = 3, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
+            TuiSend.shouldWarnFollowUp("steered", sentAt, warned = false, consumed = false, now = sentAt + TuiSend.FOLLOWUP_WARN_MS),
         )
+    }
+
+    @Test
+    fun countsExactTrimmedOccurrencesOnly() {
+        assertEquals(2, TuiSend.countTextOccurrences(listOf("later please", " later please ", "later please!"), "later please"))
+        assertEquals(0, TuiSend.countTextOccurrences(listOf("x"), "  "))
     }
 
     @Test

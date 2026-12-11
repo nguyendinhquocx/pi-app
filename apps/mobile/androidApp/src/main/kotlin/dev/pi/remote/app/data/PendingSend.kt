@@ -12,6 +12,8 @@ data class PendingSend(
     /** Last turn visible when this send started; later-loaded older pages stay before this boundary. */
     val baselineTailAnchor: String?,
     val createdAt: Long,
+    /** Original send mode (`prompt`/`steer`/`followUp`); retries must reuse it verbatim (spec §D). */
+    val mode: String = "prompt",
 )
 
 enum class PendingSendStatus { Sending, Accepted, Unknown }
