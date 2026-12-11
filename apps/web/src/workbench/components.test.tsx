@@ -326,19 +326,45 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
   })
 
   // SPEC-2026-12-07 §D/T8: TUI-inject dispositions drive notice + draft retention.
-  it('scheduled disposition clears the draft and shows the TUI notice until dismiss', async () => {
+  it('scheduled keeps the pending draft until reply identity arrives, then clears it (W-P2a/W-P2b)', async () => {
     const actions = {
       ...baseActions,
       onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'scheduled' })),
     }
-    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const renderComposer = (anchor: string | null) => (
+      <Composer sessionKey={sessionKey} running={false} lastAnsweredAnchor={anchor} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />
+    )
+    const { rerender } = render(renderComposer('turn-1'))
     const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
     fireEvent.change(input, { target: { value: 'hello tui' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
     await waitFor(() => expect(screen.getByText(/Đã gửi vào TUI/)).toBeTruthy())
+    // §D: scheduled draft stays until the reply lands or the user dismisses.
+    expect(input.value).toBe('hello tui')
+    rerender(renderComposer('turn-2'))
+    await waitFor(() => expect(screen.queryByText(/Đã gửi vào TUI/)).toBeNull())
     expect(input.value).toBe('')
-    fireEvent.click(screen.getByRole('button', { name: 'Đóng' }))
-    expect(screen.queryByText(/Đã gửi vào TUI/)).toBeNull()
+  })
+
+  it('double Enter/click before ack submits once (W-P1a)', async () => {
+    let release!: () => void
+    const actions = {
+      ...baseActions,
+      onSend: vi.fn(() => new Promise<undefined>((r) => { release = () => r(undefined) })),
+    }
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+    const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+    fireEvent.change(input, { target: { value: 'once only' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(actions.onSend).toHaveBeenCalledTimes(1)
+    release()
+    await waitFor(() => expect(input.value).toBe(''))
+    // Lock released after settle: a fresh send goes through.
+    fireEvent.change(input, { target: { value: 'second message' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+    await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(2))
   })
 
   it('aborted_before_start keeps the draft text in the composer', async () => {
@@ -396,7 +422,7 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
         ...baseActions,
         onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'followUp-queued' })),
       }
-      render(<Composer sessionKey={sessionKey} running replyRev={1} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+      render(<Composer sessionKey={sessionKey} running queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
       const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
       fireEvent.change(input, { target: { value: 'after this' } })
       fireEvent.keyDown(input, { key: 'Enter' })
@@ -426,6 +452,31 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
       expect(input.value).toBe('slow ack')
       await vi.advanceTimersByTimeAsync(55_000)
       expect(document.body.textContent).toContain('Chưa xác minh được — tin có thể đã tới TUI')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('two followUp attempts keep independent notices and both warn (W-P2c)', async () => {
+    vi.useFakeTimers()
+    try {
+      const actions = {
+        ...baseActions,
+        onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'followUp-queued' })),
+      }
+      render(<Composer sessionKey={sessionKey} running queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+      const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+      fireEvent.change(input, { target: { value: 'first later' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      await vi.waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(1))
+      fireEvent.change(input, { target: { value: 'second later' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      await vi.waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(2))
+      await vi.advanceTimersByTimeAsync(61_000)
+      const warnings = document.body.textContent?.match(/Chưa xác minh được — tin xếp hàng/g) ?? []
+      expect(warnings).toHaveLength(2)
+      expect(document.body.textContent).toContain('first later')
+      expect(document.body.textContent).toContain('second later')
     } finally {
       vi.useRealTimers()
     }

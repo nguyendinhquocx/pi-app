@@ -791,9 +791,10 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 )
               }} />
               <Composer
+                key={`${activeHostId}:${sessionKey}`}
                 sessionKey={sessionKey}
                 running={timeline.state.running}
-                replyRev={timeline.turns.filter((t) => t.answer.trim()).length}
+                lastAnsweredAnchor={[...timeline.turns].reverse().find((t) => t.answer.trim())?.anchor ?? null}
                 userTexts={timeline.turns.slice(-50).map((t) => t.user.text)}
                 writerOwnerKind={writerOwnerKind}
                 queue={timeline.state.queue ?? { steering: [], followUp: [] }}

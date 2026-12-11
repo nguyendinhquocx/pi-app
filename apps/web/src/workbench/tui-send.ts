@@ -57,9 +57,17 @@ export function countTextOccurrences(texts: readonly string[], text: string): nu
   return n
 }
 
-/** `scheduled` clears once an assistant reply lands in the timeline (spec §D). */
-export function scheduledReplyArrived(input: { kind: string; replyRev: number; replyRevAtSend: number }): boolean {
-  return input.kind === 'scheduled' && input.replyRev > input.replyRevAtSend
+/**
+ * `scheduled` settles when a NEW answered-turn identity appears after send time.
+ * Identity (not an answer count) is immune to older-page prepends and resync snapshots
+ * inflating the count without any new reply (spec §D clear condition).
+ */
+export function scheduledReplyArrived(input: {
+  kind: string
+  lastAnsweredNow: string | null
+  lastAnsweredAtSend: string | null
+}): boolean {
+  return input.kind === 'scheduled' && input.lastAnsweredNow != null && input.lastAnsweredNow !== input.lastAnsweredAtSend
 }
 
 export interface SendErrorNotice {

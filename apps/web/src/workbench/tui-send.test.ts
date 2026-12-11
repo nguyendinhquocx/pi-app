@@ -75,9 +75,11 @@ describe('notice timers', () => {
     expect(countTextOccurrences(['x'], '  ')).toBe(0)
   })
 
-  it('scheduled clears only when a reply arrives', () => {
-    expect(scheduledReplyArrived({ kind: 'scheduled', replyRev: 3, replyRevAtSend: 3 })).toBe(false)
-    expect(scheduledReplyArrived({ kind: 'scheduled', replyRev: 4, replyRevAtSend: 3 })).toBe(true)
-    expect(scheduledReplyArrived({ kind: 'steered', replyRev: 4, replyRevAtSend: 3 })).toBe(false)
+  it('scheduled settles only on a new answered-turn identity', () => {
+    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: 'a1', lastAnsweredAtSend: 'a1' })).toBe(false)
+    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: 'a2', lastAnsweredAtSend: 'a1' })).toBe(true)
+    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: null, lastAnsweredAtSend: null })).toBe(false)
+    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: 'a1', lastAnsweredAtSend: null })).toBe(true)
+    expect(scheduledReplyArrived({ kind: 'steered', lastAnsweredNow: 'a2', lastAnsweredAtSend: 'a1' })).toBe(false)
   })
 })

@@ -358,7 +358,7 @@ function ThinkingPicker({ level, levels, onSet, onError }: {
 export function Composer({
   sessionKey,
   running,
-  replyRev = 0,
+  lastAnsweredAnchor = null,
   userTexts = [],
   writerOwnerKind,
   queue,
@@ -374,8 +374,8 @@ export function Composer({
 }: {
   sessionKey: string
   running: boolean
-  /** Count of turns with an assistant answer; drives the TUI notice clear/warn transitions. */
-  replyRev?: number
+  /** Anchor of the newest answered turn; identity (not count) anchors scheduled settle. */
+  lastAnsweredAnchor?: string | null
   /** Recent user-turn texts (last page); exact-text growth proves followUp consumption. */
   userTexts?: string[]
   /** session.writerOwners kind for display (spec C); `tui` shows the ownership cue. */
@@ -395,16 +395,22 @@ export function Composer({
   const [text, setText] = useState('')
   const [mode, setMode] = useState<'prompt' | 'steer' | 'followUp'>('prompt')
   const [error, setError] = useState<string | null>(null)
-  // TUI-inject disposition notice (spec §D). Draft text and this notice live in component
-  // memory only — a tab restart loses both (the turn may already be running in the TUI);
-  // documented Phase-1 limitation, never a silent success claim.
-  const [notice, setNotice] = useState<{ kind: string; text: string; sentAt: number; replyRevAtSend: number; userTextCountAtSend: number; warned: boolean } | null>(null)
+  // Per-attempt TUI send tracking (spec §D): every send gets its own attempt keyed by
+  // clientMessageId so a later send never overwrites an earlier notice/timer, and a
+  // scheduled attempt keeps its pending draft until reply or dismiss. Component memory
+  // only — a tab restart loses both (documented Phase-1 limitation). The parent remounts
+  // this composer per host+session (key), so attempts never leak across sessions.
+  type Attempt = { id: string; kind: string; text: string; sentAt: number; lastAnsweredAtSend: string | null; userTextCountAtSend: number; warned: boolean; settled: boolean; visible: boolean }
+  const [attempts, setAttempts] = useState<Attempt[]>([])
+  // Synchronous submit lock: Enter/click while a send is in flight must not mint a second
+  // clientMessageId (host dedupe cannot merge two different ids).
+  const sendingRef = useRef(false)
   // Ambiguous-outcome resend guard: after unknown_state/timeout/disconnect the next manual
   // send of the SAME text reuses the same clientMessageId so host dedupe replays the
   // original ack instead of delivering twice (spec §D). Changed text = fresh id.
   const ambiguousResend = useRef<{ text: string; id: string } | null>(null)
-  const replyRevRef = useRef(replyRev)
-  replyRevRef.current = replyRev
+  const lastAnsweredRef = useRef(lastAnsweredAnchor)
+  lastAnsweredRef.current = lastAnsweredAnchor
   const userTextsRef = useRef(userTexts)
   userTextsRef.current = userTexts
   const textRef = useRef(text)
@@ -419,21 +425,28 @@ export function Composer({
   const slashOptionRefs = useRef(new Map<number, HTMLButtonElement>())
 
   const send = async (): Promise<void> => {
+    if (sendingRef.current) return
     const trimmed = text.trim()
     if (!trimmed) return
+    sendingRef.current = true
     const effectiveMode = running && mode === 'prompt' ? 'steer' : mode
     const remembered = ambiguousResend.current
     const clientMessageId = remembered && remembered.text === trimmed ? remembered.id : messageId()
     // Baselines are captured BEFORE the await: a reply landing before the ack must still
-    // clear `scheduled`, and followUp consumption must compare against send-time state.
-    const replyRevAtSend = replyRevRef.current
+    // settle `scheduled`, and followUp consumption compares against send-time state.
+    const lastAnsweredAtSend = lastAnsweredRef.current
     const userTextCountAtSend = countTextOccurrences(userTextsRef.current, trimmed)
     const sentAt = Date.now()
     let settled = false
-    // Spec §D transport row: still no ack after 5s → "waiting for confirmation" notice
-    // (draft untouched); the notice effect escalates it at 60s. Cleared on settle below.
+    const upsertAttempt = (a: Attempt) =>
+      setAttempts((cur) => {
+        const rest = cur.filter((x) => x.id !== a.id)
+        return [...rest, a]
+      })
+    // Spec §D transport row: still no ack after 5s → this attempt shows the waiting notice
+    // (draft untouched); the attempts effect escalates it at 60s. Replaced on ack below.
     const awaitingTimer = window.setTimeout(() => {
-      if (!settled) setNotice({ kind: 'awaiting', text: trimmed, sentAt, replyRevAtSend, userTextCountAtSend, warned: false })
+      if (!settled) upsertAttempt({ id: clientMessageId, kind: 'awaiting', text: trimmed, sentAt, lastAnsweredAtSend, userTextCountAtSend, warned: false, settled: false, visible: true })
     }, AWAITING_AFTER_MS)
     try {
       const outcome = await actions.onSend(trimmed, effectiveMode, clientMessageId)
@@ -445,12 +458,13 @@ export function Composer({
       // when it still holds exactly what was sent (the notice carries the original).
       const untouched = textRef.current.trim() === trimmed
       if (disposition) {
-        // Routed into the TUI (spec §D): notice carries the disposition; steered/followUp
-        // keep the original text in the notice, aborted_before_start keeps the draft.
-        setNotice({ kind: disposition, text: trimmed, sentAt: Date.now(), replyRevAtSend, userTextCountAtSend, warned: false })
-        if (disposition !== 'aborted_before_start' && untouched) setText('')
+        // Routed into the TUI (spec §D): scheduled KEEPS its pending draft until reply or
+        // dismiss; steered/followUp keep the original text in the notice (editor clears);
+        // handled clears; aborted_before_start keeps the draft (never entered transcript).
+        upsertAttempt({ id: clientMessageId, kind: disposition, text: trimmed, sentAt: Date.now(), lastAnsweredAtSend, userTextCountAtSend, warned: false, settled: false, visible: true })
+        if (disposition !== 'scheduled' && disposition !== 'aborted_before_start' && untouched) setText('')
       } else {
-        setNotice(null)
+        setAttempts((cur) => cur.filter((a) => a.id !== clientMessageId))
         if (untouched) setText('')
       }
       // Only clear the error on success — wiping it before the attempt makes the banner flash
@@ -465,33 +479,60 @@ export function Composer({
       const mapped = sendErrorNotice(e)
       setError(mapped.message)
       ambiguousResend.current = mapped.ambiguous ? { text: trimmed, id: clientMessageId } : null
-      setNotice((cur) => (cur?.kind === 'awaiting' ? null : cur))
+      setAttempts((cur) => cur.filter((a) => a.id !== clientMessageId))
+    } finally {
+      sendingRef.current = false
     }
   }
 
-  // scheduled clears when the assistant reply lands; followUp-queued escalates at 60s
-  // unconsumed; a still-unacked send escalates its waiting notice at 60s (spec §D).
-  useEffect(() => {
-    if (!notice) return
-    if (scheduledReplyArrived({ kind: notice.kind, replyRev, replyRevAtSend: notice.replyRevAtSend })) {
-      setNotice(null)
-      return
+  const dismissAttempt = (attempt: Attempt) => {
+    if (attempt.kind === 'scheduled') {
+      // Dismissing a scheduled notice settles its pending draft (spec §D clear condition).
+      if (textRef.current.trim() === attempt.text) setText('')
+      setAttempts((cur) => cur.filter((a) => a.id !== attempt.id))
+    } else {
+      setAttempts((cur) => cur.map((a) => (a.id === attempt.id ? { ...a, visible: false, settled: true } : a)))
     }
-    if (notice.warned) return
-    if (notice.kind !== 'followUp-queued' && notice.kind !== 'awaiting') return
-    const remaining = notice.sentAt + FOLLOWUP_WARN_MS - Date.now()
-    const timer = window.setTimeout(() => {
-      setNotice((cur) => {
-        if (!cur || cur.warned) return cur
-        const nowConsumed = countTextOccurrences(userTextsRef.current, cur.text) > cur.userTextCountAtSend
-        const warn = cur.kind === 'awaiting'
-          ? shouldWarnAwaitingUnverified({ kind: cur.kind, sentAt: cur.sentAt, warned: cur.warned, now: Date.now() })
-          : shouldWarnFollowUpUnverified({ kind: cur.kind, sentAt: cur.sentAt, warned: cur.warned, consumed: nowConsumed, now: Date.now() })
-        return warn ? { ...cur, warned: true } : cur
-      })
-    }, Math.max(0, remaining))
-    return () => window.clearTimeout(timer)
-  }, [notice, replyRev])
+  }
+
+  // Per-attempt transitions (spec §D): scheduled settles when a NEW answered turn identity
+  // appears (clearing its pending draft if untouched); followUp/awaiting escalate at 60s;
+  // steered/followUp delivery (consumption) marks settled so no warning fires afterwards.
+  useEffect(() => {
+    if (!attempts.length) return
+    let changed = false
+    const next = attempts.map((a) => {
+      if (a.settled) return a
+      if (a.kind === 'scheduled' && scheduledReplyArrived({ kind: a.kind, lastAnsweredNow: lastAnsweredAnchor, lastAnsweredAtSend: a.lastAnsweredAtSend })) {
+        changed = true
+        if (textRef.current.trim() === a.text) setText('')
+        return null
+      }
+      const consumed = countTextOccurrences(userTexts, a.text) > a.userTextCountAtSend
+      if ((a.kind === 'steered' || a.kind === 'followUp-queued') && consumed) {
+        changed = true
+        return { ...a, settled: true }
+      }
+      return a
+    }).filter((a): a is Attempt => a != null)
+    if (changed) setAttempts(next)
+    const pendingWarn = next.filter((a) => !a.settled && !a.warned && (a.kind === 'followUp-queued' || a.kind === 'awaiting'))
+    if (!pendingWarn.length) return
+    const timers = pendingWarn.map((a) => {
+      const remaining = a.sentAt + FOLLOWUP_WARN_MS - Date.now()
+      return window.setTimeout(() => {
+        setAttempts((cur) => cur.map((x) => {
+          if (x.id !== a.id || x.settled || x.warned) return x
+          const nowConsumed = countTextOccurrences(userTextsRef.current, x.text) > x.userTextCountAtSend
+          const warn = x.kind === 'awaiting'
+            ? shouldWarnAwaitingUnverified({ kind: x.kind, sentAt: x.sentAt, warned: x.warned, now: Date.now() })
+            : shouldWarnFollowUpUnverified({ kind: x.kind, sentAt: x.sentAt, warned: x.warned, consumed: nowConsumed, now: Date.now() })
+          return warn ? { ...x, warned: true } : x
+        }))
+      }, Math.max(0, remaining))
+    })
+    return () => timers.forEach((t) => window.clearTimeout(t))
+  }, [attempts, lastAnsweredAnchor, userTexts])
 
   const onTextChange = useCallback((value: string): void => {
     setText(value)
@@ -778,15 +819,15 @@ export function Composer({
           </div>
         </div>
       </div>
-      {notice && (
-        <p className="notice" role="status">
-          {notice.kind === 'awaiting'
-            ? notice.warned ? AWAITING_UNVERIFIED_NOTICE : AWAITING_NOTICE
-            : notice.warned ? FOLLOWUP_UNVERIFIED_NOTICE : DISPOSITION_NOTICE[notice.kind as TuiDisposition]}
-          {notice.kind !== 'handled' && notice.kind !== 'aborted_before_start' && notice.kind !== 'awaiting' && notice.text && <> — “{notice.text}”</>}
-          <button type="button" className="notice-dismiss" onClick={() => setNotice(null)}>Đóng</button>
+      {attempts.filter((a) => a.visible).map((a) => (
+        <p key={a.id} className="notice" role="status">
+          {a.kind === 'awaiting'
+            ? a.warned ? AWAITING_UNVERIFIED_NOTICE : AWAITING_NOTICE
+            : a.warned ? FOLLOWUP_UNVERIFIED_NOTICE : DISPOSITION_NOTICE[a.kind as TuiDisposition]}
+          {a.kind !== 'handled' && a.kind !== 'aborted_before_start' && a.kind !== 'awaiting' && a.text && <> — “{a.text}”</>}
+          <button type="button" className="notice-dismiss" onClick={() => dismissAttempt(a)}>Đóng</button>
         </p>
-      )}
+      ))}
       {error && <p className="notice error" role="alert">{error}</p>}
     </section>
   )
