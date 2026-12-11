@@ -33,21 +33,28 @@ export function dispositionOf(result: unknown): TuiDisposition | null {
 
 export const FOLLOWUP_WARN_MS = 60_000
 
-/** followUp-queued escalates to the unverified warning after 60s without a new reply. */
+/**
+ * followUp-queued escalates to the unverified warning after 60s without consumption.
+ * Delivery proof is the queued text appearing as a NEW user turn (consumed), not merely
+ * "some reply happened" — the running turn finishing must not mask a lost followUp.
+ */
 export function shouldWarnFollowUpUnverified(input: {
   kind: string
   sentAt: number
   warned: boolean
-  replyRev: number
-  replyRevAtSend: number
+  consumed: boolean
   now: number
 }): boolean {
-  return (
-    input.kind === 'followUp-queued' &&
-    !input.warned &&
-    input.now - input.sentAt >= FOLLOWUP_WARN_MS &&
-    input.replyRev === input.replyRevAtSend
-  )
+  return input.kind === 'followUp-queued' && !input.warned && !input.consumed && input.now - input.sentAt >= FOLLOWUP_WARN_MS
+}
+
+/** Exact-text occurrences in a user-text list (trimmed compare, consumption proof). */
+export function countTextOccurrences(texts: readonly string[], text: string): number {
+  const wanted = text.trim()
+  if (!wanted) return 0
+  let n = 0
+  for (const t of texts) if (t.trim() === wanted) n += 1
+  return n
 }
 
 /** `scheduled` clears once an assistant reply lands in the timeline (spec §D). */
@@ -102,6 +109,24 @@ export const DISPOSITION_NOTICE: Record<TuiDisposition, string> = {
 
 export const FOLLOWUP_UNVERIFIED_NOTICE =
   'Chưa xác minh được — tin xếp hàng có thể chưa chạy, kiểm tra timeline trước khi gửi lại.'
+
+/** Transport still waiting for the ack (spec §D last row): 5s → waiting, 60s → unverified. */
+export const AWAITING_AFTER_MS = 5_000
+
+export const AWAITING_NOTICE = 'Chờ host/TUI xác nhận…'
+
+export const AWAITING_UNVERIFIED_NOTICE =
+  'Chưa xác minh được — tin có thể đã tới TUI, kiểm tra timeline trước khi gửi lại để tránh trùng lặp.'
+
+/** 60s without ack while a send is still in flight escalates the waiting notice (spec §D). */
+export function shouldWarnAwaitingUnverified(input: {
+  kind: string
+  sentAt: number
+  warned: boolean
+  now: number
+}): boolean {
+  return input.kind === 'awaiting' && !input.warned && input.now - input.sentAt >= FOLLOWUP_WARN_MS
+}
 
 export const TUI_STOP_SENT_NOTICE =
   'Đã gửi yêu cầu dừng tới TUI — lượt có thể vẫn đang chạy cho tới khi TUI dừng.'

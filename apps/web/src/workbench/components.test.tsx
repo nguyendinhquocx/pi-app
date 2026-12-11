@@ -410,6 +410,27 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     }
   })
 
+  it('unacked send shows waiting notice at 5s and unverified warning at 60s (spec §D)', async () => {
+    vi.useFakeTimers()
+    try {
+      const actions = {
+        ...baseActions,
+        onSend: vi.fn(async () => new Promise<never>(() => {})),
+      }
+      render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
+      const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
+      fireEvent.change(input, { target: { value: 'slow ack' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(document.body.textContent).toContain('Chờ host/TUI xác nhận')
+      expect(input.value).toBe('slow ack')
+      await vi.advanceTimersByTimeAsync(55_000)
+      expect(document.body.textContent).toContain('Chưa xác minh được — tin có thể đã tới TUI')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('tuiAbortAccepted surfaces an honest stop-sent notice, never a stopped claim', async () => {
     const actions = {
       ...baseActions,

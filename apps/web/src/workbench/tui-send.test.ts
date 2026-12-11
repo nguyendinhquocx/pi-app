@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  countTextOccurrences,
   dispositionOf,
   scheduledReplyArrived,
   sendErrorNotice,
+  shouldWarnAwaitingUnverified,
   shouldWarnFollowUpUnverified,
   FOLLOWUP_WARN_MS,
 } from './tui-send'
@@ -53,12 +55,24 @@ describe('sendErrorNotice (spec §D error rows)', () => {
 })
 
 describe('notice timers', () => {
-  it('followUp warns only after 60s with no new reply', () => {
-    const base = { kind: 'followUp-queued', sentAt: 1000, warned: false, replyRevAtSend: 3 }
-    expect(shouldWarnFollowUpUnverified({ ...base, replyRev: 3, now: 1000 + FOLLOWUP_WARN_MS - 1 })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, replyRev: 3, now: 1000 + FOLLOWUP_WARN_MS })).toBe(true)
-    expect(shouldWarnFollowUpUnverified({ ...base, replyRev: 4, now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, replyRev: 3, now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
+  it('followUp warns only after 60s while unconsumed', () => {
+    const base = { kind: 'followUp-queued', sentAt: 1000, warned: false, consumed: false }
+    expect(shouldWarnFollowUpUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS - 1 })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS })).toBe(true)
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
+  })
+
+  it('awaiting escalates at 60s without ack', () => {
+    const base = { kind: 'awaiting', sentAt: 1000, warned: false }
+    expect(shouldWarnAwaitingUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS - 1 })).toBe(false)
+    expect(shouldWarnAwaitingUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS })).toBe(true)
+    expect(shouldWarnAwaitingUnverified({ ...base, kind: 'scheduled', now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
+  })
+
+  it('counts exact trimmed occurrences only', () => {
+    expect(countTextOccurrences(['later please', ' later please ', 'later please!'], 'later please')).toBe(2)
+    expect(countTextOccurrences(['x'], '  ')).toBe(0)
   })
 
   it('scheduled clears only when a reply arrives', () => {

@@ -4,13 +4,18 @@ import type { CommandInfo } from '@shared/remote'
 import type { ContextStats, SessionUsage } from '@shared/remote'
 import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
 import {
+  countTextOccurrences,
   dispositionOf,
   scheduledReplyArrived,
   sendErrorNotice,
+  shouldWarnAwaitingUnverified,
   shouldWarnFollowUpUnverified,
   DISPOSITION_NOTICE,
   FOLLOWUP_UNVERIFIED_NOTICE,
   TUI_STOP_SENT_NOTICE,
+  AWAITING_AFTER_MS,
+  AWAITING_NOTICE,
+  AWAITING_UNVERIFIED_NOTICE,
   FOLLOWUP_WARN_MS,
   type TuiDisposition,
   type TuiSendOutcome,
@@ -354,6 +359,7 @@ export function Composer({
   sessionKey,
   running,
   replyRev = 0,
+  userTexts = [],
   writerOwnerKind,
   queue,
   commands,
@@ -370,6 +376,8 @@ export function Composer({
   running: boolean
   /** Count of turns with an assistant answer; drives the TUI notice clear/warn transitions. */
   replyRev?: number
+  /** Recent user-turn texts (last page); exact-text growth proves followUp consumption. */
+  userTexts?: string[]
   /** session.writerOwners kind for display (spec C); `tui` shows the ownership cue. */
   writerOwnerKind?: string | null
   queue: { steering: string[]; followUp: string[] }
@@ -390,13 +398,17 @@ export function Composer({
   // TUI-inject disposition notice (spec §D). Draft text and this notice live in component
   // memory only — a tab restart loses both (the turn may already be running in the TUI);
   // documented Phase-1 limitation, never a silent success claim.
-  const [notice, setNotice] = useState<{ kind: string; text: string; sentAt: number; replyRevAtSend: number; warned: boolean } | null>(null)
+  const [notice, setNotice] = useState<{ kind: string; text: string; sentAt: number; replyRevAtSend: number; userTextCountAtSend: number; warned: boolean } | null>(null)
   // Ambiguous-outcome resend guard: after unknown_state/timeout/disconnect the next manual
   // send of the SAME text reuses the same clientMessageId so host dedupe replays the
   // original ack instead of delivering twice (spec §D). Changed text = fresh id.
   const ambiguousResend = useRef<{ text: string; id: string } | null>(null)
   const replyRevRef = useRef(replyRev)
   replyRevRef.current = replyRev
+  const userTextsRef = useRef(userTexts)
+  userTextsRef.current = userTexts
+  const textRef = useRef(text)
+  textRef.current = text
   const [attaching, setAttaching] = useState(false)
   const [mention, setMention] = useState<{ query: string; results: { path: string }[] } | null>(null)
   const [slashIndex, setSlashIndex] = useState(0)
@@ -412,56 +424,71 @@ export function Composer({
     const effectiveMode = running && mode === 'prompt' ? 'steer' : mode
     const remembered = ambiguousResend.current
     const clientMessageId = remembered && remembered.text === trimmed ? remembered.id : messageId()
+    // Baselines are captured BEFORE the await: a reply landing before the ack must still
+    // clear `scheduled`, and followUp consumption must compare against send-time state.
+    const replyRevAtSend = replyRevRef.current
+    const userTextCountAtSend = countTextOccurrences(userTextsRef.current, trimmed)
+    const sentAt = Date.now()
+    let settled = false
+    // Spec §D transport row: still no ack after 5s → "waiting for confirmation" notice
+    // (draft untouched); the notice effect escalates it at 60s. Cleared on settle below.
+    const awaitingTimer = window.setTimeout(() => {
+      if (!settled) setNotice({ kind: 'awaiting', text: trimmed, sentAt, replyRevAtSend, userTextCountAtSend, warned: false })
+    }, AWAITING_AFTER_MS)
     try {
       const outcome = await actions.onSend(trimmed, effectiveMode, clientMessageId)
+      settled = true
+      window.clearTimeout(awaitingTimer)
       ambiguousResend.current = null
       const disposition = dispositionOf(outcome)
+      // Never clobber text typed while the request was in flight: only clear the composer
+      // when it still holds exactly what was sent (the notice carries the original).
+      const untouched = textRef.current.trim() === trimmed
       if (disposition) {
         // Routed into the TUI (spec §D): notice carries the disposition; steered/followUp
         // keep the original text in the notice, aborted_before_start keeps the draft.
-        setNotice({ kind: disposition, text: trimmed, sentAt: Date.now(), replyRevAtSend: replyRevRef.current, warned: false })
-        if (disposition !== 'aborted_before_start') setText('')
+        setNotice({ kind: disposition, text: trimmed, sentAt: Date.now(), replyRevAtSend, userTextCountAtSend, warned: false })
+        if (disposition !== 'aborted_before_start' && untouched) setText('')
       } else {
         setNotice(null)
-        setText('')
+        if (untouched) setText('')
       }
       // Only clear the error on success — wiping it before the attempt makes the banner flash
       // and the layout jump every time the user re-presses Enter on a failing send.
       setError(null)
       setMode(running ? 'followUp' : 'prompt')
     } catch (e) {
+      settled = true
+      window.clearTimeout(awaitingTimer)
       // Draft stays (text is only cleared on success). Ambiguous outcomes remember the
       // clientMessageId so a manual resend of the same text dedupes host-side.
       const mapped = sendErrorNotice(e)
       setError(mapped.message)
       ambiguousResend.current = mapped.ambiguous ? { text: trimmed, id: clientMessageId } : null
+      setNotice((cur) => (cur?.kind === 'awaiting' ? null : cur))
     }
   }
 
-  // scheduled clears when the assistant reply lands; followUp-queued escalates to the
-  // unverified warning after 60s without a new reply (spec §D timers).
+  // scheduled clears when the assistant reply lands; followUp-queued escalates at 60s
+  // unconsumed; a still-unacked send escalates its waiting notice at 60s (spec §D).
   useEffect(() => {
     if (!notice) return
     if (scheduledReplyArrived({ kind: notice.kind, replyRev, replyRevAtSend: notice.replyRevAtSend })) {
       setNotice(null)
       return
     }
-    if (notice.kind !== 'followUp-queued' || notice.warned) return
+    if (notice.warned) return
+    if (notice.kind !== 'followUp-queued' && notice.kind !== 'awaiting') return
     const remaining = notice.sentAt + FOLLOWUP_WARN_MS - Date.now()
     const timer = window.setTimeout(() => {
-      setNotice((cur) =>
-        cur &&
-        shouldWarnFollowUpUnverified({
-          kind: cur.kind,
-          sentAt: cur.sentAt,
-          warned: cur.warned,
-          replyRev: replyRevRef.current,
-          replyRevAtSend: cur.replyRevAtSend,
-          now: Date.now(),
-        })
-          ? { ...cur, warned: true }
-          : cur,
-      )
+      setNotice((cur) => {
+        if (!cur || cur.warned) return cur
+        const nowConsumed = countTextOccurrences(userTextsRef.current, cur.text) > cur.userTextCountAtSend
+        const warn = cur.kind === 'awaiting'
+          ? shouldWarnAwaitingUnverified({ kind: cur.kind, sentAt: cur.sentAt, warned: cur.warned, now: Date.now() })
+          : shouldWarnFollowUpUnverified({ kind: cur.kind, sentAt: cur.sentAt, warned: cur.warned, consumed: nowConsumed, now: Date.now() })
+        return warn ? { ...cur, warned: true } : cur
+      })
     }, Math.max(0, remaining))
     return () => window.clearTimeout(timer)
   }, [notice, replyRev])
@@ -753,8 +780,10 @@ export function Composer({
       </div>
       {notice && (
         <p className="notice" role="status">
-          {notice.warned ? FOLLOWUP_UNVERIFIED_NOTICE : DISPOSITION_NOTICE[notice.kind as TuiDisposition]}
-          {(notice.kind === 'steered' || notice.kind === 'followUp-queued') && notice.text && <> — “{notice.text}”</>}
+          {notice.kind === 'awaiting'
+            ? notice.warned ? AWAITING_UNVERIFIED_NOTICE : AWAITING_NOTICE
+            : notice.warned ? FOLLOWUP_UNVERIFIED_NOTICE : DISPOSITION_NOTICE[notice.kind as TuiDisposition]}
+          {notice.kind !== 'handled' && notice.kind !== 'aborted_before_start' && notice.kind !== 'awaiting' && notice.text && <> — “{notice.text}”</>}
           <button type="button" className="notice-dismiss" onClick={() => setNotice(null)}>Đóng</button>
         </p>
       )}

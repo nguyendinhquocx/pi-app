@@ -33,7 +33,7 @@ function tuiInjectCaps(conn: HostConnection): ['tuiInject'] | undefined {
 }
 
 function tuiInjectOn(conn: HostConnection): boolean {
-  return conn.hello?.features?.includes('tuiInject') === true
+  return conn.online && conn.hello?.features?.includes('tuiInject') === true
 }
 
 const FOCUSABLE_SELECTOR = 'a[href],button:not([disabled]):not([tabindex="-1"]),input:not([disabled]):not([tabindex="-1"]),select:not([disabled]):not([tabindex="-1"]),textarea:not([disabled]):not([tabindex="-1"]),[tabindex]:not([tabindex="-1"])'
@@ -131,8 +131,9 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       .catch(() => { if (!cancelled) setWriterOwnerKind(null) })
     return () => { cancelled = true }
     // slice.state in deps: a reconnect re-hellos, so re-poll with the fresh feature set.
+    // slice.sessions: every sessions.update merge yields a new array, re-polling the hint.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active?.hostId, sessionKey, selectedUpdatedAt, slice?.state])
+  }, [active?.hostId, sessionKey, selectedUpdatedAt, slice?.sessions, slice?.state])
 
   useEffect(() => {
     // These details belong to one host/session; never let a fast host switch flash stale
@@ -497,13 +498,13 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         try {
           return await send()
         } catch (e) {
-          const code = e instanceof RpcRejectedError ? e.rpcError.code : null
-          const message = e instanceof Error ? e.message : String(e)
-          // A desktop restart drops the in-memory session registry ("No session") even though
-          // the transcript still exists: reopen from disk and retry exactly once. This is a
-          // definitive pre-admission rejection (same clientMessageId, never admitted), NOT an
-          // ambiguous outcome — unknown_state/timeout/disconnect never enter this branch.
-          if (code !== 'not_found' && !/no session/i.test(message)) throw e
+          // Definitive pre-admission rejection only: a typed not_found naming the missing
+          // session (host registry dropped it on restart). Substring matches on other
+          // errors — unknown_state, transport failures — must NEVER enter this branch.
+          const isNoSession = e instanceof RpcRejectedError &&
+            e.rpcError.code === 'not_found' &&
+            /session/i.test(e.rpcError.message)
+          if (!isNoSession) throw e
           await openSession(active.conn, active.hostId, sessionKey)
           return send()
         }
@@ -793,6 +794,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 sessionKey={sessionKey}
                 running={timeline.state.running}
                 replyRev={timeline.turns.filter((t) => t.answer.trim()).length}
+                userTexts={timeline.turns.slice(-50).map((t) => t.user.text)}
                 writerOwnerKind={writerOwnerKind}
                 queue={timeline.state.queue ?? { steering: [], followUp: [] }}
                 commands={commands}
