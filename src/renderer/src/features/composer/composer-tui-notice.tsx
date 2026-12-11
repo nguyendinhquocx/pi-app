@@ -5,13 +5,16 @@ import { countAssistantReplies, scheduledReplyArrived, shouldWarnFollowUpUnverif
 import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import { useUIStore } from '@renderer/stores/ui-store'
 
-/** Notice of the session being viewed, if the last send went into the TUI (spec §D). */
+/**
+ * Notice of the session being viewed, if the last send went into the TUI (spec §D).
+ * Subscribes to the whole notices record (notices are rare) plus the viewed file so a
+ * session switch re-derives immediately instead of showing the previous session's notice.
+ */
 export function useViewTuiNotice() {
-  return useTuiSendNoticeStore((s) => {
-    const file = useUIStore.getState().historySessionFile
-    if (!file) return null
-    return s.notices[normalizeSessionFileKey(file) || file] ?? null
-  })
+  const notices = useTuiSendNoticeStore((s) => s.notices)
+  const file = useUIStore((s) => s.historySessionFile)
+  if (!file) return null
+  return notices[normalizeSessionFileKey(file) || file] ?? null
 }
 
 /**
