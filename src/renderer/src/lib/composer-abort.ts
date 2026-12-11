@@ -1,8 +1,7 @@
 import { toast } from 'sonner'
 import { ipcClient } from '@renderer/lib/ipc-client'
 import i18n from '@renderer/lib/i18n'
-import { isTuiInFlightKind } from '@renderer/lib/tui-send-notice'
-import { tuiNoticeFor } from '@renderer/stores/tui-send-notice-store'
+import { hasLiveTracking } from '@renderer/stores/tui-send-notice-store'
 import { applyComposerAbortUi } from '@renderer/lib/composer-queue-restore'
 import { abortUiHoldRemainingMs, isAbortUiHoldActive } from '@renderer/lib/abort-ui-hold'
 import { applyLiveSnapshotToView, composerTurnActive, fetchWorkerLiveSnapshot } from '@renderer/lib/session-worker-sync'
@@ -32,7 +31,7 @@ export async function abortAgentTurn(opts?: {
   // A turn sent into the TUI from this composer has no desktop worker running it, so the
   // worker-activity gate alone would make Stop unreachable on TUI-owned sessions. The
   // in-flight TUI notice (set from the routed bind) is the renderer-local proof instead.
-  const tuiInFlight = isTuiInFlightKind(tuiNoticeFor(sessionFile)?.kind)
+  const tuiInFlight = hasLiveTracking(sessionFile)
   if (
     !tuiInFlight &&
     !composerTurnActive({

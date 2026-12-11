@@ -1,70 +1,102 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { normalizeSessionFileKey } from '@renderer/lib/session-file-key'
-import { countAssistantReplies, countUserTextOccurrences, scheduledReplyArrived, shouldWarnFollowUpUnverified } from '@renderer/lib/tui-send-notice'
-import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+import {
+  countUserTextOccurrences,
+  lastAssistantId,
+  trackingSettled,
+} from '@renderer/lib/tui-send-notice'
+import { useTuiSendNoticeStore, type TuiSendTracking } from '@renderer/stores/tui-send-notice-store'
 import { useUIStore } from '@renderer/stores/ui-store'
 
 /**
- * Notice of the session being viewed, if the last send went into the TUI (spec §D).
- * Subscribes to the whole notices record (notices are rare) plus the viewed file so a
- * session switch re-derives immediately instead of showing the previous session's notice.
+ * Trackings of the session being viewed (spec §D). Subscribes to the whole trackings record
+ * (sends are rare) plus the viewed file so a session switch re-derives immediately instead
+ * of showing the previous session's sends.
  */
-export function useViewTuiNotice() {
-  const notices = useTuiSendNoticeStore((s) => s.notices)
+export function useViewTrackings(): TuiSendTracking[] {
+  const trackings = useTuiSendNoticeStore((s) => s.trackings)
   const file = useUIStore((s) => s.historySessionFile)
-  if (!file) return null
-  return notices[normalizeSessionFileKey(file) || file] ?? null
+  if (!file) return []
+  return trackings[normalizeSessionFileKey(file) || file] ?? []
+}
+
+/** True while any viewed-session send may still be running inside the TUI (Stop presence). */
+export function useHasLiveViewTracking(): boolean {
+  return useViewTrackings().some((t) => t.live)
 }
 
 /**
- * Persistent per-disposition notice above the input (spec §D): scheduled clears when the
- * assistant reply lands, followUp-queued escalates to an unverified warning after 60s
- * without a new reply, everything else stays until dismissed. No icon chrome — text only.
+ * Latest visible TUI-send notice above the input (spec §D). Live tracking is independent
+ * of notice visibility: dismiss hides the notice but Stop stays while the turn runs;
+ * scheduled settles on turn completion, steered/followUp on consumption. followUp-queued
+ * escalates to the unverified warning after 60s unconsumed. Text only, no icon chrome.
  */
 export function ComposerTuiNotice() {
   const { t } = useTranslation()
-  const notice = useViewTuiNotice()
-  const clearNotice = useTuiSendNoticeStore((s) => s.clearNotice)
+  const trackings = useViewTrackings()
+  const settleTracking = useTuiSendNoticeStore((s) => s.settleTracking)
+  const dismissNotice = useTuiSendNoticeStore((s) => s.dismissNotice)
   const markWarned = useTuiSendNoticeStore((s) => s.markWarned)
   const sessionFile = useUIStore((s) => s.historySessionFile)
-  const assistantCount = useUIStore((s) => countAssistantReplies(s.timelineItems))
-  const noticeText = notice?.text ?? ''
-  const userTextCount = useUIStore((s) => countUserTextOccurrences(s.timelineItems, noticeText))
+  const lastAssistantIdNow = useUIStore((s) => lastAssistantId(s.timelineItems))
+  const streaming = useUIStore((s) => s.streamingAssistantId != null)
   const [now, setNow] = useState(() => Date.now())
 
+  // Tick while any followUp tracking could turn unverified, so the 60s warning fires on
+  // time even when the timeline goes quiet (e.g. the TUI died mid-queue).
   useEffect(() => {
-    if (!notice || notice.kind !== 'followUp-queued' || notice.warned) return
+    if (!trackings.some((tr) => tr.kind === 'followUp-queued' && tr.live && !tr.warned)) return
     setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 500)
     return () => window.clearInterval(timer)
-  }, [notice])
+  }, [trackings])
 
-  // State transitions live in an effect, never during render (scheduled reply-arrival
-  // clear + followUp 60s unverified escalation, spec §D).
+  // Settle/warn evaluation over every tracking of the viewed session (effects, never render).
   useEffect(() => {
-    if (!notice || !sessionFile) return
-    const timing = {
-      kind: notice.kind,
-      sentAt: notice.sentAt,
-      warned: notice.warned,
-      assistantCount,
-      assistantCountAtSend: notice.assistantCountAtSend,
-      consumed: userTextCount > notice.userTextCountAtSend,
-      now: Date.now(),
+    if (!sessionFile) return
+    const nowMs = Date.now()
+    for (const tr of trackings) {
+      const userTextCountNow = countUserTextOccurrences(useUIStore.getState().timelineItems, tr.snapshot.text)
+      const consumed = userTextCountNow > tr.userTextCountAtSend
+      if (
+        tr.live &&
+        trackingSettled({
+          kind: tr.kind,
+          lastAssistantIdNow,
+          lastAssistantIdAtSend: tr.lastAssistantIdAtSend,
+          streaming,
+          consumed,
+        })
+      ) {
+        settleTracking(sessionFile, tr.requestId)
+        continue
+      }
+      if (
+        tr.kind === 'followUp-queued' &&
+        !tr.warned &&
+        !consumed &&
+        nowMs - tr.sentAt >= 60_000
+      ) {
+        markWarned(sessionFile, tr.requestId)
+      }
     }
-    if (scheduledReplyArrived(timing)) clearNotice(sessionFile)
-    else if (shouldWarnFollowUpUnverified(timing)) markWarned(sessionFile)
-  }, [notice, sessionFile, assistantCount, userTextCount, now, clearNotice, markWarned])
+  }, [trackings, sessionFile, lastAssistantIdNow, streaming, now, settleTracking, markWarned])
 
-  if (!notice || !sessionFile) return null
+  const visible = [...trackings].reverse().find((tr) => tr.noticeVisible)
+  if (!visible || !sessionFile) return null
 
-  const warned = notice.warned
-  // Original text stays visible in the notice until reply/dismiss (spec §D draft column).
-  const showText = notice.kind !== 'handled' && notice.kind !== 'aborted_before_start' && notice.text.trim()
-  const label = warned && notice.kind === 'followUp-queued'
+  const label = visible.warned && visible.kind === 'followUp-queued'
     ? t('composer:tuiNotice.followUpUnverified')
-    : t(`composer:tuiNotice.${notice.kind}`)
+    : t(`composer:tuiNotice.${visible.kind}`)
+  const showText = visible.kind !== 'handled' && visible.kind !== 'aborted_before_start' && visible.snapshot.text.trim()
+
+  const onDismiss = () => {
+    // Terminal notices (handled/aborted) end tracking on dismiss; live sends stay tracked
+    // (Stop unaffected) — only the notice hides.
+    if (visible.live) dismissNotice(sessionFile, visible.requestId)
+    else settleTracking(sessionFile, visible.requestId)
+  }
 
   return (
     <div
@@ -75,13 +107,16 @@ export function ComposerTuiNotice() {
     >
       <span className="min-w-0 flex-1">
         {label}
-        {showText && <span className="opacity-80"> — “{notice.text.trim()}”</span>}
+        {showText && <span className="opacity-80"> — “{visible.snapshot.text.trim()}”</span>}
+        {trackings.filter((tr) => tr.live).length > 1 && (
+          <span className="opacity-60"> ({trackings.filter((tr) => tr.live).length})</span>
+        )}
       </span>
       <button
         type="button"
         className="shrink-0 opacity-70 hover:opacity-100"
         aria-label={t('composer:tuiNotice.dismiss')}
-        onClick={() => clearNotice(sessionFile)}
+        onClick={onDismiss}
       >
         ×
       </button>

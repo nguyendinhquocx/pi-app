@@ -9,7 +9,9 @@ import {
   readTransientComposerImages,
 } from './composer-transient-draft'
 import { beginSessionNavigation } from '@renderer/lib/session-navigation'
-import { tuiNoticeFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+import { trackingsFor, unknownResendFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+
+type WarningOpts = { action?: { label: string; onClick: () => void }; onDismiss?: () => void }
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn<(method: string, request?: unknown) => Promise<unknown>>(async () => ({})),
@@ -26,6 +28,8 @@ const mocks = vi.hoisted(() => ({
   turnActive: vi.fn(() => false),
   routeSlash: vi.fn(async () => ({ handled: false })),
   cancelForSession: vi.fn(),
+  toastWarning: vi.fn((_message: string, _opts?: WarningOpts) => 'toast-id'),
+  lastWarningOpts: undefined as WarningOpts | undefined,
   setStagedImages: vi.fn(),
   readStagedImages: () => [] as StagedImage[],
 }))
@@ -37,6 +41,14 @@ vi.mock('react-i18next', async (importOriginal) => {
     useTranslation: () => ({ t: (key: string) => key }),
   }
 })
+
+vi.mock('sonner', () => ({
+  toast: {
+    error: vi.fn(),
+    message: vi.fn(),
+    warning: mocks.toastWarning,
+  },
+}))
 
 vi.mock('@renderer/lib/ipc-client', () => ({
   ipcClient: { invoke: (method: string, request?: unknown) => mocks.invoke(method, request) },
@@ -136,7 +148,12 @@ describe('useComposerSend submission arbitration', () => {
     for (const key of ['draft:pending:d:/workspace', 'C:/sessions/current.jsonl', 'C:/sessions/new.jsonl']) {
       clearTransientComposerDraft(key)
     }
-    useTuiSendNoticeStore.setState({ notices: {} })
+    useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
+    mocks.toastWarning.mockClear()
+    mocks.toastWarning.mockImplementation((_message: string, opts?: WarningOpts) => {
+      mocks.lastWarningOpts = opts
+      return 'toast-id'
+    })
     useUIStore.setState({
       currentWorkspace: 'D:/workspace',
       currentSessionId: 'session-1',
@@ -534,9 +551,10 @@ describe('useComposerSend submission arbitration', () => {
 
     expect(serializeRichInput(editor).displayText).toBe('')
     expect(mocks.clearOptimistic).not.toHaveBeenCalled()
-    const notice = tuiNoticeFor('C:/sessions/current.jsonl')
+    const notice = trackingsFor('C:/sessions/current.jsonl')[0]
     expect(notice?.kind).toBe('scheduled')
-    expect(notice?.text).toBe('into the tui')
+    expect(notice?.snapshot.text).toBe('into the tui')
+    expect(notice?.live).toBe(true)
   })
 
   it('restores the draft when the TUI disposition is aborted_before_start (spec §D)', async () => {
@@ -550,7 +568,7 @@ describe('useComposerSend submission arbitration', () => {
 
     expect(serializeRichInput(editor).displayText).toBe('never started')
     expect(mocks.clearOptimistic).toHaveBeenCalled()
-    expect(tuiNoticeFor('C:/sessions/current.jsonl')?.kind).toBe('aborted_before_start')
+    expect(trackingsFor('C:/sessions/current.jsonl')[0]?.kind).toBe('aborted_before_start')
   })
 
   it('records a followUp-queued TUI notice with the original text (spec §D)', async () => {
@@ -563,9 +581,114 @@ describe('useComposerSend submission arbitration', () => {
 
     await act(() => result.current.sendCurrent({ queue: 'followUp' }))
 
-    const notice = tuiNoticeFor('C:/sessions/current.jsonl')
+    const notice = trackingsFor('C:/sessions/current.jsonl')[0]
     expect(notice?.kind).toBe('followUp-queued')
-    expect(notice?.text).toBe('after this turn')
+    expect(notice?.snapshot.text).toBe('after this turn')
     expect(mocks.clearOptimistic).not.toHaveBeenCalled()
+  })
+
+  it('keeps trackings for sequential TUI sends without overwriting snapshots (D-P1a)', async () => {
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method === 'prompt.send') return { tuiOwned: true, disposition: 'scheduled' }
+      if (method === 'prompt.steer') return { tuiOwned: true, disposition: 'steered' }
+      return {}
+    })
+    const editor = createEditor('first into tui')
+    const { result } = renderSender(editor)
+    await act(() => result.current.sendCurrent())
+    // Second send routes to steer (live TUI tracking, D-P2b) — its tracking must coexist
+    // with the first send's snapshot instead of overwriting it.
+    editor.textContent = 'second into tui'
+    await act(() => result.current.sendCurrent())
+
+    const list = trackingsFor('C:/sessions/current.jsonl')
+    expect(list).toHaveLength(2)
+    expect(list.map((t) => t.snapshot.text)).toEqual(['first into tui', 'second into tui'])
+    expect(list.map((t) => t.kind)).toEqual(['scheduled', 'steered'])
+    expect(list.every((t) => t.live)).toBe(true)
+  })
+
+  it('routes Enter to steer while a TUI turn is live but the worker is idle (D-P2b)', async () => {
+    useTuiSendNoticeStore.getState().addTracking('C:/sessions/current.jsonl', {
+      requestId: 'live-1',
+      kind: 'scheduled',
+      snapshot: { text: 'running in tui', segments: [{ type: 'text', text: 'running in tui' }], stagedImages: [] },
+      sentAt: Date.now(),
+      lastAssistantIdAtSend: null,
+      userTextCountAtSend: 0,
+      warned: false,
+      noticeVisible: true,
+      live: true,
+    })
+    mocks.turnActive.mockReturnValue(false)
+    mocks.invoke.mockImplementation(async (method) =>
+      method === 'prompt.steer' ? { tuiOwned: true, disposition: 'steered' } : {},
+    )
+    const editor = createEditor('steer this')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent({ queue: 'steer' }))
+
+    expect(mocks.invoke).toHaveBeenCalledWith('prompt.steer', expect.anything())
+    expect(mocks.invoke).not.toHaveBeenCalledWith('prompt.send', expect.anything())
+  })
+
+  it('gates same-text resend after unknown_state behind explicit confirm (D-P1c)', async () => {
+    let sendCount = 0
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method !== 'prompt.send') return {}
+      sendCount += 1
+      if (sendCount === 1) return { ok: false, code: 'unknown_state', error: 'outcome unknown, not resending' }
+      return { tuiOwned: true, disposition: 'scheduled' }
+    })
+    const editor = createEditor('maybe arrived')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent())
+    expect(sendCount).toBe(1)
+    expect(unknownResendFor('C:/sessions/current.jsonl')?.snapshot.text).toBe('maybe arrived')
+    expect(serializeRichInput(editor).displayText).toBe('maybe arrived')
+
+    // Second send attempt: confirm dialog pending — nothing sent yet.
+    let secondDone: Promise<void> | undefined
+    await act(async () => {
+      secondDone = result.current.sendCurrent()
+    })
+    expect(mocks.toastWarning).toHaveBeenCalled()
+    expect(sendCount).toBe(1)
+    // User confirms via the toast action → the resend proceeds.
+    const opts = mocks.lastWarningOpts as { action: { onClick: () => void } }
+    await act(async () => {
+      opts.action.onClick()
+      await secondDone
+    })
+    expect(sendCount).toBe(2)
+    expect(unknownResendFor('C:/sessions/current.jsonl')).toBeNull()
+  })
+
+  it('cancelling the unknown_state confirm keeps the draft and sends nothing (D-P1c)', async () => {
+    let sendCount = 0
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method !== 'prompt.send') return {}
+      sendCount += 1
+      return { ok: false, code: 'unknown_state', error: 'outcome unknown, not resending' }
+    })
+    const editor = createEditor('maybe arrived')
+    const { result } = renderSender(editor)
+    await act(() => result.current.sendCurrent())
+    expect(sendCount).toBe(1)
+
+    let secondDone: Promise<void> | undefined
+    await act(async () => {
+      secondDone = result.current.sendCurrent()
+    })
+    const opts = mocks.lastWarningOpts as { onDismiss?: () => void }
+    await act(async () => {
+      opts.onDismiss?.()
+      await secondDone
+    })
+    expect(sendCount).toBe(1)
+    expect(serializeRichInput(editor).displayText).toBe('maybe arrived')
+    expect(unknownResendFor('C:/sessions/current.jsonl')).not.toBeNull()
   })
 })

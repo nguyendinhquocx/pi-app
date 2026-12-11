@@ -83,7 +83,9 @@
     "tuiNotSupported": "Not supported while the TUI owns this session",
     "tuiAbortedBeforeStart": "Stopped before starting — the message was not sent",
     "tuiStopSent": "Stop request sent to the TUI — the run may continue until the TUI stops",
-    "tuiDequeueNotSupported": "Cannot pull back the queue — it belongs to the TUI on TUI-owned sessions"
+    "tuiDequeueNotSupported": "Cannot pull back the queue — it belongs to the TUI on TUI-owned sessions",
+    "tuiUnknownConfirm": "The previous message could not be verified as delivered to the TUI — resending may duplicate it. Send again anyway?",
+    "tuiUnknownConfirmAction": "Send anyway"
   },
   "voice": {
     "start": "Start recording",

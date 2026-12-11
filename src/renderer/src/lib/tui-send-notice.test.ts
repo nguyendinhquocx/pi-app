@@ -1,15 +1,20 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
-  countAssistantReplies,
   countUserTextOccurrences,
-  isTuiInFlightKind,
-  scheduledReplyArrived,
+  lastAssistantId,
   shouldWarnFollowUpUnverified,
+  trackingSettled,
   tuiDispositionOf,
   tuiErrorToastKey,
   TUI_FOLLOWUP_WARN_MS,
 } from './tui-send-notice'
-import { tuiNoticeFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+import {
+  hasLiveTracking,
+  trackingsFor,
+  unknownResendFor,
+  useTuiSendNoticeStore,
+  type TuiSendTracking,
+} from '@renderer/stores/tui-send-notice-store'
 
 describe('tuiDispositionOf', () => {
   it('trusts only tuiOwned binds with a known disposition', () => {
@@ -25,50 +30,17 @@ describe('tuiDispositionOf', () => {
   })
 })
 
-describe('countAssistantReplies', () => {
-  it('counts assistant items with text only', () => {
+describe('lastAssistantId', () => {
+  it('returns the most recent assistant item id or null', () => {
+    expect(lastAssistantId([])).toBeNull()
     expect(
-      countAssistantReplies([
-        { type: 'user-message', text: 'hi' },
-        { type: 'assistant-message', text: 'answer' },
-        { type: 'assistant-message', text: '  ' },
-        { type: 'assistant-message' },
-        { type: 'tool-call', text: 'x' },
+      lastAssistantId([
+        { type: 'user-message', id: 'u1' },
+        { type: 'assistant-message', id: 'a1' },
+        { type: 'assistant-message', id: 'a2' },
+        { type: 'tool-call', id: 't1' },
       ]),
-    ).toBe(1)
-  })
-})
-
-describe('followUp 60s unverified warning (spec §D)', () => {
-  const base = {
-    kind: 'followUp-queued' as const,
-    sentAt: 1_000_000,
-    warned: false,
-    assistantCountAtSend: 2,
-    assistantCount: 2,
-    consumed: false,
-  }
-
-  it('warns only after 60s while unconsumed', () => {
-    expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS - 1 })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
-    // The running turn finishing (assistantCount growth) must not mask an unconsumed followUp.
-    expect(shouldWarnFollowUpUnverified({ ...base, assistantCount: 3, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
-    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
-  })
-
-  it('never warns for other dispositions', () => {
-    expect(
-      shouldWarnFollowUpUnverified({ ...base, kind: 'steered', now: 1_000_000 + TUI_FOLLOWUP_WARN_MS }),
-    ).toBe(false)
-  })
-
-  it('scheduled clears only on a new reply', () => {
-    const at = { ...base, kind: 'scheduled' as const, sentAt: 0, now: 0 }
-    expect(scheduledReplyArrived({ ...at, assistantCount: 2 })).toBe(false)
-    expect(scheduledReplyArrived({ ...at, assistantCount: 3 })).toBe(true)
-    expect(scheduledReplyArrived({ ...base, assistantCount: 3, now: 0 })).toBe(false)
+    ).toBe('a2')
   })
 })
 
@@ -85,6 +57,45 @@ describe('countUserTextOccurrences', () => {
   })
 })
 
+describe('trackingSettled (spec §D lifecycle)', () => {
+  const base = { lastAssistantIdAtSend: 'a1', lastAssistantIdNow: 'a1', streaming: false, consumed: false }
+
+  it('scheduled settles only on turn completion, not first streamed text', () => {
+    expect(trackingSettled({ ...base, kind: 'scheduled' })).toBe(false)
+    // First text streamed (new item, still streaming) → not settled: Stop must stay.
+    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: 'a2', streaming: true })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: 'a2', streaming: false })).toBe(true)
+    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: null, streaming: false })).toBe(false)
+  })
+
+  it('steered settles on consumption or turn completion', () => {
+    expect(trackingSettled({ ...base, kind: 'steered', consumed: true })).toBe(true)
+    expect(trackingSettled({ ...base, kind: 'steered', lastAssistantIdNow: 'a2' })).toBe(true)
+    expect(trackingSettled({ ...base, kind: 'steered' })).toBe(false)
+  })
+
+  it('followUp settles only on consumption', () => {
+    expect(trackingSettled({ ...base, kind: 'followUp-queued', lastAssistantIdNow: 'a2' })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'followUp-queued', consumed: true })).toBe(true)
+  })
+
+  it('terminal kinds never auto-settle', () => {
+    expect(trackingSettled({ ...base, kind: 'handled', consumed: true, lastAssistantIdNow: 'a2' })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'aborted_before_start', consumed: true })).toBe(false)
+  })
+})
+
+describe('followUp unverified warning', () => {
+  const base = { kind: 'followUp-queued' as const, sentAt: 1_000_000, warned: false, consumed: false }
+
+  it('warns only after 60s while unconsumed', () => {
+    expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS - 1 })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+  })
+})
+
 describe('tuiErrorToastKey', () => {
   it('maps routed codes to spec §D copy and leaves the rest generic', () => {
     expect(tuiErrorToastKey('busy')).toBe('composer:toast.tuiBusy')
@@ -97,36 +108,59 @@ describe('tuiErrorToastKey', () => {
     expect(tuiErrorToastKey('conflict')).toBeNull()
     expect(tuiErrorToastKey(undefined)).toBeNull()
   })
-
-  it('marks in-flight kinds for Stop reachability', () => {
-    expect(isTuiInFlightKind('scheduled')).toBe(true)
-    expect(isTuiInFlightKind('steered')).toBe(true)
-    expect(isTuiInFlightKind('followUp-queued')).toBe(true)
-    expect(isTuiInFlightKind('handled')).toBe(false)
-    expect(isTuiInFlightKind(undefined)).toBe(false)
-  })
 })
 
-describe('tui send notice store', () => {
+function tracking(partial: Partial<TuiSendTracking>): TuiSendTracking {
+  return {
+    requestId: 'r1',
+    kind: 'scheduled',
+    snapshot: { text: 'later please', segments: [{ type: 'text', text: 'later please' }], stagedImages: [] },
+    sentAt: 42,
+    lastAssistantIdAtSend: 'a1',
+    userTextCountAtSend: 0,
+    warned: false,
+    noticeVisible: true,
+    live: true,
+    ...partial,
+  }
+}
+
+describe('tui send tracking store', () => {
   beforeEach(() => {
-    useTuiSendNoticeStore.setState({ notices: {} })
+    useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
   })
 
-  it('keys notices per session and supports warn/clear transitions', () => {
+  it('keeps multiple sends per session without overwriting snapshots', () => {
     const store = useTuiSendNoticeStore.getState()
-    store.setNotice('/tmp/A.jsonl', {
-      kind: 'followUp-queued',
-      text: 'later please',
-      sentAt: 42,
-      assistantCountAtSend: 1,
-      userTextCountAtSend: 0,
-      warned: false,
-    })
-    expect(tuiNoticeFor('/tmp/A.jsonl')?.text).toBe('later please')
-    expect(tuiNoticeFor('/tmp/other.jsonl')).toBeNull()
-    store.markWarned('/tmp/A.jsonl')
-    expect(tuiNoticeFor('/tmp/A.jsonl')?.warned).toBe(true)
-    store.clearNotice('/tmp/A.jsonl')
-    expect(tuiNoticeFor('/tmp/A.jsonl')).toBeNull()
+    store.addTracking('/tmp/A.jsonl', tracking({ requestId: 'r1' }))
+    store.addTracking('/tmp/A.jsonl', tracking({ requestId: 'r2', snapshot: { text: 'second', segments: [], stagedImages: [] } }))
+    const list = trackingsFor('/tmp/A.jsonl')
+    expect(list.map((t) => t.requestId)).toEqual(['r1', 'r2'])
+    expect(list[0].snapshot.text).toBe('later please')
+    expect(hasLiveTracking('/tmp/A.jsonl')).toBe(true)
+  })
+
+  it('dismiss hides the notice but keeps live tracking (Stop) until settle', () => {
+    const store = useTuiSendNoticeStore.getState()
+    store.addTracking('/tmp/A.jsonl', tracking({ requestId: 'r1' }))
+    store.dismissNotice('/tmp/A.jsonl', 'r1')
+    expect(trackingsFor('/tmp/A.jsonl')).toHaveLength(1)
+    expect(trackingsFor('/tmp/A.jsonl')[0].noticeVisible).toBe(false)
+    expect(hasLiveTracking('/tmp/A.jsonl')).toBe(true)
+    store.settleTracking('/tmp/A.jsonl', 'r1')
+    expect(trackingsFor('/tmp/A.jsonl')).toEqual([])
+    expect(hasLiveTracking('/tmp/A.jsonl')).toBe(false)
+  })
+
+  it('warns and guards unknown resends per session', () => {
+    const store = useTuiSendNoticeStore.getState()
+    store.addTracking('/tmp/A.jsonl', tracking({ requestId: 'r1' }))
+    store.markWarned('/tmp/A.jsonl', 'r1')
+    expect(trackingsFor('/tmp/A.jsonl')[0].warned).toBe(true)
+    store.setUnknownResend('/tmp/A.jsonl', { requestId: 'r1', snapshot: tracking({}).snapshot, at: 7 })
+    expect(unknownResendFor('/tmp/A.jsonl')?.requestId).toBe('r1')
+    expect(unknownResendFor('/tmp/B.jsonl')).toBeNull()
+    store.clearUnknownResend('/tmp/A.jsonl')
+    expect(unknownResendFor('/tmp/A.jsonl')).toBeNull()
   })
 })

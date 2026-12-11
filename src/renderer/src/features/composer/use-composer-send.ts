@@ -14,8 +14,8 @@ import type { useComposerInputHistory } from './use-composer-input-history'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
 import { getSessionNavigationToken, isSessionNavigationCurrent } from '@renderer/lib/session-navigation'
 import { sessionFilesEqual } from '@renderer/lib/session-file-key'
-import { countAssistantReplies, countUserTextOccurrences, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
-import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+import { countUserTextOccurrences, lastAssistantId, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
+import { hasLiveTracking, unknownResendFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import {
   composerDraftContextKey,
   readTransientComposerDraft,
@@ -106,19 +106,35 @@ export function useComposerSend(opts: {
           }
         }
         const draft = store.ephemeralSandboxDraft
-        // Baseline for the TUI-notice timers (spec §D): reply-arrival clear / 60s warning
-        // compare against the assistant-reply count before this send.
-        const assistantCountAtSend = countAssistantReplies(store.timelineItems)
+        // Baselines for TUI settle/warn (spec §D): last assistant item identity + exact
+        // user-text occurrences, both captured BEFORE the editor is cleared / IPC flies.
+        const lastAssistantIdAtSend = lastAssistantId(store.timelineItems)
         const userTextCountAtSend = countUserTextOccurrences(store.timelineItems, displayText.trim())
         const currentWorkspace = store.currentWorkspace
         if (!currentWorkspace && !draft) return
         let sessionFile = store.historySessionFile ?? undefined
+        // Unknown-state resend guard (spec §D): a previous same-text send ended
+        // unknown_state — resending may duplicate inside the TUI, so confirm first.
+        // The editor is still untouched here; cancelling leaves the draft intact.
+        if (sessionFile) {
+          const unknown = unknownResendFor(sessionFile)
+          if (unknown && unknown.snapshot.text === displayText.trim()) {
+            const confirmed = await confirmDuplicateResend(
+              t('composer:toast.tuiUnknownConfirm'),
+              t('composer:toast.tuiUnknownConfirmAction'),
+            )
+            if (!confirmed) return
+            useTuiSendNoticeStore.getState().clearUnknownResend(sessionFile)
+          }
+        }
         const { composerTurnActive } = await import('@renderer/lib/session-worker-sync')
+        // TUI-live sessions have no desktop worker running: honour the chosen queue intent
+        // (Enter → steer) instead of recomputing running from the worker alone (→ busy).
         const running = composerTurnActive({
           historySessionFile: store.historySessionFile,
           workerLiveSnapshot: store.workerLiveSnapshot,
           sessionRuntimeRunning: store.sessionRuntimeRunning,
-        })
+        }) || hasLiveTracking(sessionFile)
         if (displayText.trim()) inputHistory.recordSent(displayText.trim())
         const { hideAllDelayedTooltips } = await import('./delayed-tooltip')
         hideAllDelayedTooltips()
@@ -181,19 +197,23 @@ export function useComposerSend(opts: {
             updateFromEditor()
           }
         }
-        // TUI-owned routed binds (spec §D): record the per-disposition notice. The editor
-        // was already cleared pre-send, so the original text survives only here (steered/
-        // followUp) or via the draft restore (aborted_before_start).
+        // TUI-owned routed binds (spec §D): record per-send tracking with the FULL snapshot
+        // (text + segments + staged images) keyed by requestId — a later send for the same
+        // session must never overwrite an earlier send's snapshot or live tracking.
         const applyTuiBind = async (bind: unknown) => {
+          if (sessionFile) useTuiSendNoticeStore.getState().clearUnknownResend(sessionFile)
           const disposition = tuiDispositionOf(bind)
           if (!disposition || !sessionFile) return
-          useTuiSendNoticeStore.getState().setNotice(sessionFile, {
+          useTuiSendNoticeStore.getState().addTracking(sessionFile, {
+            requestId: ipcRequestId,
             kind: disposition,
-            text: pendMsg,
+            snapshot: { text: pendMsg, segments, stagedImages: stagedSnapshot },
             sentAt: Date.now(),
-            assistantCountAtSend,
+            lastAssistantIdAtSend,
             userTextCountAtSend,
             warned: false,
+            noticeVisible: true,
+            live: disposition === 'scheduled' || disposition === 'steered' || disposition === 'followUp-queued',
           })
           if (disposition === 'aborted_before_start') {
             const { clearOptimisticOutgoing } = await import('@renderer/lib/optimistic-send')
@@ -299,6 +319,16 @@ export function useComposerSend(opts: {
               useUIStore.getState().setRunState({ status: 'idle' })
             }
             restoreDraftAfterFailedSend()
+            // unknown_state: the turn may already be inside the TUI. Persist a guard so
+            // the next same-text send must explicitly confirm the duplicate risk (spec §D)
+            // instead of silently minting a fresh requestId and double-sending.
+            if ((e as { code?: unknown } | null)?.code === 'unknown_state' && sessionFile) {
+              useTuiSendNoticeStore.getState().setUnknownResend(sessionFile, {
+                requestId: ipcRequestId,
+                snapshot: { text: pendMsg, segments, stagedImages: stagedSnapshot },
+                at: Date.now(),
+              })
+            }
           }
           // Coded routed failures (busy/unknown_state/…) get their spec-§D copy; the draft
           // above is already restored, so unknown_state stays a manual, warned resend.
@@ -333,4 +363,25 @@ export function useComposerSend(opts: {
   }, [editorRef, runComposerAbort, text])
 
   return { sendCurrent, handleSend, runComposerAbort, handleAbort }
+}
+
+/**
+ * Persistent duplicate-risk confirmation for an unknown_state resend (spec §D): resolves
+ * true only when the user presses the toast action; dismiss/timeout resolves false and
+ * the draft stays untouched. Sonner action + onDismiss both settle exactly once.
+ */
+function confirmDuplicateResend(message: string, confirmLabel: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (v: boolean) => {
+      if (settled) return
+      settled = true
+      resolve(v)
+    }
+    toast.warning(message, {
+      duration: Infinity,
+      action: { label: confirmLabel, onClick: () => done(true) },
+      onDismiss: () => done(false),
+    })
+  })
 }

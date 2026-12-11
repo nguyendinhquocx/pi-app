@@ -253,6 +253,21 @@ describe('desktop IPC dequeue guard (Q2)', () => {
     expect(mocks.clearPromptQueue).not.toHaveBeenCalled()
   })
 
+  it('fenced BridgeClientError without prefix → handler prefixes code into the message', async () => {
+    // Real BridgeClientError carries the code as a property and a bare message; Electron
+    // drops the property, so the handler must prefix `code:` for the renderer banner.
+    mocks.isTuiOwned.mockResolvedValue(false)
+    mocks.runMutationFenced.mockImplementation(async () => {
+      throw Object.assign(new Error('queue belongs to the TUI'), { code: 'not_supported' })
+    })
+    const handler = mocks.handlers.get('ipc:prompt.dequeueClearQueue')!
+    await expect(handler({ sessionFile: SESSION, currentText: 'draft' })).rejects.toMatchObject({
+      code: 'not_supported',
+      message: 'not_supported: queue belongs to the TUI',
+    })
+    expect(mocks.clearPromptQueue).not.toHaveBeenCalled()
+  })
+
   it('not TUI-owned → legacy dequeue', async () => {
     mocks.isTuiOwned.mockResolvedValue(false)
     const handler = mocks.handlers.get('ipc:prompt.dequeueClearQueue')!

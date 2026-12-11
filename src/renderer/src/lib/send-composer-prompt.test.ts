@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { trackingsFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
 const invoke = vi.fn()
 const afterPromptSent = vi.fn()
@@ -28,6 +29,7 @@ vi.mock('@renderer/stores/ui-store', () => ({
 describe('sendComposerPrompt', () => {
   beforeEach(() => {
     invoke.mockReset()
+    useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
     afterPromptSent.mockReset()
     materializePendingNewSession.mockReset()
     invoke.mockResolvedValue({ ok: true })
@@ -104,5 +106,23 @@ describe('sendComposerPrompt', () => {
     expect(invoke).toHaveBeenCalledWith('prompt.send', expect.objectContaining({
       sessionFile: '/tmp/new.jsonl', text: 'first prompt',
     }))
+  })
+
+  it('records tracking under the target session when the view switches mid-IPC (D-P1b)', async () => {
+    let resolveInvoke!: (v: unknown) => void
+    invoke.mockImplementation(() => new Promise((r) => { resolveInvoke = r }))
+    const { sendComposerPrompt } = await import('./send-composer-prompt')
+    const pending = sendComposerPrompt('hello from A')
+    // User switches to session B while the IPC is still in flight.
+    storeState = { ...storeState, currentSessionId: 'b', historySessionFile: '/tmp/b.jsonl' }
+    resolveInvoke({ tuiOwned: true, disposition: 'scheduled' })
+    await expect(pending).resolves.toBe(true)
+
+    // Tracking belongs to A (the send target), never to the newly viewed B...
+    expect(trackingsFor('/tmp/a.jsonl')).toHaveLength(1)
+    expect(trackingsFor('/tmp/a.jsonl')[0].kind).toBe('scheduled')
+    expect(trackingsFor('/tmp/b.jsonl')).toEqual([])
+    // ...and the bind's display sync must not stomp B.
+    expect(afterPromptSent).not.toHaveBeenCalled()
   })
 })

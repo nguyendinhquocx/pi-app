@@ -45,8 +45,7 @@ import { ComposerSlashPopover } from './composer-slash-popover'
 import { useComposerSend } from './use-composer-send'
 import { ComposerCompactionBanner } from './composer-compaction-banner'
 import { ComposerRetryBanner, useViewRetryInfo } from './composer-retry-banner'
-import { ComposerTuiNotice, useViewTuiNotice } from './composer-tui-notice'
-import { isTuiInFlightKind } from '@renderer/lib/tui-send-notice'
+import { ComposerTuiNotice, useHasLiveViewTracking } from './composer-tui-notice'
 import { useComposerAttachments } from './use-composer-attachments'
 import { useComposerKeyDown } from './use-composer-keydown'
 import { useComposerFileSearch } from './use-composer-file-search'
@@ -128,10 +127,11 @@ export function Composer() {
   const retrying = useViewRetryInfo() != null
   const sessionChrome = useSessionChrome({ extensionDialogOpen, retrying })
   const isRunning = sessionChrome.canStop || sessionChrome.showSpinner
-  // A turn sent into the TUI from here is in flight even though no desktop worker runs it:
+  // A turn sent into the TUI from here is live even though no desktop worker runs it:
   // keep Stop reachable so the abort can take the bridge lane (honest tuiAbortAccepted copy).
-  const tuiNotice = useViewTuiNotice()
-  const showComposerStop = sessionChrome.canStop || isTuiInFlightKind(tuiNotice?.kind)
+  // Tracking is independent of notice visibility — dismissing a notice must not hide Stop.
+  const hasLiveTuiTracking = useHasLiveViewTracking()
+  const showComposerStop = sessionChrome.canStop || hasLiveTuiTracking
   const model = useUIStore((s) => s.runState.model)
   const thinkingLevel = useUIStore((s) => s.runState.thinkingLevel)
   const modelPickerOpen = useUIStore((s) => s.modelPickerOpen)

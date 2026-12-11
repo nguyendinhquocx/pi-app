@@ -83,7 +83,9 @@
     "tuiNotSupported": "Thao tác không được hỗ trợ khi TUI đang sở hữu phiên này",
     "tuiAbortedBeforeStart": "Đã dừng trước khi bắt đầu — tin chưa được gửi",
     "tuiStopSent": "Đã gửi yêu cầu dừng tới TUI — lượt chạy có thể vẫn tiếp tục cho tới khi TUI dừng",
-    "tuiDequeueNotSupported": "Không lấy lại được hàng đợi — hàng đợi thuộc về TUI khi phiên do TUI sở hữu"
+    "tuiDequeueNotSupported": "Không lấy lại được hàng đợi — hàng đợi thuộc về TUI khi phiên do TUI sở hữu",
+    "tuiUnknownConfirm": "Tin trước chưa xác minh được đã tới TUI — gửi lại có thể bị trùng. Vẫn gửi?",
+    "tuiUnknownConfirmAction": "Vẫn gửi lại"
   },
   "voice": {
     "start": "Bắt đầu ghi âm",

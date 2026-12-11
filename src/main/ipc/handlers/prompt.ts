@@ -280,7 +280,10 @@ export function registerPromptHandlers(): void {
             return await router.runMutationFenced(sessionFile, legacy)
           } catch (e) {
             if ((e as { code?: unknown })?.code === 'not_supported') {
-              throw Object.assign(new Error(e instanceof Error ? e.message : 'not_supported: session is owned by the Li TUI; dequeue is not supported'), { code: 'not_supported' })
+              // Electron drops custom Error.code across IPC, so the renderer keys on the
+              // message prefix — the forwarded bridge message alone carries no code.
+              const detail = e instanceof Error ? e.message : 'session is owned by the Li TUI; dequeue is not supported'
+              throw Object.assign(new Error(`not_supported: ${detail}`), { code: 'not_supported' })
             }
             throw e
           }

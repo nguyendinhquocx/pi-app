@@ -83,7 +83,9 @@
     "tuiNotSupported": "TUI 拥有此会话时不支持该操作",
     "tuiAbortedBeforeStart": "开始前已停止 — 消息未发送",
     "tuiStopSent": "已向 TUI 发送停止请求 — 在 TUI 停止前该轮次可能仍在运行",
-    "tuiDequeueNotSupported": "无法取回队列 — TUI 拥有的会话中队列属于 TUI"
+    "tuiDequeueNotSupported": "无法取回队列 — TUI 拥有的会话中队列属于 TUI",
+    "tuiUnknownConfirm": "上一条消息无法确认是否已到达 TUI — 重新发送可能重复。仍然发送?",
+    "tuiUnknownConfirmAction": "仍然发送"
   },
   "voice": {
     "start": "开始录音",

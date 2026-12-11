@@ -37,8 +37,6 @@ export interface TuiNoticeTimingInput {
   kind: TuiDisposition
   sentAt: number
   warned: boolean
-  assistantCount: number
-  assistantCountAtSend: number
   /** The queued text has been consumed (appears as a new user item) — proven delivery. */
   consumed: boolean
   now: number
@@ -58,9 +56,51 @@ export function shouldWarnFollowUpUnverified(input: TuiNoticeTimingInput): boole
   )
 }
 
-/** `scheduled` clears when the assistant reply lands in the timeline (spec §D). */
-export function scheduledReplyArrived(input: TuiNoticeTimingInput): boolean {
-  return input.kind === 'scheduled' && input.assistantCount > input.assistantCountAtSend
+/** Id of the most recent assistant item (identity anchor; counts break under pagination). */
+export function lastAssistantId(items: readonly { type?: unknown; id?: unknown }[]): string | null {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]
+    if (item?.type === 'assistant-message' && typeof item.id === 'string' && item.id) return item.id
+  }
+  return null
+}
+
+export interface TuiSettleInput {
+  kind: TuiDisposition
+  lastAssistantIdNow: string | null
+  lastAssistantIdAtSend: string | null
+  streaming: boolean
+  consumed: boolean
+}
+
+/**
+ * `scheduled` settles only when its turn COMPLETES: a new assistant item (identity change)
+ * that is no longer streaming. First streamed text alone never settles (Stop must stay).
+ */
+export function scheduledTurnSettled(input: TuiSettleInput): boolean {
+  return (
+    input.kind === 'scheduled' &&
+    !input.streaming &&
+    input.lastAssistantIdNow != null &&
+    input.lastAssistantIdNow !== input.lastAssistantIdAtSend
+  )
+}
+
+/**
+ * Live-tracking settle per disposition: scheduled on turn completion; steered on
+ * consumption or turn completion; followUp on consumption. Terminal kinds never auto-settle.
+ */
+export function trackingSettled(input: TuiSettleInput): boolean {
+  switch (input.kind) {
+    case 'scheduled':
+      return scheduledTurnSettled(input)
+    case 'steered':
+      return input.consumed || scheduledTurnSettled({ ...input, kind: 'scheduled' })
+    case 'followUp-queued':
+      return input.consumed
+    default:
+      return false
+  }
 }
 
 /** Count timeline user items whose trimmed text exactly matches `text` (consumption proof). */
@@ -77,14 +117,6 @@ export function countUserTextOccurrences(
   return n
 }
 
-/** Count assistant replies currently visible (streaming partials still count as one item). */
-export function countAssistantReplies(items: readonly { type?: unknown; text?: unknown }[]): number {
-  let n = 0
-  for (const item of items) {
-    if (item?.type === 'assistant-message' && typeof item.text === 'string' && item.text.trim()) n += 1
-  }
-  return n
-}
 
 /**
  * i18n key for the send-failure toast per routed error code, or null for the generic
@@ -111,7 +143,3 @@ export function tuiErrorToastKey(code: unknown): string | null {
   }
 }
 
-/** Dispositions whose turn is in flight inside the TUI (Stop may target the bridge lane). */
-export function isTuiInFlightKind(kind: string | undefined): boolean {
-  return kind === 'scheduled' || kind === 'steered' || kind === 'followUp-queued'
-}
