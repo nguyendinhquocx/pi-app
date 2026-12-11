@@ -14,6 +14,8 @@ import type { useComposerInputHistory } from './use-composer-input-history'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
 import { getSessionNavigationToken, isSessionNavigationCurrent } from '@renderer/lib/session-navigation'
 import { sessionFilesEqual } from '@renderer/lib/session-file-key'
+import { countAssistantReplies, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
+import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import {
   composerDraftContextKey,
   readTransientComposerDraft,
@@ -104,6 +106,9 @@ export function useComposerSend(opts: {
           }
         }
         const draft = store.ephemeralSandboxDraft
+        // Baseline for the TUI-notice timers (spec §D): reply-arrival clear / 60s warning
+        // compare against the assistant-reply count before this send.
+        const assistantCountAtSend = countAssistantReplies(store.timelineItems)
         const currentWorkspace = store.currentWorkspace
         if (!currentWorkspace && !draft) return
         let sessionFile = store.historySessionFile ?? undefined
@@ -139,9 +144,67 @@ export function useComposerSend(opts: {
           requestId: ipcRequestId,
         })
         let promptAccepted = false
+        // Roll the pre-send editor snapshot back (original segments + anything typed
+        // meanwhile + staged images). Shared by the failure catch and the
+        // aborted_before_start disposition, where the turn never entered the transcript.
+        const restoreDraftAfterFailedSend = () => {
+          const ownsEditor = editorRef.current === el &&
+            draftKey === composerDraftContextKey(useUIStore.getState())
+          const currentDraft = ownsEditor
+            ? serializeRichInput(el).segments
+            : readTransientComposerDraft(draftKey) ?? []
+          const restored = [...segments]
+          if (currentDraft.length) restored.push({ type: 'text', text: '\n' }, ...currentDraft)
+          rememberTransientComposerDraft(draftKey, restored)
+          if (stagedSnapshot.length > 0) {
+            if (ownsEditor) {
+              setStagedImages((prev) => {
+                const merged = [
+                  ...stagedSnapshot,
+                  ...prev.filter((item) => !stagedSnapshot.some((s) => s.path === item.path)),
+                ]
+                rememberTransientComposerImages(draftKey, merged)
+                return merged
+              })
+            } else {
+              const existing = readTransientComposerImages(draftKey) ?? []
+              const merged = [
+                ...stagedSnapshot,
+                ...existing.filter((item) => !stagedSnapshot.some((s) => s.path === item.path)),
+              ]
+              rememberTransientComposerImages(draftKey, merged)
+            }
+          }
+          if (ownsEditor) {
+            renderRichFromSegments(el, restored)
+            updateFromEditor()
+          }
+        }
+        // TUI-owned routed binds (spec §D): record the per-disposition notice. The editor
+        // was already cleared pre-send, so the original text survives only here (steered/
+        // followUp) or via the draft restore (aborted_before_start).
+        const applyTuiBind = async (bind: unknown) => {
+          const disposition = tuiDispositionOf(bind)
+          if (!disposition || !sessionFile) return
+          useTuiSendNoticeStore.getState().setNotice(sessionFile, {
+            kind: disposition,
+            text: pendMsg,
+            sentAt: Date.now(),
+            assistantCountAtSend,
+            warned: false,
+          })
+          if (disposition === 'aborted_before_start') {
+            const { clearOptimisticOutgoing } = await import('@renderer/lib/optimistic-send')
+            if (clearOptimisticOutgoing(optimisticToken)) {
+              useUIStore.getState().setRunState({ status: 'idle' })
+            }
+            restoreDraftAfterFailedSend()
+          }
+        }
         const sendPrompt = async () => {
           const bind = throwIfIpcError(await ipcClient.invoke('prompt.send', promptPayload()))
           promptAccepted = true
+          await applyTuiBind(bind)
           return bind
         }
         const pendMsg = trimmed
@@ -211,10 +274,12 @@ export function useComposerSend(opts: {
             if (queue === 'steer') {
               const bind = throwIfIpcError(await ipcClient.invoke('prompt.steer', promptPayload()))
               promptAccepted = true
+              await applyTuiBind(bind)
               await updateSentView(bind)
             } else {
               const bind = throwIfIpcError(await ipcClient.invoke('prompt.followUp', promptPayload()))
               promptAccepted = true
+              await applyTuiBind(bind)
               await updateSentView(bind)
             }
             return
@@ -231,39 +296,12 @@ export function useComposerSend(opts: {
             if (clearOptimisticOutgoing(optimisticToken)) {
               useUIStore.getState().setRunState({ status: 'idle' })
             }
-            const ownsEditor = editorRef.current === el &&
-              draftKey === composerDraftContextKey(useUIStore.getState())
-            const currentDraft = ownsEditor
-              ? serializeRichInput(el).segments
-              : readTransientComposerDraft(draftKey) ?? []
-            const restored = [...segments]
-            if (currentDraft.length) restored.push({ type: 'text', text: '\n' }, ...currentDraft)
-            rememberTransientComposerDraft(draftKey, restored)
-            if (stagedSnapshot.length > 0) {
-              if (ownsEditor) {
-                setStagedImages((prev) => {
-                  const merged = [
-                    ...stagedSnapshot,
-                    ...prev.filter((item) => !stagedSnapshot.some((s) => s.path === item.path)),
-                  ]
-                  rememberTransientComposerImages(draftKey, merged)
-                  return merged
-                })
-              } else {
-                const existing = readTransientComposerImages(draftKey) ?? []
-                const merged = [
-                  ...stagedSnapshot,
-                  ...existing.filter((item) => !stagedSnapshot.some((s) => s.path === item.path)),
-                ]
-                rememberTransientComposerImages(draftKey, merged)
-              }
-            }
-            if (ownsEditor) {
-              renderRichFromSegments(el, restored)
-              updateFromEditor()
-            }
+            restoreDraftAfterFailedSend()
           }
-          toast.error(t('composer:toast.sendFailed'))
+          // Coded routed failures (busy/unknown_state/…) get their spec-§D copy; the draft
+          // above is already restored, so unknown_state stays a manual, warned resend.
+          const toastKey = tuiErrorToastKey((e as { code?: unknown } | null)?.code)
+          toast.error(toastKey ? t(toastKey) : t('composer:toast.sendFailed'))
         }
       } finally {
         sendingRef.current = false

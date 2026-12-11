@@ -9,6 +9,9 @@ export type PromptBindResult = {
   model?: string
   thinkingLevel?: string
   modelFallbackMessage?: string
+  /** TUI-inject routed reply (SPEC-2026-12-07 T4): present only on the bridge lane. */
+  tuiOwned?: boolean
+  disposition?: string
 } | null | undefined
 
 /** prompt.send 返回后：同步 Worker 真实模型、解除 pendingBind，不重载历史 */

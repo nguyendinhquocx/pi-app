@@ -1,5 +1,6 @@
 import { toast } from 'sonner'
 import { ipcClient } from '@renderer/lib/ipc-client'
+import i18n from '@renderer/lib/i18n'
 import { markAbortQueueIgnore, markAbortUiHold } from '@renderer/lib/abort-ui-hold'
 import { markSessionTurnEnded } from '@renderer/stores/session-scope'
 import { markStreamingAssistantIncomplete } from '@renderer/lib/mark-streaming-incomplete'
@@ -71,7 +72,14 @@ export async function restoreQueuedToComposer(options?: {
     return n
   } catch (e) {
     console.error('dequeueClearQueue failed', e)
-    toast.error('拉回队列失败')
+    // Main refuses dequeue on TUI-owned sessions with a coded `not_supported` error; the
+    // code is dropped across IPC, so match the message prefix the handler throws with.
+    // The queue belongs to the TUI — surface that plainly instead of a generic failure.
+    if (e instanceof Error && e.message.includes('not_supported')) {
+      toast.error(i18n.t('composer:toast.tuiDequeueNotSupported'))
+    } else {
+      toast.error('拉回队列失败')
+    }
     return 0
   }
 }

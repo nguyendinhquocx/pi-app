@@ -9,6 +9,7 @@ import {
   readTransientComposerImages,
 } from './composer-transient-draft'
 import { beginSessionNavigation } from '@renderer/lib/session-navigation'
+import { tuiNoticeFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn<(method: string, request?: unknown) => Promise<unknown>>(async () => ({})),
@@ -135,6 +136,7 @@ describe('useComposerSend submission arbitration', () => {
     for (const key of ['draft:pending:d:/workspace', 'C:/sessions/current.jsonl', 'C:/sessions/new.jsonl']) {
       clearTransientComposerDraft(key)
     }
+    useTuiSendNoticeStore.setState({ notices: {} })
     useUIStore.setState({
       currentWorkspace: 'D:/workspace',
       currentSessionId: 'session-1',
@@ -519,5 +521,51 @@ describe('useComposerSend submission arbitration', () => {
 
     expect(mocks.clearOptimistic).not.toHaveBeenCalled()
     expect(serializeRichInput(editor).displayText).toBe('')
+  })
+
+  it('records a scheduled TUI notice and keeps the editor cleared (spec §D)', async () => {
+    mocks.invoke.mockImplementation(async (method) =>
+      method === 'prompt.send' ? { tuiOwned: true, disposition: 'scheduled' } : {},
+    )
+    const editor = createEditor('into the tui')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent())
+
+    expect(serializeRichInput(editor).displayText).toBe('')
+    expect(mocks.clearOptimistic).not.toHaveBeenCalled()
+    const notice = tuiNoticeFor('C:/sessions/current.jsonl')
+    expect(notice?.kind).toBe('scheduled')
+    expect(notice?.text).toBe('into the tui')
+  })
+
+  it('restores the draft when the TUI disposition is aborted_before_start (spec §D)', async () => {
+    mocks.invoke.mockImplementation(async (method) =>
+      method === 'prompt.send' ? { tuiOwned: true, disposition: 'aborted_before_start' } : {},
+    )
+    const editor = createEditor('never started')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent())
+
+    expect(serializeRichInput(editor).displayText).toBe('never started')
+    expect(mocks.clearOptimistic).toHaveBeenCalled()
+    expect(tuiNoticeFor('C:/sessions/current.jsonl')?.kind).toBe('aborted_before_start')
+  })
+
+  it('records a followUp-queued TUI notice with the original text (spec §D)', async () => {
+    mocks.turnActive.mockReturnValue(true)
+    mocks.invoke.mockImplementation(async (method) =>
+      method === 'prompt.followUp' ? { tuiOwned: true, disposition: 'followUp-queued' } : {},
+    )
+    const editor = createEditor('after this turn')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent({ queue: 'followUp' }))
+
+    const notice = tuiNoticeFor('C:/sessions/current.jsonl')
+    expect(notice?.kind).toBe('followUp-queued')
+    expect(notice?.text).toBe('after this turn')
+    expect(mocks.clearOptimistic).not.toHaveBeenCalled()
   })
 })

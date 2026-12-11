@@ -1,0 +1,83 @@
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { normalizeSessionFileKey } from '@renderer/lib/session-file-key'
+import { countAssistantReplies, scheduledReplyArrived, shouldWarnFollowUpUnverified } from '@renderer/lib/tui-send-notice'
+import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
+import { useUIStore } from '@renderer/stores/ui-store'
+
+/** Notice of the session being viewed, if the last send went into the TUI (spec §D). */
+export function useViewTuiNotice() {
+  return useTuiSendNoticeStore((s) => {
+    const file = useUIStore.getState().historySessionFile
+    if (!file) return null
+    return s.notices[normalizeSessionFileKey(file) || file] ?? null
+  })
+}
+
+/**
+ * Persistent per-disposition notice above the input (spec §D): scheduled clears when the
+ * assistant reply lands, followUp-queued escalates to an unverified warning after 60s
+ * without a new reply, everything else stays until dismissed. No icon chrome — text only.
+ */
+export function ComposerTuiNotice() {
+  const { t } = useTranslation()
+  const notice = useViewTuiNotice()
+  const clearNotice = useTuiSendNoticeStore((s) => s.clearNotice)
+  const markWarned = useTuiSendNoticeStore((s) => s.markWarned)
+  const sessionFile = useUIStore((s) => s.historySessionFile)
+  const assistantCount = useUIStore((s) => countAssistantReplies(s.timelineItems))
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!notice || notice.kind !== 'followUp-queued' || notice.warned) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 500)
+    return () => window.clearInterval(timer)
+  }, [notice])
+
+  // State transitions live in an effect, never during render (scheduled reply-arrival
+  // clear + followUp 60s unverified escalation, spec §D).
+  useEffect(() => {
+    if (!notice || !sessionFile) return
+    const timing = {
+      kind: notice.kind,
+      sentAt: notice.sentAt,
+      warned: notice.warned,
+      assistantCount,
+      assistantCountAtSend: notice.assistantCountAtSend,
+      now: Date.now(),
+    }
+    if (scheduledReplyArrived(timing)) clearNotice(sessionFile)
+    else if (shouldWarnFollowUpUnverified(timing)) markWarned(sessionFile)
+  }, [notice, sessionFile, assistantCount, now, clearNotice, markWarned])
+
+  if (!notice || !sessionFile) return null
+
+  const warned = notice.warned
+  const showText = (notice.kind === 'steered' || notice.kind === 'followUp-queued') && notice.text.trim()
+  const label = warned && notice.kind === 'followUp-queued'
+    ? t('composer:tuiNotice.followUpUnverified')
+    : t(`composer:tuiNotice.${notice.kind}`)
+
+  return (
+    <div
+      className="mb-1.5 flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-2.5 py-1.5 text-[11px] leading-snug text-foreground/80"
+      role="status"
+      aria-live="polite"
+      data-composer-tui-notice=""
+    >
+      <span className="min-w-0 flex-1">
+        {label}
+        {showText && <span className="opacity-80"> — “{notice.text.trim()}”</span>}
+      </span>
+      <button
+        type="button"
+        className="shrink-0 opacity-70 hover:opacity-100"
+        aria-label={t('composer:tuiNotice.dismiss')}
+        onClick={() => clearNotice(sessionFile)}
+      >
+        ×
+      </button>
+    </div>
+  )
+}

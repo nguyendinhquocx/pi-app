@@ -9,7 +9,11 @@
     "inProgressCount": "{{count}} đang thực hiện",
     "pendingCount": "{{count}} đang chờ",
     "complete": "Đã hoàn tất tất cả",
-    "priority": { "high": "Cao", "medium": "Trung bình", "low": "Thấp" },
+    "priority": {
+      "high": "Cao",
+      "medium": "Trung bình",
+      "low": "Thấp"
+    },
     "current": "Hiện tại: {{text}}",
     "next": "Tiếp theo: {{text}}"
   },
@@ -30,7 +34,12 @@
   "fileSearchEmpty": "Không có tệp hoặc thư mục phù hợp",
   "fileSearchConfirm": "Chọn tệp / mở thư mục",
   "offlineCommands": "Danh sách lệnh ngoại tuyến",
-  "category": { "builtin": "Tích hợp sẵn", "prompt": "Prompt", "skill": "Skill", "extension": "Tiện ích mở rộng" },
+  "category": {
+    "builtin": "Tích hợp sẵn",
+    "prompt": "Prompt",
+    "skill": "Skill",
+    "extension": "Tiện ích mở rộng"
+  },
   "commands": {
     "model": "Chuyển hoặc xem mô hình hiện tại",
     "thinking": "Đổi mức suy nghĩ",
@@ -66,7 +75,15 @@
     "cloneCancelled": "Đã hủy Clone",
     "cloneFailed": "Clone không thành công",
     "cloned": "Đã Clone sang phiên mới",
-    "nothingToClone": "Chưa có nội dung để Clone"
+    "nothingToClone": "Chưa có nội dung để Clone",
+    "tuiBusy": "TUI đang bận — hãy dùng Steer hoặc Follow-up thay vì gửi thường",
+    "tuiUnknownState": "Không xác minh được tin đã tới TUI hay chưa — kiểm tra timeline trước khi gửi lại để tránh trùng",
+    "tuiSlashNotSupported": "Lệnh / không chạy qua phiên do TUI sở hữu",
+    "tuiStaleOwner": "Trạng thái sở hữu của TUI vừa thay đổi — thử lại",
+    "tuiNotSupported": "Thao tác không được hỗ trợ khi TUI đang sở hữu phiên này",
+    "tuiAbortedBeforeStart": "Đã dừng trước khi bắt đầu — tin chưa được gửi",
+    "tuiStopSent": "Đã gửi yêu cầu dừng tới TUI — lượt chạy có thể vẫn tiếp tục cho tới khi TUI dừng",
+    "tuiDequeueNotSupported": "Không lấy lại được hàng đợi — hàng đợi thuộc về TUI khi phiên do TUI sở hữu"
   },
   "voice": {
     "start": "Bắt đầu ghi âm",
@@ -198,16 +215,35 @@
     "note": "Áp dụng từ tin nhắn tiếp theo; tắt sẽ gỡ ngay. Cuộc trò chuyện mới bắt đầu với tất cả công cụ đều tắt.",
     "noteRunning": "Không ảnh hưởng lượt hiện tại; thay đổi áp dụng từ tin nhắn tiếp theo.",
     "items": {
-      "pi-ui": { "name": "Hình ảnh pi-ui", "desc": "Trả lời bằng biểu đồ, thẻ KPI, bảng và các khối khác", "short": "Hình ảnh" },
-      "browser": { "name": "Điều khiển trình duyệt", "desc": "Đọc và thao tác trên trang trong trình duyệt tích hợp", "short": "Trình duyệt" },
-      "chrome": { "name": "Chrome của tôi", "desc": "Thao tác trên các trang trong Chrome riêng của bạn (dùng phiên đăng nhập hiện có), ở cửa sổ riêng", "short": "Chrome" }
+      "pi-ui": {
+        "name": "Hình ảnh pi-ui",
+        "desc": "Trả lời bằng biểu đồ, thẻ KPI, bảng và các khối khác",
+        "short": "Hình ảnh"
+      },
+      "browser": {
+        "name": "Điều khiển trình duyệt",
+        "desc": "Đọc và thao tác trên trang trong trình duyệt tích hợp",
+        "short": "Trình duyệt"
+      },
+      "chrome": {
+        "name": "Chrome của tôi",
+        "desc": "Thao tác trên các trang trong Chrome riêng của bạn (dùng phiên đăng nhập hiện có), ở cửa sổ riêng",
+        "short": "Chrome"
+      }
     },
     "reasons": {
       "browser-panel-off": "Trước tiên hãy bật bảng Trình duyệt trong Cài đặt → Bảng bên phải",
       "chrome-off": "Trước tiên hãy bật Chrome của tôi trong Cài đặt → Trình duyệt và ghép nối tiện ích mở rộng"
     },
     "enabledTitle": "Đang bật: {{names}}",
-    "cacheWarming": { "group": "Tất cả cuộc trò chuyện", "name": "Giữ bộ nhớ đệm hoạt động", "desc": "Chỉ áp dụng cho mô hình có thời hạn bộ nhớ đệm", "off": "Tắt", "streaming": "Đang chạy", "idle": "Cả khi nghỉ" },
+    "cacheWarming": {
+      "group": "Tất cả cuộc trò chuyện",
+      "name": "Giữ bộ nhớ đệm hoạt động",
+      "desc": "Chỉ áp dụng cho mô hình có thời hạn bộ nhớ đệm",
+      "off": "Tắt",
+      "streaming": "Đang chạy",
+      "idle": "Cả khi nghỉ"
+    },
     "browserMode": {
       "label": "Trình duyệt",
       "off": "Tắt",
@@ -221,5 +257,14 @@
     }
   },
   "thinkingShort": "Suy nghĩ {{level}}",
-  "thinkingPrefix": "Suy nghĩ"
+  "thinkingPrefix": "Suy nghĩ",
+  "tuiNotice": {
+    "scheduled": "Đã gửi vào TUI, đang xử lý",
+    "steered": "Đã chen vào lượt đang chạy trong TUI",
+    "followUp-queued": "Đã xếp hàng sau lượt hiện tại trong TUI",
+    "handled": "Extension đã xử lý tin nhắn (không vào hội thoại)",
+    "aborted_before_start": "Đã dừng trước khi bắt đầu — nội dung được giữ lại để gửi lại",
+    "followUpUnverified": "Chưa xác minh được — tin xếp hàng có thể chưa chạy, kiểm tra timeline trước khi gửi lại",
+    "dismiss": "Đóng thông báo"
+  }
 }

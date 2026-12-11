@@ -1,4 +1,8 @@
+import { toast } from 'sonner'
 import { ipcClient } from '@renderer/lib/ipc-client'
+import i18n from '@renderer/lib/i18n'
+import { isTuiInFlightKind } from '@renderer/lib/tui-send-notice'
+import { tuiNoticeFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import { applyComposerAbortUi } from '@renderer/lib/composer-queue-restore'
 import { abortUiHoldRemainingMs, isAbortUiHoldActive } from '@renderer/lib/abort-ui-hold'
 import { applyLiveSnapshotToView, composerTurnActive, fetchWorkerLiveSnapshot } from '@renderer/lib/session-worker-sync'
@@ -25,7 +29,12 @@ export async function abortAgentTurn(opts?: {
   const sessionFile = store.historySessionFile
   if (!sessionFile) return
   if (isComposerAbortCooldown(sessionFile)) return
+  // A turn sent into the TUI from this composer has no desktop worker running it, so the
+  // worker-activity gate alone would make Stop unreachable on TUI-owned sessions. The
+  // in-flight TUI notice (set from the routed bind) is the renderer-local proof instead.
+  const tuiInFlight = isTuiInFlightKind(tuiNoticeFor(sessionFile)?.kind)
   if (
+    !tuiInFlight &&
     !composerTurnActive({
       historySessionFile: sessionFile,
       workerLiveSnapshot: store.workerLiveSnapshot,
@@ -46,6 +55,12 @@ export async function abortAgentTurn(opts?: {
       sessionId: '',
       sessionFile: sessionFile ?? undefined,
     })
+    // Bridge lane accepted the stop signal (spec §D): say exactly that — never claim the
+    // TUI run stopped. The notice has served its purpose either way once Stop is pressed.
+    if (result && (result as { tuiAbortAccepted?: boolean }).tuiAbortAccepted) {
+      toast.message(i18n.t('composer:toast.tuiStopSent'))
+      useTuiSendNoticeStore.getState().clearNotice(sessionFile)
+    }
     if (result && (result as { ignored?: boolean }).ignored) {
       console.warn('[composer-abort] prompt.abort ignored by main', result)
       // Force local idle again — user clicked Stop; never leave chrome stuck running.

@@ -45,6 +45,8 @@ import { ComposerSlashPopover } from './composer-slash-popover'
 import { useComposerSend } from './use-composer-send'
 import { ComposerCompactionBanner } from './composer-compaction-banner'
 import { ComposerRetryBanner, useViewRetryInfo } from './composer-retry-banner'
+import { ComposerTuiNotice, useViewTuiNotice } from './composer-tui-notice'
+import { isTuiInFlightKind } from '@renderer/lib/tui-send-notice'
 import { useComposerAttachments } from './use-composer-attachments'
 import { useComposerKeyDown } from './use-composer-keydown'
 import { useComposerFileSearch } from './use-composer-file-search'
@@ -126,7 +128,10 @@ export function Composer() {
   const retrying = useViewRetryInfo() != null
   const sessionChrome = useSessionChrome({ extensionDialogOpen, retrying })
   const isRunning = sessionChrome.canStop || sessionChrome.showSpinner
-  const showComposerStop = sessionChrome.canStop
+  // A turn sent into the TUI from here is in flight even though no desktop worker runs it:
+  // keep Stop reachable so the abort can take the bridge lane (honest tuiAbortAccepted copy).
+  const tuiNotice = useViewTuiNotice()
+  const showComposerStop = sessionChrome.canStop || isTuiInFlightKind(tuiNotice?.kind)
   const model = useUIStore((s) => s.runState.model)
   const thinkingLevel = useUIStore((s) => s.runState.thinkingLevel)
   const modelPickerOpen = useUIStore((s) => s.modelPickerOpen)
@@ -443,6 +448,7 @@ export function Composer() {
       />
       <ComposerCompactionBanner />
       <ComposerRetryBanner />
+      <ComposerTuiNotice />
       <ComposerPendingQueue />
       {sessionPreview && (
         <div className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200/90">

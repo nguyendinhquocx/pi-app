@@ -2,6 +2,8 @@ import { ipcClient } from '@renderer/lib/ipc-client'
 import { throwIfIpcError } from '@renderer/lib/ipc-result'
 import { useUIStore } from '@renderer/stores/ui-store'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
+import { countAssistantReplies, tuiDispositionOf } from '@renderer/lib/tui-send-notice'
+import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
 export async function sendComposerPrompt(text: string): Promise<boolean> {
   const trimmed = text.trim()
@@ -25,5 +27,22 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
   }))
   const { afterPromptSent } = await import('@renderer/lib/after-prompt-sent')
   await afterPromptSent(bind)
+  // Editor-less send (review panel): a routed TUI reply still records the §D notice so
+  // the composer banner explains where the text went; aborted_before_start never entered
+  // the transcript, so report failure and let the panel keep its text visible.
+  const disposition = tuiDispositionOf(bind)
+  if (disposition) {
+    const file = useUIStore.getState().historySessionFile ?? sessionFile
+    if (file) {
+      useTuiSendNoticeStore.getState().setNotice(file, {
+        kind: disposition,
+        text: trimmed,
+        sentAt: Date.now(),
+        assistantCountAtSend: countAssistantReplies(useUIStore.getState().timelineItems ?? []),
+        warned: false,
+      })
+    }
+    if (disposition === 'aborted_before_start') return false
+  }
   return true
 }

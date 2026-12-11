@@ -75,7 +75,15 @@
     "cloneCancelled": "已取消 Clone",
     "cloneFailed": "Clone 失败",
     "cloned": "已 Clone 到新会话",
-    "nothingToClone": "当前没有可 Clone 的内容"
+    "nothingToClone": "当前没有可 Clone 的内容",
+    "tuiBusy": "TUI 忙碌中 — 请改用 Steer 或 Follow-up",
+    "tuiUnknownState": "无法确认消息是否已到达 TUI — 重发前请先检查时间线，避免重复",
+    "tuiSlashNotSupported": "斜杠命令无法在 TUI 拥有的会话中运行",
+    "tuiStaleOwner": "TUI 归属刚发生变化 — 请重试",
+    "tuiNotSupported": "TUI 拥有此会话时不支持该操作",
+    "tuiAbortedBeforeStart": "开始前已停止 — 消息未发送",
+    "tuiStopSent": "已向 TUI 发送停止请求 — 在 TUI 停止前该轮次可能仍在运行",
+    "tuiDequeueNotSupported": "无法取回队列 — TUI 拥有的会话中队列属于 TUI"
   },
   "voice": {
     "start": "开始录音",
@@ -249,5 +257,14 @@
     }
   },
   "thinkingShort": "思考 {{level}}",
-  "thinkingPrefix": "思考"
+  "thinkingPrefix": "思考",
+  "tuiNotice": {
+    "scheduled": "已发送到 TUI，处理中",
+    "steered": "已插入 TUI 正在运行的轮次",
+    "followUp-queued": "已排在 TUI 当前轮次之后",
+    "handled": "已由扩展处理（不进入对话）",
+    "aborted_before_start": "开始前已停止 — 文本已保留，可重新发送",
+    "followUpUnverified": "尚未确认 — 排队消息可能未运行，重发前请检查时间线",
+    "dismiss": "关闭通知"
+  }
 }
