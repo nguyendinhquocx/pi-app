@@ -49,12 +49,12 @@ function rawToPending(raw: Record<string, unknown>): ExtensionUIPending | null {
         title: (raw.title as string) || i18n.t('common:extensionUi.imageReviewTitle'),
         question: (raw.question as string) || i18n.t('common:extensionUi.imageReviewQuestion'),
         context: raw.context as string | undefined,
-        options: (raw.options as string[]) || [
+        options: (Array.isArray(raw.options) && (raw.options as string[]).length > 0 ? raw.options as string[] : [
           i18n.t('common:extensionUi.imageReviewApprove'),
           i18n.t('common:extensionUi.imageReviewNeedsChanges'),
           i18n.t('common:extensionUi.imageReviewRedo'),
           i18n.t('common:cancel'),
-        ],
+        ]),
         allowFeedback: raw.allowFeedback !== false,
       },
       sessionFile,

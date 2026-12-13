@@ -138,6 +138,7 @@ export function ThinkingPicker() {
               data-nav-active={focused || undefined}
               onClick={() => pick(level)}
               onMouseMove={() => setActiveIndex(i)}
+              onFocus={() => setActiveIndex(i)}
               className={cn(
                 'picker-row flex w-full items-center px-3 py-1.5 text-left disabled:cursor-not-allowed disabled:opacity-40',
                 focused && 'bg-[var(--bg-hover)]',

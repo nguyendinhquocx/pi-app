@@ -372,7 +372,7 @@ export async function switchTo(selection: SdkSelection): Promise<void> {
     return Promise.reject(new Error(uiText({ vi: 'Chế độ WSL tạm chưa hỗ trợ môi trường độc lập; hãy dùng npm trực tiếp trong distro', en: 'WSL mode does not support standalone installs yet; manage the SDK with npm inside the distro', zh: 'WSL 模式下暂不支持独立环境，请直接在发行版内使用 npm 管理' })))
   }
   if (!userRoot) {
-    return Promise.reject(new Error(uiText({ vi: 'Chưa cài môi trường độc lập, không chuyển được; hãy lắp đặt trước', en: 'Standalone install not present; cannot switch — install it first', zh: '独立环境未安装，无法切换；请先升级安装' })))
+    return Promise.reject(new Error(uiText({ vi: 'Chưa cài môi trường độc lập, không chuyển được; hãy cài đặt trước', en: 'Standalone install not present; cannot switch — install it first', zh: '独立环境未安装，无法切换；请先升级安装' })))
   }
   writeActive({ kind: 'user', userDir })
   done()

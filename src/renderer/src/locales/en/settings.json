@@ -169,8 +169,6 @@
   },
   "appearance": {
     "timeline": "Timeline",
-    "timelineToolAutoExpandMax": "Max auto-expanded tools",
-    "timelineToolAutoExpandMaxDesc": "Tools expanded at once while running, 0 keeps them collapsed.",
     "title": "Appearance",
     "description": "Theme, fonts and density.",
     "density": "Density",

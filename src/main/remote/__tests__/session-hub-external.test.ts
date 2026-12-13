@@ -443,6 +443,40 @@ describe('SessionHub external reconcile', () => {
       expect(ticks).toEqual([{ sessionFile: file, running: true }])
     })
 
+    it('open() snapshot does not mark the entry derived: the next tick still derives running', async () => {
+      const file = await addSession(mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }]), 1000)
+      const client = new FakeClient('c1')
+      await hub.open(client, file) // snapshot reads history but must not seed rawItems
+      clock = 3000
+      const ticks = await hub.onWatchTick(new Map())
+      expect(ticks).toEqual([{ sessionFile: file, running: true }])
+    })
+
+    it('watch tick does not clobber a slot that activated while its disk read was in flight', async () => {
+      const terminal = mkItems([{ user: 'hi', answer: 'hello' }])
+      const file = await addSession(terminal, 1000)
+      const key = normalizeSessionFileKey(file)
+      await hub.listSummaries()
+      hub.onAppEvent(slotEvent(file, { type: 'run', phase: 'idle' })) // entry exists, rawItems unset, slot quiet
+      clock = 62_000 // past the 60s slot-quiet window: tick may reconcile from disk
+      const original = host.readHistory.bind(host)
+      let resolveRead: ((v: Awaited<ReturnType<FakeHost['readHistory']>>) => void) | undefined
+      host.readHistory = () => new Promise((resolve) => { resolveRead = resolve })
+      try {
+        const tickP = hub.onWatchTick(new Map())
+        await new Promise((r) => setTimeout(r, 0)) // let the tick reach its disk-read await
+        // Slot activates while the tick is awaiting its disk read.
+        hub.onAppEvent(slotEvent(file, { type: 'run', phase: 'running' }))
+        resolveRead?.({ items: terminal, model: 'm', thinking: 'high' })
+        const ticks = await tickP
+        expect(ticks).toEqual([]) // deferred: stale terminal tail must not publish idle
+      } finally {
+        host.readHistory = original
+      }
+      const summary = (await hub.listSummaries(dir)).find((s) => s.sessionKey === key)
+      expect(summary?.status).toBe('running')
+    })
+
     it('a non-terminal tail with >90s of inactivity is idle (crash backstop)', async () => {
       const file = await addSession(mkItems([{ user: 'work', answer: undefined, tools: ['bash'] }]), 1000)
       const client = new FakeClient('c1')

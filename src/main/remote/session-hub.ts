@@ -1033,6 +1033,10 @@ export class SessionHub {
       if (await this.skipForSlotActivity(entry)) continue
       if (entry.rawItems === undefined && !(await this.seedRawItemsFromDisk(entry))) continue
       const stamp = stamps.get(entry.key) ?? (await this.historyStamp(entry.sessionFile))
+      // Slot may have become active while the awaits above were in flight: re-check before
+      // deriving/publishing so a stale disk tail cannot clobber fresh slot state (the
+      // onExternalChange path has the equivalent recheck after its read).
+      if (await this.skipForSlotActivity(entry)) continue
       const running = this.deriveExternalRunning(entry, stamp, { shared: true })
       if (running === entry.projector.sessionState.running) continue
       this.applyExternalRunningState(entry, running)
@@ -1317,9 +1321,10 @@ export class SessionHub {
       if (stamp.startsWith('nostat:')) return []
       throw err
     }
-    // Keep the raw tail for running derivation: open()/enrich() reads are real disk tails,
-    // and the watch tick should not need a second read (or skip) for entries seeded here.
-    entry.rawItems = h.items
+    // NOTE: do not seed entry.rawItems here. open()/enrich() reads must not mark the entry
+    // as externally derived — the watch tick treats rawItems===undefined as "never derived"
+    // and seeds from disk itself; pre-seeding here would make the tick skip an entry whose
+    // projector was seeded idle by the slot probe while the file tail is mid-turn.
     const turns = projectHistory(h.items, (tool) => this.port.toolCardFor(tool, projectId), { model: h.model, thinking: h.thinking })
     this.setHistoryCache(entry.key, stamp, turns)
     return turns

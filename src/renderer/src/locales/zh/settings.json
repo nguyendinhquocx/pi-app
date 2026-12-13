@@ -169,8 +169,6 @@
   },
   "appearance": {
     "timeline": "时间线",
-    "timelineToolAutoExpandMax": "工具自动展开上限",
-    "timelineToolAutoExpandMaxDesc": "运行中同时展开详情的工具数，0 为始终折叠。",
     "title": "外观",
     "description": "主题、字体与界面密度。",
     "density": "密度",

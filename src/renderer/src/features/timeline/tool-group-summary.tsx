@@ -67,7 +67,8 @@ function ToolGroupSummaryImpl({
   const fileChanges = useUIStore((s) => s.fileChanges)
   const workspace = useUIStore((s) => s.currentWorkspace)
 
-  const hasError = tools.some((tool) => tool.isError)
+  const failedCount = tools.filter((tool) => tool.isError).length
+  const hasError = failedCount > 0
 
   const summary = useMemo(
     () => buildToolListActivitySummary(tools, fileChanges, workspace),
@@ -135,6 +136,16 @@ function ToolGroupSummaryImpl({
         <span className="timeline-activity-label timeline-text-quiet min-w-0 truncate group-hover:opacity-70">
           {activityLabel}
         </span>
+        {hasError && !userExpanded ? (
+          <>
+            <span
+              className="ml-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-foreground/40"
+              title={t('timeline:activity.failedTools', { count: failedCount })}
+              aria-hidden="true"
+            />
+            <span className="sr-only">{t('timeline:activity.failedTools', { count: failedCount })}</span>
+          </>
+        ) : null}
         <DiffStatBadge
           additions={summary.additions}
           deletions={summary.deletions}

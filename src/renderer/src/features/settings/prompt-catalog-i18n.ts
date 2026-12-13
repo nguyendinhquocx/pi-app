@@ -30,14 +30,14 @@ const BUILTIN_ID_KEYS: Record<string, { name: string; description: string }> = {
 }
 
 function systemGlobalName(t: TFunction, row: PromptRowLike): string {
-  if (row.description.includes('尚未创建') || row.description.includes('Chưa được tạo') || row.description.includes('Saving will write')) {
+  if (row.description.includes('尚未创建') || row.description.includes('Chưa được tạo') || row.description.includes('Not created yet') || row.description.includes('Saving will write')) {
     return t('settings:prompts.items.systemGlobal.nameCreate')
   }
   return t('settings:prompts.items.systemGlobal.nameExists')
 }
 
 function systemGlobalDescription(t: TFunction, row: PromptRowLike): string {
-  if (row.description.includes('尚未创建') || row.description.includes('Chưa được tạo') || row.description.includes('Saving will write')) {
+  if (row.description.includes('尚未创建') || row.description.includes('Chưa được tạo') || row.description.includes('Not created yet') || row.description.includes('Saving will write')) {
     return t('settings:prompts.items.systemGlobal.descriptionCreate')
   }
   return t('settings:prompts.items.systemGlobal.descriptionExists')

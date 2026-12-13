@@ -169,8 +169,6 @@
   },
   "appearance": {
     "timeline": "Dòng thời gian",
-    "timelineToolAutoExpandMax": "Số công cụ được tự động mở rộng tối đa",
-    "timelineToolAutoExpandMaxDesc": "Các công cụ được mở rộng cùng lúc khi đang chạy, giá trị 0 giữ cho chúng ở trạng thái thu gọn.",
     "title": "Giao diện",
     "description": "Chủ đề, phông chữ và mật độ.",
     "density": "Mật độ",

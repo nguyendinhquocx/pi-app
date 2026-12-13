@@ -121,6 +121,27 @@ describe('ModelPicker runtime confirmation', () => {
     expect(screen.getByRole('button', { name: /old \[anthropic\]/i })).toBeTruthy()
   })
 
+  it('Tab focus syncs the active row so Enter picks the focused model', async () => {
+    useUIStore.setState({ historySessionFile: null })
+    invoke.mockImplementation(async (method) => {
+      if (method === 'model.list') {
+        return { models: [
+          { provider: 'openai', id: 'gpt/one', available: true },
+          { provider: 'openai', id: 'gpt/two', available: true },
+        ] }
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    render(<ModelPicker />)
+    const two = await screen.findByRole('button', { name: /gpt\/two/i })
+    fireEvent.focus(two)
+    fireEvent.keyDown(two, { key: 'Enter' })
+
+    expect(useUIStore.getState().runState.model).toBe('openai/gpt/two')
+    expect(useUIStore.getState().modelPickerOpen).toBe(false)
+  })
+
   it('does not reload on non-run events', async () => {
     invoke.mockResolvedValue({ models: [] })
 

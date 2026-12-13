@@ -99,7 +99,7 @@ export function ModelPicker() {
   }, [open, models])
 
   useEffect(() => {
-    listRef.current?.querySelector('[data-nav-active]')?.scrollIntoView({ block: 'nearest' })
+    listRef.current?.querySelector('[data-nav-active]')?.scrollIntoView?.({ block: 'nearest' })
   }, [activeIndex])
 
   if (!open) return null
@@ -208,6 +208,7 @@ export function ModelPicker() {
                 data-nav-active={focused || undefined}
                 onClick={() => void pick(row.fullId)}
                 onMouseMove={() => setActiveIndex(i)}
+                onFocus={() => setActiveIndex(i)}
                 disabled={pendingModel !== null}
                 aria-busy={pending}
                 className={cn(

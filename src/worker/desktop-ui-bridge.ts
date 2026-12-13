@@ -230,14 +230,16 @@ export function createDesktopUIBridge(
       if (interactArgs?.schema === 'review') {
         const a = interactArgs.args
         interactArgs = null
+        // No invented defaults here: empty title/question/options let the renderer fill
+        // localized defaults (choice stays index-based, label follows the shown text).
         const opts = (Array.isArray(a.options) && a.options.length > 0)
           ? a.options.slice(0, 4)
-          : ['通过', '需要修改', '重做', '取消']
+          : []
         const req: ExtensionUIRequest = {
           id, method: 'custom', kind: 'image_review',
           image: String(a.image || ''),
-          title: String(a.title || '').trim() || '图片审查',
-          question: String(a.question || '').trim() || '这张图片是否可用？',
+          title: String(a.title || '').trim(),
+          question: String(a.question || '').trim(),
           context: a.context ? String(a.context).trim() || undefined : undefined,
           options: opts as string[],
           allowFeedback: a.allow_feedback !== false,
@@ -247,11 +249,11 @@ export function createDesktopUIBridge(
           pending,
           req,
           (r) => {
-            if (r.cancelled) return { choice: 'cancel', label: '取消' } as T
+            if (r.cancelled) return { choice: 'cancel', label: 'cancel' } as T
             const res = (r.result || {}) as { choice?: string; label?: string; feedback?: string }
             return { choice: res.choice, label: res.label, feedback: res.feedback } as T
           },
-          { choice: 'cancel', label: '取消' } as T,
+          { choice: 'cancel', label: 'cancel' } as T,
           dismissOpts,
         )
       }

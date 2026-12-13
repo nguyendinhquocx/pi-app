@@ -572,7 +572,7 @@ export function GeneralSettings() {
 
 export function AppearanceSettings() {
   const { t } = useTranslation()
-  const { draft, setTheme, setIconTheme, setTimelineMaxAutoExpandedTools, setTimelineVisibleTurns } = useSettingsDraft()
+  const { draft, setTheme, setIconTheme, setTimelineVisibleTurns } = useSettingsDraft()
   const [zoom, setZoom] = useState(readUiZoom)
 
   const themes: { key: 'light' | 'dark' | 'system'; icon: AppIconComponent }[] = [
@@ -686,24 +686,7 @@ export function AppearanceSettings() {
             className={numberInputCls}
           />
         </SettingRow>
-        <SettingRow
-          label={t('settings:appearance.timelineToolAutoExpandMax')}
-          description={t('settings:appearance.timelineToolAutoExpandMaxDesc')}
-        >
-          <input
-            type="number"
-            min={0}
-            max={50}
-            step={1}
-            value={draft.timelineMaxAutoExpandedTools}
-            onChange={(e) => {
-              const n = Number(e.target.value)
-              if (!Number.isFinite(n)) return
-              setTimelineMaxAutoExpandedTools(n)
-            }}
-            className={numberInputCls}
-          />
-        </SettingRow>
+        {/* Tool rows default open (owner UAT); the former auto-expand budget setting is gone. */}
       </SettingsSection>
     </div>
   )
