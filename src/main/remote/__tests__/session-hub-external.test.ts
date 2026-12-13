@@ -10,6 +10,7 @@ import type { HubClient } from '../session-hub'
 import { SessionHub } from '../session-hub'
 import { FakeHost } from '../testing/fake-host'
 import { registeredExternalChangeTargetCount, startSessionFileWatcher, stopSessionFileWatcher } from '../session-file-watcher'
+import { canonicalTranscriptPathHashSync } from '../tui-bridge-client'
 import type { HostTimelineItem } from '../host-port'
 
 /**
@@ -108,9 +109,31 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'lix-hub-ext-'))
   host = new FakeHost({ projects: [dir] })
   ui = new UiRouter(host, () => {})
-  hub = new SessionHub(host, ui, () => [dir], now)
+  // Fake agent dir: writer-owner resolution (running derivation) must never see the real
+  // lease registry from the developer machine; tests write lease files under dir/agent.
+  hub = new SessionHub(host, ui, () => [dir], now, { agentDir: () => join(dir, 'agent') })
   clock = 1000
 })
+
+/** Write an open lease for `file` under the fake agent dir (pidAlive rides on process.pid). */
+async function writeLease(file: string, pid: number): Promise<void> {
+  const leasesDir = join(dir, 'agent', 'session-open-leases', 'leases')
+  await mkdir(leasesDir, { recursive: true })
+  await writeFile(join(leasesDir, 'lease-1.json'), JSON.stringify({
+    lease_id: 'lease-1',
+    session_id: 'sess-1',
+    path_hash: canonicalTranscriptPathHashSync(file),
+    runtime: 'desktop',
+    build_hash: 'build',
+    opened_at: '2026-12-10T00:00:00.000000Z',
+    pid,
+    process_start_utc: 'UNKNOWN',
+    lease_state: 'open',
+    owner_kind: 'lix-worker',
+    owner_epoch: 1,
+    writer_state: 'idle',
+  }), 'utf8')
+}
 
 afterEach(async () => {
   hub.dispose()
@@ -375,6 +398,49 @@ describe('SessionHub external reconcile', () => {
       clock = 3000
       const signal = await reconcile(file)
       expect(signal?.running).toBe(false)
+    })
+
+    it('long-running turn with a live writer stays running long past the 90s file-silence backstop', async () => {
+      const file = await addSession(mkItems([{ user: 'work', answer: undefined, tools: ['bash'] }]), 1000)
+      await writeLease(file, process.pid)
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 1000 + 10 * 60_000 // thinking / long tool call: nothing appended for 10 minutes
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+      // Ticks keep it running while the writer lives — no idle flip signal.
+      expect(await hub.onWatchTick(new Map())).toEqual([])
+    })
+
+    it('crash mid-turn: stale lease record from a dead pid does not keep the session running', async () => {
+      const file = await addSession(mkItems([{ user: 'work', answer: undefined, tools: ['bash'] }]), 1000)
+      await writeLease(file, 2_147_483_000) // certainly-dead pid: lease file without a writer
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 1000 + 10 * 60_000
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(false)
+    })
+
+    it('terminal tail is idle even while a writer is still alive (idle TUI keeps its lease)', async () => {
+      const file = await addSession(mkItems([{ user: 'hi', answer: 'done' }]), 1000)
+      await writeLease(file, process.pid)
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 1000 + 10 * 60_000
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(false)
+    })
+
+    it('watch tick derives running from the real tail for an entry never externally read', async () => {
+      const file = await addSession(mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }]), 1000)
+      await hub.listSummaries() // rows only; no entry, no rawItems
+      // Entry exists (slot created it) but nothing ever read the file tail into rawItems.
+      hub.onAppEvent(slotEvent(file, { type: 'run', phase: 'idle' }))
+      clock = 62_000 // past the 60s slot-quiet window so the tick may reconcile from disk
+      await touch(file, mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }]), clock)
+      const ticks = await hub.onWatchTick(new Map())
+      expect(ticks).toEqual([{ sessionFile: file, running: true }])
     })
 
     it('a non-terminal tail with >90s of inactivity is idle (crash backstop)', async () => {

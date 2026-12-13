@@ -33,7 +33,8 @@ const LIST_PUSH_MS = 300
 const SLOT_QUIET_MS = 60_000
 /** Rows refresh for the watcher's observation set (header scan only, no previews). */
 const ROWS_REFRESH_MS = 30_000
-/** Non-terminal tail + no file activity for this long ⇒ the external run is dead: go idle. */
+/** Mid-turn tail + no file activity for this long ⇒ running only while a writer process is
+ *  still alive (long thinking/tool calls append nothing); otherwise the run is dead: go idle. */
 const EXTERNAL_RUNNING_BACKSTOP_MS = 90_000
 /** Completion metadata is a 2-minute reconnect proof, then it ages out. */
 const SETTLED_OUTCOME_FRESH_MS = 120_000
@@ -1023,17 +1024,39 @@ export class SessionHub {
     for (const entry of this.entries.values()) {
       // externalRunning entries re-derive too: an `open()` seed (slot probe) may have just
       // clobbered state.running to false — this tick heals it from the file within one interval.
-      if (!entry.projector.sessionState.running && !entry.externalRunning) continue
+      // Entries never externally read (rawItems unset) have no file truth yet: derive from the
+      // real tail once instead of skipping them forever — a long EP/TUI turn that appends
+      // nothing (thinking / long tool call) never triggers onExternalChange, so without this
+      // seed its running state stays whatever the slot probe guessed at open() time.
+      const neverRead = entry.rawItems === undefined
+      if (!neverRead && !entry.projector.sessionState.running && !entry.externalRunning) continue
       if (await this.skipForSlotActivity(entry)) continue
-      if (!entry.rawItems?.length) continue // never externally read: the running flag belongs to a slot
+      if (entry.rawItems === undefined && !(await this.seedRawItemsFromDisk(entry))) continue
       const stamp = stamps.get(entry.key) ?? (await this.historyStamp(entry.sessionFile))
-      const running = this.deriveExternalRunning(entry, stamp)
+      const running = this.deriveExternalRunning(entry, stamp, { shared: true })
       if (running === entry.projector.sessionState.running) continue
       this.applyExternalRunningState(entry, running)
       this.markDirty(entry.key)
       signals.push({ sessionFile: entry.sessionFile, running })
     }
     return signals
+  }
+
+  /** One-shot disk read so the watch tick can derive running from the real tail of an entry
+   *  that was never externally reconciled. False (retry next tick) when unreadable. */
+  private async seedRawItemsFromDisk(entry: Entry): Promise<boolean> {
+    const projectId = this.rows.get(entry.key)?.projectId ?? (await this.port.sessionProject(entry.sessionFile).catch(() => null))
+    if (!projectId) {
+      externalWatchTrace('hub:' + entry.key, 'retry: no projectId (rawItems seed)')
+      return false
+    }
+    try {
+      entry.rawItems = (await this.port.readHistory(projectId, entry.sessionFile)).items
+      return true
+    } catch {
+      externalWatchTrace('hub:' + entry.key, 'retry: readHistory threw (rawItems seed, torn tail?)')
+      return false
+    }
   }
 
   /** Publish the full state (mobile `session.state` is replace-all — partial would drop fields). */
@@ -1045,18 +1068,29 @@ export class SessionHub {
 
   /**
    * Heuristic, derived from RAW items (projected turns always settle, so they cannot tell
-   * "running"). Terminal tail ⇒ idle. Non-terminal tail ⇒ running until the file goes quiet
-   * for >90s (process crashed mid-turn) — re-evaluated on every tick, never sticky.
+   * "running"). Terminal tail ⇒ idle, even while a writer still holds the session open
+   * (an idle TUI keeps its lease). Mid-turn tail (user last / assistant without a terminal
+   * stop / tool-call still awaiting its result) ⇒ running while the file is fresh (≤90s)
+   * OR a writer process is still alive — long thinking and long tool calls append nothing,
+   * so file silence alone cannot prove death. No live writer + stale file ⇒ idle, so a
+   * crash mid-turn never sticks at running. Re-evaluated on every tick, never sticky.
    */
-  private deriveExternalRunning(entry: Entry, stamp: string): boolean {
-    const items = entry.rawItems ?? []
-    const tail = items[items.length - 1]
-    if (!tail) return false
-    const terminal = externalTerminalOutcome(tail) !== null
-    if (terminal) return false
+  private deriveExternalRunning(entry: Entry, stamp: string, opts?: { shared?: boolean }): boolean {
+    if (!externalMidTurnTail(entry.rawItems ?? [])) return false
     const mtimeMs = stampEpochMs(stamp)
-    if (mtimeMs === undefined) return false
-    return this.now() - mtimeMs <= EXTERNAL_RUNNING_BACKSTOP_MS
+    if (mtimeMs !== undefined && this.now() - mtimeMs <= EXTERNAL_RUNNING_BACKSTOP_MS) return true
+    return this.hasLiveExternalWriter(entry, opts?.shared)
+  }
+
+  /** Writer liveness for the running heuristic: a resolved tui/worker owner whose pid is
+   *  still alive (kill(pid, 0)). Any resolution failure fails closed to "no writer". */
+  private hasLiveExternalWriter(entry: Entry, shared?: boolean): boolean {
+    try {
+      const info = this.writerOwnerFor(entry.sessionFile, shared ? { shared: true } : undefined)
+      return (info.kind === 'tui' || info.kind === 'worker') && info.pid !== undefined && pidAlive(info.pid)
+    } catch {
+      return false
+    }
   }
 
   subscribersOf(sessionKey: string): HubClient[] {
@@ -1283,6 +1317,9 @@ export class SessionHub {
       if (stamp.startsWith('nostat:')) return []
       throw err
     }
+    // Keep the raw tail for running derivation: open()/enrich() reads are real disk tails,
+    // and the watch tick should not need a second read (or skip) for entries seeded here.
+    entry.rawItems = h.items
     const turns = projectHistory(h.items, (tool) => this.port.toolCardFor(tool, projectId), { model: h.model, thinking: h.thinking })
     this.setHistoryCache(entry.key, stamp, turns)
     return turns
@@ -1495,6 +1532,22 @@ function externalTurnChanged(prev: Turn, turn: Turn): boolean {
 function stampEpochMs(stamp: string): number | undefined {
   const v = Number(stamp.split(':')[0])
   return Number.isFinite(v) ? v : undefined
+}
+
+/** Mid-turn tail: the last item sits inside a turn that has not settled — a trailing user
+ *  message, an assistant message without a terminal stop, a tool call whose result (or the
+ *  assistant follow-up) has not landed, or a compaction entry. Terminal tails and unknown
+ *  item kinds are not mid-turn. */
+function externalMidTurnTail(items: HostTimelineItem[]): boolean {
+  const tail = items[items.length - 1]
+  if (!tail) return false
+  if (externalTerminalOutcome(tail) !== null) return false
+  return (
+    tail.type === 'user-message' ||
+    tail.type === 'assistant-message' ||
+    tail.type === 'tool-call' ||
+    tail.type === 'compaction'
+  )
 }
 
 /** Stop reasons that close a turn; `toolUse` only closes one assistant message, not the turn. */
