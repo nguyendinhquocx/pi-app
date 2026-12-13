@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AppEvent } from '@shared/app-events'
@@ -448,6 +448,38 @@ describe('SessionHub external reconcile', () => {
       const client = new FakeClient('c1')
       await hub.open(client, file) // snapshot reads history but must not seed rawItems
       clock = 3000
+      const ticks = await hub.onWatchTick(new Map())
+      expect(ticks).toEqual([{ sessionFile: file, running: true }])
+    })
+
+    it('seed-terminal entry revives running when a new turn appends (batch 4A stamp-changed tick)', async () => {
+      const terminal = mkItems([{ user: 'hi', answer: 'hello' }])
+      const file = await addSession(terminal, 1000)
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 3000
+      expect((await reconcile(file))?.running).toBe(false) // seeded terminal: rawItems cached, idle
+
+      // Turn mới append to the file BEFORE any reconcile runs again: the watcher tick
+      // must notice the stamp moved since the last raw read, re-read the tail, and revive.
+      const midTurn = mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }])
+      await touch(file, midTurn, 6000)
+      clock = 8000
+      const st = await stat(file)
+      const stamps = new Map([[normalizeSessionFileKey(file), `${st.mtimeMs}:${st.size}`]])
+      const ticks = await hub.onWatchTick(stamps)
+      expect(ticks).toEqual([{ sessionFile: file, running: true }])
+    })
+
+    it('mid-turn raw tail is re-derived every tick even while projector idle (batch 4A no-skip)', async () => {
+      const file = await addSession(mkItems([{ user: 'work', answer: undefined, tools: ['bash'] }]), 1000)
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 1000 + 10 * 60_000 // stale mtime + no writer yet: seed derives idle
+      expect((await reconcile(file))?.running).toBe(false)
+      // Writer appears (bridge/lease lands) with NO new file bytes: the tick must not skip
+      // this entry just because projector/externalRunning are idle — cached tail is mid-turn.
+      await writeLease(file, process.pid)
       const ticks = await hub.onWatchTick(new Map())
       expect(ticks).toEqual([{ sessionFile: file, running: true }])
     })

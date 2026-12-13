@@ -95,6 +95,40 @@ describe('SessionFileWatcher', () => {
     expect(emitted[1]).toEqual({ sessionFile: file, running: false })
   })
 
+  it('discovers a .jsonl created after host start in a watched slug dir and reconciles it (batch 4A)', async () => {
+    const seen: string[] = []
+    const t = target({
+      onExternalChange: async (f) => {
+        seen.push(f)
+        return { status: 'processed', signal: { sessionFile: f, running: true } }
+      },
+    })
+    const w = watcher(t)
+    await w.tick() // baseline: only the observed file exists
+    expect(seen).toEqual([file])
+
+    // A new EP/sub session file appears in the same slug dir, plus a non-session sibling.
+    const fresh = join(dir, '2026-12-13T15-00-00-000Z_new-ep.jsonl')
+    await writeFile(fresh, 'ep-bytes', 'utf8')
+    await utimes(fresh, new Date(7000), new Date(7000))
+    await writeFile(join(dir, 'notes.txt'), 'not a session', 'utf8')
+    clock = 7000
+    await w.tick()
+    expect(seen).toEqual([file, fresh]) // adopted + reconciled in the discovery tick itself
+    expect(emitted.at(-1)).toEqual({ sessionFile: fresh, running: true })
+
+    await w.tick() // unchanged stamp: discovery must not re-read it
+    expect(seen).toEqual([file, fresh])
+
+    // The adopted file keeps being watched while it stays unobserved by the target:
+    // a later append reconciles again (through discovery, still the same tick path).
+    await writeFile(fresh, 'ep-bytes-more', 'utf8')
+    await utimes(fresh, new Date(14000), new Date(14000))
+    clock = 14000
+    await w.tick()
+    expect(seen).toEqual([file, fresh, fresh])
+  })
+
   it('re-reads at most once per 5s per file, and unchanged stamps never reset the gate', async () => {
     const t = target()
     const w = watcher(t)

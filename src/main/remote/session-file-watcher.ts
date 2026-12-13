@@ -1,4 +1,5 @@
 import { readdir, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
 
 /**
@@ -78,6 +79,17 @@ export const FAST_TICK_BUDGET_MS = 2000
 /** Reconciles (full reads) per tick: bounds a large rows seed to a drain over several ticks,
  *  newest sessions first, so a startup flood cannot starve live sessions. */
 const MAX_RECONCILES_PER_TICK = 12
+/** Slug dirs scanned per full tick for session files nobody has observed yet (UAT batch 4A).
+ *  A session file created AFTER host start (new EP/sub/TUI session) never enters any target's
+ *  observed set — rows refresh is the only other path in, and it lags/never lists relay-spawned
+ *  files — so the full tick readdir's the slug dir of every already-watched file and adopts
+ *  `.jsonl` files it finds. Bounded: at most this many dirs per tick (first-seen order). */
+export const MAX_DISCOVERY_DIRS_PER_TICK = 128
+/** Newly discovered files adopted per tick, newest-named first (pi session filenames are
+ *  timestamp-prefixed, so lexical-descending ≈ newest first): a burst of fresh EP files lands
+ *  in the same tick while the reconcile budget (12/tick, newest-mtime first) drains the rest
+ *  over following ticks — undiscovered-yet files are simply re-found next tick. */
+export const MAX_DISCOVERY_FILES_PER_TICK = 128
 /** A hung stat/WSL path must not stall the whole watcher loop. */
 const STAT_TIMEOUT_MS = 10_000
 const RECONCILE_TIMEOUT_MS = 30_000
@@ -432,16 +444,36 @@ export class SessionFileWatcher {
   private async pollOnce(): Promise<void> {
     const stamps = new Map<string, string>()
     const rawPaths = new Map<string, string>()
+    const targetByKey = new Map<string, ExternalChangeTarget>()
+    const dirTarget = new Map<string, ExternalChangeTarget>()
     for (const target of targets) {
       for (const file of target.observedSessionFiles()) {
         const key = normalizeSessionFileKey(file)
         if (!key || rawPaths.has(key)) continue
         rawPaths.set(key, file)
+        targetByKey.set(key, target)
+        const dir = dirname(file)
+        if (!dirTarget.has(dir)) dirTarget.set(dir, target)
         const stamp = await withTimeout(this.stampOf(file), STAT_TIMEOUT_MS, () => null)
         if (stamp) stamps.set(key, stamp)
         else externalWatchTrace('stat:' + key, 'stat failed or timed out')
       }
     }
+    // Discovery (UAT batch 4A): adopt `.jsonl` files sitting in the slug dirs of watched
+    // files that no target observes yet — a session created after host start (EP/sub/TUI)
+    // must enter the watch set NOW, not whenever rows happen to refresh. Adopted files join
+    // `stamps` this very tick, so the reconcile budget below reads/publishes them at once;
+    // the adopting target creates its hub entry there and observes the file itself from the
+    // next tick on. Bounded per tick (dirs + adopted files, newest names first).
+    const discovered = await this.discoverSessionFiles(dirTarget, rawPaths)
+    for (const [key, found] of discovered) {
+      rawPaths.set(key, found.file)
+      targetByKey.set(key, found.target)
+      const stamp = await withTimeout(this.stampOf(found.file), STAT_TIMEOUT_MS, () => null)
+      if (stamp) stamps.set(key, stamp)
+      else externalWatchTrace('stat:' + key, 'stat failed or timed out (discovered)')
+    }
+    if (discovered.size) externalWatchTrace('discovery', `adopted ${discovered.size} new session file(s) from ${dirTarget.size} watched dir(s)`)
     // States for files no longer observed would otherwise linger forever (gate + pending stamps).
     for (const k of [...this.states.keys()]) if (!stamps.has(k)) this.states.delete(k)
     externalWatchTrace('tick', `targets=${targets.size} observed=${stamps.size}`)
@@ -467,14 +499,14 @@ export class SessionFileWatcher {
     }
     const fastKeys = this.fastEligibleKeys
     const changes: ChangedFile[] = []
-    for (const target of targets) {
-      for (const [key, stamp] of stamps) {
-        const state = this.stateFor(key)
-        if (state.lastRereadStamp === stamp) continue // nothing new on disk
-        const gateMs = fastKeys.has(key) && this.fastEligibleNow(target, rawPaths.get(key) as string, key) ? FAST_REREAD_GATE_MS : REREAD_GATE_MS
-        if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < gateMs) continue // gate closed; retry next tick
-        changes.push({ key, stamp, file: rawPaths.get(key) as string, target, mtimeMs: Number(stamp.slice(0, stamp.indexOf(':'))) || 0 })
-      }
+    for (const [key, stamp] of stamps) {
+      const target = targetByKey.get(key)
+      if (!target) continue
+      const state = this.stateFor(key)
+      if (state.lastRereadStamp === stamp) continue // nothing new on disk
+      const gateMs = fastKeys.has(key) && this.fastEligibleNow(target, rawPaths.get(key) as string, key) ? FAST_REREAD_GATE_MS : REREAD_GATE_MS
+      if (state.lastRereadAt !== null && this.now() - state.lastRereadAt < gateMs) continue // gate closed; retry next tick
+      changes.push({ key, stamp, file: rawPaths.get(key) as string, target, mtimeMs: Number(stamp.slice(0, stamp.indexOf(':'))) || 0 })
     }
     changes.sort((a, b) => b.mtimeMs - a.mtimeMs)
     if (changes.length > MAX_RECONCILES_PER_TICK) {
@@ -504,6 +536,53 @@ export class SessionFileWatcher {
       }
     }
     for (const signal of signals) this.emit(signal)
+  }
+
+  /**
+   * Adopt session files that exist in a watched slug dir but are in NO target's observed
+   * set (created after host start — new EP/sub/TUI sessions). One bounded `readdir` per
+   * watched dir (timeout/error ⇒ that dir is skipped this tick, retried next tick); files
+   * already observed are excluded by key. Candidates are adopted newest-named first up to
+   * MAX_DISCOVERY_FILES_PER_TICK. Never throws into the poll loop.
+   */
+  private async discoverSessionFiles(
+    dirTarget: ReadonlyMap<string, ExternalChangeTarget>,
+    observedKeys: ReadonlyMap<string, string>,
+  ): Promise<Map<string, { file: string; target: ExternalChangeTarget }>> {
+    const out = new Map<string, { file: string; target: ExternalChangeTarget }>()
+    if (!dirTarget.size) return out
+    type Candidate = { file: string; name: string; target: ExternalChangeTarget }
+    const candidates: Candidate[] = []
+    let dirsScanned = 0
+    for (const [dir, target] of dirTarget) {
+      if (dirsScanned >= MAX_DISCOVERY_DIRS_PER_TICK) break
+      dirsScanned++
+      type DirRead = { state: 'ok'; entries: string[] } | { state: 'error' } | { state: 'timeout' }
+      const read = await withTimeout<DirRead>(
+        readdir(dir).then((entries): DirRead => ({ state: 'ok', entries })).catch((): DirRead => ({ state: 'error' })),
+        STAT_TIMEOUT_MS,
+        () => ({ state: 'timeout' }),
+      )
+      if (read.state !== 'ok') {
+        externalWatchTrace('discovery', `readdir ${dir} ${read.state}; skipping this tick`)
+        continue
+      }
+      for (const name of read.entries) {
+        if (!name.endsWith('.jsonl')) continue
+        const file = join(dir, name)
+        const key = normalizeSessionFileKey(file)
+        if (!key || observedKeys.has(key) || out.has(key)) continue
+        candidates.push({ file, name, target })
+      }
+    }
+    // Newest-named first (timestamp-prefixed pi filenames): fresh EP/sub files win the
+    // per-tick adoption budget; older leftovers are re-found next tick (or via rows).
+    candidates.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+    for (const c of candidates.slice(0, MAX_DISCOVERY_FILES_PER_TICK)) {
+      const key = normalizeSessionFileKey(c.file)
+      if (key) out.set(key, { file: c.file, target: c.target })
+    }
+    return out
   }
 
   /**

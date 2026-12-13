@@ -87,6 +87,9 @@ type Entry = {
   lastPublishedTurns?: Turn[]
   /** Raw history items from the last external read — running derivation needs them (projected turns always settle). */
   rawItems?: HostTimelineItem[]
+  /** File stamp (`mtimeMs:size`) the last external raw read observed; the watch tick compares
+   *  it against the current stamp to spot a turn appended since that read (batch 4A). */
+  rawItemsStamp?: string
   /** Tail-terminal state of the previous reconcile tick: the completion transition detector. */
   lastObservedTailTerminal?: boolean
   /** Running turn anchor last observed; prevents branch switches from looking like completions. */
@@ -887,6 +890,7 @@ export class SessionHub {
     }
     // One read serves both consumers: raw items for running derivation, projected turns for diff.
     entry.rawItems = h.items
+    entry.rawItemsStamp = stamp.startsWith('nostat:') ? undefined : stamp
     const cached = this.history.get(entry.key)
     const turns = cached && cached.stamp === stamp ? cached.turns : projectHistory(h.items, (tool) => this.port.toolCardFor(tool, projectId), { model: h.model, thinking: h.thinking })
     if (!cached || cached.stamp !== stamp) this.setHistoryCache(entry.key, stamp, turns)
@@ -1029,9 +1033,19 @@ export class SessionHub {
       // nothing (thinking / long tool call) never triggers onExternalChange, so without this
       // seed its running state stays whatever the slot probe guessed at open() time.
       const neverRead = entry.rawItems === undefined
-      if (!neverRead && !entry.projector.sessionState.running && !entry.externalRunning) continue
+      // Batch 4A (hub-running UAT lane 2): NEVER skip an entry whose cached raw tail is
+      // mid-turn or whose file moved since the last raw read. A seed-terminal entry used to
+      // be skipped forever here (`!running && !externalRunning`), so a turn appended later
+      // could not revive `running` from this tick even though deriveExternalRunning would
+      // now say true (fresh mtime / live writer). Stamp-changed entries re-read the tail
+      // first (bounded: at most one re-read per new stamp — the stamp is then committed);
+      // mid-turn entries re-derive every tick until the turn settles.
+      const tickStamp = stamps.get(entry.key)
+      const stampChanged = !neverRead && tickStamp !== undefined && entry.rawItemsStamp !== undefined && tickStamp !== entry.rawItemsStamp
+      const midTurnTail = !neverRead && externalMidTurnTail(entry.rawItems ?? [])
+      if (!neverRead && !stampChanged && !midTurnTail && !entry.projector.sessionState.running && !entry.externalRunning) continue
       if (await this.skipForSlotActivity(entry)) continue
-      if (entry.rawItems === undefined && !(await this.seedRawItemsFromDisk(entry))) continue
+      if ((neverRead || stampChanged) && !(await this.seedRawItemsFromDisk(entry))) continue
       const stamp = stamps.get(entry.key) ?? (await this.historyStamp(entry.sessionFile))
       // Slot may have become active while the awaits above were in flight: re-check before
       // deriving/publishing so a stale disk tail cannot clobber fresh slot state (the
@@ -1047,7 +1061,9 @@ export class SessionHub {
   }
 
   /** One-shot disk read so the watch tick can derive running from the real tail of an entry
-   *  that was never externally reconciled. False (retry next tick) when unreadable. */
+   *  that was never externally reconciled (or whose file moved since the last raw read).
+   *  False (retry next tick) when unreadable. On success the observed stamp is committed so
+   *  the stamp-changed re-read fires at most once per new stamp. */
   private async seedRawItemsFromDisk(entry: Entry): Promise<boolean> {
     const projectId = this.rows.get(entry.key)?.projectId ?? (await this.port.sessionProject(entry.sessionFile).catch(() => null))
     if (!projectId) {
@@ -1056,6 +1072,8 @@ export class SessionHub {
     }
     try {
       entry.rawItems = (await this.port.readHistory(projectId, entry.sessionFile)).items
+      const stamp = await this.historyStamp(entry.sessionFile)
+      entry.rawItemsStamp = stamp.startsWith('nostat:') ? undefined : stamp
       return true
     } catch {
       externalWatchTrace('hub:' + entry.key, 'retry: readHistory threw (rawItems seed, torn tail?)')
