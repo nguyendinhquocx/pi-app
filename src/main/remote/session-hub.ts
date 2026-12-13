@@ -31,6 +31,10 @@ export const PAGE_SIZE = 20
 const LIST_PUSH_MS = 300
 /** A slot event this recent makes the watcher skip the entry (slot owns the data right now). */
 const SLOT_QUIET_MS = 60_000
+/** Min spacing between watch-tick raw re-reads for one entry (review batch 4A): the
+ *  stamp-changed seed path must not bypass the watcher's 5s reread gate — a continuously
+ *  written file re-reads its tail at most once per gate interval from this tick too. */
+const RAW_SEED_GATE_MS = 5_000
 /** Rows refresh for the watcher's observation set (header scan only, no previews). */
 const ROWS_REFRESH_MS = 30_000
 /** Mid-turn tail + no file activity for this long ⇒ running only while a writer process is
@@ -90,6 +94,9 @@ type Entry = {
   /** File stamp (`mtimeMs:size`) the last external raw read observed; the watch tick compares
    *  it against the current stamp to spot a turn appended since that read (batch 4A). */
   rawItemsStamp?: string
+  /** `now()` of the last successful external raw read (any path) — the stamp-changed seed
+   *  re-read in the watch tick respects RAW_SEED_GATE_MS against this (review batch 4A). */
+  lastRawReadAt?: number
   /** Tail-terminal state of the previous reconcile tick: the completion transition detector. */
   lastObservedTailTerminal?: boolean
   /** Running turn anchor last observed; prevents branch switches from looking like completions. */
@@ -891,6 +898,7 @@ export class SessionHub {
     // One read serves both consumers: raw items for running derivation, projected turns for diff.
     entry.rawItems = h.items
     entry.rawItemsStamp = stamp.startsWith('nostat:') ? undefined : stamp
+    entry.lastRawReadAt = this.now()
     const cached = this.history.get(entry.key)
     const turns = cached && cached.stamp === stamp ? cached.turns : projectHistory(h.items, (tool) => this.port.toolCardFor(tool, projectId), { model: h.model, thinking: h.thinking })
     if (!cached || cached.stamp !== stamp) this.setHistoryCache(entry.key, stamp, turns)
@@ -1041,11 +1049,18 @@ export class SessionHub {
       // first (bounded: at most one re-read per new stamp — the stamp is then committed);
       // mid-turn entries re-derive every tick until the turn settles.
       const tickStamp = stamps.get(entry.key)
-      const stampChanged = !neverRead && tickStamp !== undefined && entry.rawItemsStamp !== undefined && tickStamp !== entry.rawItemsStamp
+      // Unknown previous stamp (rawItemsStamp unset after a nostat: read) counts as changed:
+      // one controlled re-read once a real stamp exists (review batch 4A).
+      const stampChanged = !neverRead && tickStamp !== undefined && !tickStamp.startsWith('nostat:') && entry.rawItemsStamp !== tickStamp
+      // The stamp-changed re-read respects the same 5s gate as watcher reconciles (review
+      // batch 4A): a gated-out entry with a mid-turn CACHED tail still re-derives below
+      // without reading; only the disk re-read waits for the gate.
+      const seedGated = stampChanged && entry.lastRawReadAt !== undefined && this.now() - entry.lastRawReadAt < RAW_SEED_GATE_MS
+      const stampChangedLive = stampChanged && !seedGated
       const midTurnTail = !neverRead && externalMidTurnTail(entry.rawItems ?? [])
-      if (!neverRead && !stampChanged && !midTurnTail && !entry.projector.sessionState.running && !entry.externalRunning) continue
+      if (!neverRead && !stampChangedLive && !midTurnTail && !entry.projector.sessionState.running && !entry.externalRunning) continue
       if (await this.skipForSlotActivity(entry)) continue
-      if ((neverRead || stampChanged) && !(await this.seedRawItemsFromDisk(entry))) continue
+      if ((neverRead || stampChangedLive) && !(await this.seedRawItemsFromDisk(entry))) continue
       const stamp = stamps.get(entry.key) ?? (await this.historyStamp(entry.sessionFile))
       // Slot may have become active while the awaits above were in flight: re-check before
       // deriving/publishing so a stale disk tail cannot clobber fresh slot state (the
@@ -1071,9 +1086,16 @@ export class SessionHub {
       return false
     }
     try {
+      // Stamp BEFORE the read (review batch 4A): an append landing during the read must not
+      // tag stale items with the fresh stamp — committing the pre-read stamp makes the next
+      // tick re-read once more instead of trusting a torn snapshot.
+      const stampBefore = await this.historyStamp(entry.sessionFile)
       entry.rawItems = (await this.port.readHistory(projectId, entry.sessionFile)).items
-      const stamp = await this.historyStamp(entry.sessionFile)
-      entry.rawItemsStamp = stamp.startsWith('nostat:') ? undefined : stamp
+      const stampAfter = await this.historyStamp(entry.sessionFile)
+      entry.rawItemsStamp = stampBefore.startsWith('nostat:')
+        ? undefined
+        : stampBefore === stampAfter ? stampAfter : stampBefore
+      entry.lastRawReadAt = this.now()
       return true
     } catch {
       externalWatchTrace('hub:' + entry.key, 'retry: readHistory threw (rawItems seed, torn tail?)')

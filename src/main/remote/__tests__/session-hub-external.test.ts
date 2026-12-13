@@ -464,7 +464,7 @@ describe('SessionHub external reconcile', () => {
       // must notice the stamp moved since the last raw read, re-read the tail, and revive.
       const midTurn = mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }])
       await touch(file, midTurn, 6000)
-      clock = 8000
+      clock = 9000 // past the 5s raw-seed gate since the reconcile read at t=3000
       const st = await stat(file)
       const stamps = new Map([[normalizeSessionFileKey(file), `${st.mtimeMs}:${st.size}`]])
       const ticks = await hub.onWatchTick(stamps)
@@ -482,6 +482,45 @@ describe('SessionHub external reconcile', () => {
       await writeLease(file, process.pid)
       const ticks = await hub.onWatchTick(new Map())
       expect(ticks).toEqual([{ sessionFile: file, running: true }])
+    })
+
+    it('stamp-changed tick re-read respects the 5s raw-seed gate (batch 4A review)', async () => {
+      const terminal = mkItems([{ user: 'hi', answer: 'hello' }])
+      const file = await addSession(terminal, 1000)
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 3000
+      expect((await reconcile(file))?.running).toBe(false)
+      const midTurn = mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }])
+      await touch(file, midTurn, 6000)
+      const st = await stat(file)
+      const stamps = new Map([[normalizeSessionFileKey(file), `${st.mtimeMs}:${st.size}`]])
+      clock = 7000 // 4s after the seed read: gate closed, tick must not re-read yet
+      expect(await hub.onWatchTick(stamps)).toEqual([])
+      clock = 8500 // 5.5s after: gate open, tail re-read and running revives
+      expect(await hub.onWatchTick(stamps)).toEqual([{ sessionFile: file, running: true }])
+    })
+
+    it('a nostat: seed (file missing at first read) re-reads once a real stamp appears (batch 4A review)', async () => {
+      const file = join(dir, '.pi', 'sessions', 'nostat.jsonl')
+      const terminal = mkItems([{ user: 'hi', answer: 'hello' }])
+      host.sessions.set(file, {
+        row: { sessionFile: file, projectId: dir, title: 'ext', createdAt: 1, updatedAt: 1, firstMessage: 'hi' },
+        items: terminal,
+        running: false,
+        model: 'm',
+        thinking: 'high',
+      })
+      clock = 1000
+      hub.onAppEvent(slotEvent(file, { type: 'run', phase: 'idle' }))
+      clock = 62_000 // past slot-quiet; file still missing -> seed stamps nostat: (unknown)
+      expect(await hub.onWatchTick(new Map())).toEqual([])
+      await mkdir(join(dir, '.pi', 'sessions'), { recursive: true })
+      await touch(file, mkItems([{ user: 'hi', answer: 'hello' }, { user: 'ep work', answer: 'thinking', stop: false }]), 63_000)
+      clock = 68_000 // past the 5s seed gate; real stamp now differs from unknown
+      const st = await stat(file)
+      const stamps = new Map([[normalizeSessionFileKey(file), `${st.mtimeMs}:${st.size}`]])
+      expect(await hub.onWatchTick(stamps)).toEqual([{ sessionFile: file, running: true }])
     })
 
     it('watch tick does not clobber a slot that activated while its disk read was in flight', async () => {

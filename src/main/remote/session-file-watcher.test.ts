@@ -129,6 +129,47 @@ describe('SessionFileWatcher', () => {
     expect(seen).toEqual([file, fresh, fresh])
   })
 
+  it('fans reconcile out to every target observing the same file (batch 4A review)', async () => {
+    const seen1: string[] = []
+    const seen2: string[] = []
+    cleanups.push(registerExternalChangeTarget(target({
+      onExternalChange: async (f) => { seen1.push(f); return { status: 'processed' } },
+    })))
+    cleanups.push(registerExternalChangeTarget(target({
+      onExternalChange: async (f) => { seen2.push(f); return { status: 'processed' } },
+    })))
+    const w = new SessionFileWatcher(() => {}, () => clock)
+    await w.tick()
+    expect(seen1).toEqual([file])
+    expect(seen2).toEqual([file])
+  })
+
+  it('discovery rotates past MAX_DISCOVERY_DIRS_PER_TICK dirs instead of starving the tail (batch 4A review)', async () => {
+    const root = join(dir, 'many-slugs')
+    const observed: string[] = []
+    for (let i = 0; i < 130; i++) {
+      const d = join(root, `slug${i}`)
+      await mkdir(d, { recursive: true })
+      const f = join(d, 'obs.jsonl')
+      await writeFile(f, 'x', 'utf8')
+      await utimes(f, new Date(0), new Date(0))
+      observed.push(f)
+    }
+    const seen: string[] = []
+    const t = target({
+      observedSessionFiles: () => observed,
+      onExternalChange: async (f) => { seen.push(f); return { status: 'processed', signal: { sessionFile: f, running: true } } },
+    })
+    const w = watcher(t)
+    await w.tick() // scans dirs 0..127 (cap), cursor advances past them
+    const fresh = join(root, 'slug129', '2026-12-13T15-00-00-000Z_fresh.jsonl')
+    await writeFile(fresh, 'ep', 'utf8')
+    await utimes(fresh, new Date(99999), new Date(99999))
+    clock = 100_000
+    await w.tick() // rotation starts at dir 128 -> slug129 scanned this tick
+    expect(seen).toContain(fresh)
+  })
+
   it('re-reads at most once per 5s per file, and unchanged stamps never reset the gate', async () => {
     const t = target()
     const w = watcher(t)
