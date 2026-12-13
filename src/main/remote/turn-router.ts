@@ -669,7 +669,15 @@ export class TurnRouter {
       if (prior.state === 'admitted') return { routed: true, outcome: prior.outcome, images: [] }
       throw new BridgeClientError(prior.code, prior.message)
     }
-    const probe = await this.bridge().probeForMutation(input.sessionFile)
+    let probe = await this.bridge().probeForMutation(input.sessionFile)
+    if (probe.state === 'unverified' && probe.reason?.includes('deadline')) {
+      // Transient load can starve the first (cold-identity) probe past its
+      // budget while the abandoned identity read still warms the cache;
+      // one bounded retry turns that into a verified-owner instead of a
+      // misleading legacy fallback (T10 UAT 2026-12-13).
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      probe = await this.bridge().probeForMutation(input.sessionFile)
+    }
     if (probe.state !== 'verified-owner') return { routed: false }
     const images = await this.normalizeImages(input.text, probe.attachmentStoreDir, input.imageBaseDir)
     const req: OwnerPromptRequest = {
@@ -740,7 +748,11 @@ export class TurnRouter {
   async tryAbort(input: TryAbortInput): Promise<TryAbortResult> {
     if (!this.enabled() || !input.clientCap) return { routed: false }
     if (input.authorize) await input.authorize(preliminaryAbortReq(input))
-    const probe = await this.bridge().probeForMutation(input.sessionFile)
+    let probe = await this.bridge().probeForMutation(input.sessionFile)
+    if (probe.state === 'unverified' && probe.reason?.includes('deadline')) {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      probe = await this.bridge().probeForMutation(input.sessionFile)
+    }
     if (probe.state !== 'verified-owner') return { routed: false }
     const req: OwnerAbortRequest = {
       sessionFile: input.sessionFile,
