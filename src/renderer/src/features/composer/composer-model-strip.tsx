@@ -4,8 +4,8 @@ import { ChevronDown, Loader2 } from '@renderer/components/icons'
 import { cn } from '@renderer/lib/utils'
 import { formatModelChip, formatThinkingChip } from '@renderer/lib/format-run-display'
 import { useUIStore } from '@renderer/stores/ui-store'
-import { sessionFilesEqual } from '@renderer/lib/session-file-key'
-import { peekPendingModelSwitch, subscribePendingModelSwitch } from './model-picker'
+import { normalizeSessionFileKey } from '@renderer/lib/session-file-key'
+import { peekPendingModelSwitches, subscribePendingModelSwitch } from './model-picker'
 
 /** Bottom-right of the composer: model and thinking level, each opening its own menu upwards. */
 function ComposerModelStripImpl({
@@ -28,12 +28,11 @@ function ComposerModelStripImpl({
   // the requested model + a spinner until the runtime acks; on error/timeout the pending
   // record clears and this falls back to the confirmed store model. Only shown for the
   // session the switch belongs to — a switch for another session never relabels this chip.
-  const pendingSwitch = useSyncExternalStore(subscribePendingModelSwitch, peekPendingModelSwitch)
+  const pendingSwitches = useSyncExternalStore(subscribePendingModelSwitch, peekPendingModelSwitches)
   const historySessionFile = useUIStore((s) => s.historySessionFile)
-  const switching =
-    pendingSwitch && historySessionFile && sessionFilesEqual(pendingSwitch.sessionFile, historySessionFile)
-      ? pendingSwitch
-      : null
+  const switching = historySessionFile
+    ? (pendingSwitches.get(normalizeSessionFileKey(historySessionFile) ?? historySessionFile) ?? null)
+    : null
   const modelLabel = formatModelChip(switching ? switching.requestedModel : model)
   const thinkLabel = formatThinkingChip(thinkingLevel)
 

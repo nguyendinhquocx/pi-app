@@ -16,7 +16,7 @@ import {
   refreshAvailableModels,
   subscribeAvailableModels,
 } from '@renderer/lib/available-models-cache'
-import { sessionFilesEqual } from '@renderer/lib/session-file-key'
+import { normalizeSessionFileKey, sessionFilesEqual } from '@renderer/lib/session-file-key'
 import { commitSessionDisplayMeta } from '@renderer/lib/session-display-meta'
 import { boundThinkingLevelFor, loadModelThinkingBindings } from '@renderer/lib/model-thinking-bindings'
 import { curatedModelRows, splitModelId } from '@shared/remote/model-curation'
@@ -34,25 +34,41 @@ type ModelRow = { id: string; provider: string; name?: string; available?: boole
 // on timeout/error the pending record clears and the chip falls back to the still-current
 // store model (revert) with an error toast. The store model is never optimistically
 // overwritten, so revert needs no rollback write.
+//
+// Review hardening: pending switches are tracked PER SESSION (a pick in session B must
+// not invalidate an in-flight switch for session A — they settle independently), and a
+// late ack landing after the timeout still reconciles that session's store model
+// silently, so the chip converges to the runtime truth instead of showing the old model
+// while prompts actually send with the new one.
 export type PendingModelSwitch = {
   token: number
   sessionFile: string
   requestedModel: string
 }
 let modelSwitchToken = 0
-let pendingModelSwitch: PendingModelSwitch | null = null
+/** Latest issued token per session key: a superseded request (newer pick for the same
+ *  session) may not write anything, whenever it settles. */
+const latestTokenBySession = new Map<string, number>()
+let pendingBySession: ReadonlyMap<string, PendingModelSwitch> = new Map()
 const pendingSwitchListeners = new Set<() => void>()
 
 /** How long a pick may wait for the runtime ack before reverting the chip + erroring. */
 export const MODEL_SWITCH_TIMEOUT_MS = 15_000
 
-function setPendingSwitchRecord(next: PendingModelSwitch | null): void {
-  pendingModelSwitch = next
+function pendingKey(sessionFile: string): string {
+  return normalizeSessionFileKey(sessionFile) ?? sessionFile
+}
+
+function setPendingForSession(key: string, next: PendingModelSwitch | null): void {
+  const map = new Map(pendingBySession)
+  if (next) map.set(key, next)
+  else map.delete(key)
+  pendingBySession = map
   for (const listener of pendingSwitchListeners) listener()
 }
 
-function clearPendingSwitchIfToken(token: number): void {
-  if (pendingModelSwitch?.token === token) setPendingSwitchRecord(null)
+function clearPendingSwitchIfToken(key: string, token: number): void {
+  if (pendingBySession.get(key)?.token === token) setPendingForSession(key, null)
 }
 
 /** Subscribe to pending-switch changes (composer chip + reopened picker rows). */
@@ -63,9 +79,14 @@ export function subscribePendingModelSwitch(listener: () => void): () => void {
   }
 }
 
-/** Current pending switch snapshot (stable identity until it changes). */
-export function peekPendingModelSwitch(): PendingModelSwitch | null {
-  return pendingModelSwitch
+/** All pending switches by normalized session key (stable identity until any change). */
+export function peekPendingModelSwitches(): ReadonlyMap<string, PendingModelSwitch> {
+  return pendingBySession
+}
+
+/** The pending switch for one session, if any. */
+export function peekPendingModelSwitch(sessionFile: string): PendingModelSwitch | null {
+  return pendingBySession.get(pendingKey(sessionFile)) ?? null
 }
 
 export function ModelPicker() {
@@ -75,11 +96,10 @@ export function ModelPicker() {
   const currentModel = useUIStore((s) => s.runState.model)
   const sessionFile = useUIStore((s) => s.historySessionFile)
   const [models, setModels] = useState<ModelRow[]>(() => peekAvailableModels())
-  const pendingSwitch = useSyncExternalStore(subscribePendingModelSwitch, peekPendingModelSwitch)
-  const pendingModel =
-    pendingSwitch && sessionFile && sessionFilesEqual(pendingSwitch.sessionFile, sessionFile)
-      ? pendingSwitch.requestedModel
-      : null
+  const pendingSwitches = useSyncExternalStore(subscribePendingModelSwitch, peekPendingModelSwitches)
+  const pendingModel = sessionFile
+    ? (pendingSwitches.get(pendingKey(sessionFile))?.requestedModel ?? null)
+    : null
   const [activeIndex, setActiveIndex] = useState(0)
   const listRef = useRef<HTMLDivElement>(null)
 
@@ -152,44 +172,64 @@ export function ModelPicker() {
     }
     const targetFile = sessionFile
     // Close the picker NOW (batch 4C): the composer chip carries the pending/switching
-    // state from here until the runtime acks. The request may settle after the session
-    // switched or a newer pick landed: token + session guards ignore stale results.
+    // state from here until the runtime acks. Pending/token are PER SESSION: a pick in
+    // another session neither replaces nor invalidates this switch; a newer pick for
+    // THIS session supersedes (its token becomes the latest for the key).
+    const key = pendingKey(targetFile)
     const token = ++modelSwitchToken
-    setPendingSwitchRecord({ token, sessionFile: targetFile, requestedModel })
+    latestTokenBySession.set(key, token)
+    setPendingForSession(key, { token, sessionFile: targetFile, requestedModel })
     setOpen(false)
     const { provider, modelId } = splitModelId(requestedModel)
+    const invokePromise = ipcClient.invoke('model.set', {
+      sessionId: '',
+      sessionFile: targetFile,
+      provider,
+      modelId,
+    })
     let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    // Late-ack reconciliation (review batch 4C): the timeout below only reverts the
+    // LABEL — the IPC cannot be cancelled, so if the runtime completes the switch after
+    // the timeout, its unsettled promise still resolves here. Apply that session's
+    // confirmed model silently (no second toast: the user already saw the timeout
+    // error) so chip/store converge to the runtime truth. Guarded by the per-session
+    // latest token: a superseded request writes nothing whenever it lands.
+    invokePromise.then(
+      (lateResponse) => {
+        if (!timedOut || latestTokenBySession.get(key) !== token) return
+        const actualModel = lateResponse.modelId || requestedModel
+        useUIStore.getState().setSessionRunState(targetFile, { model: actualModel })
+        commitSessionDisplayMeta(targetFile, { model: actualModel })
+      },
+      () => {},
+    )
     try {
       const response = await Promise.race([
-        ipcClient.invoke('model.set', {
-          sessionId: '',
-          sessionFile: targetFile,
-          provider,
-          modelId,
-        }),
+        invokePromise,
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(t('composer:switchModelTimeout', { key: requestedModel }))),
-            MODEL_SWITCH_TIMEOUT_MS,
-          )
+          timer = setTimeout(() => {
+            timedOut = true
+            reject(new Error(t('composer:switchModelTimeout', { key: requestedModel })))
+          }, MODEL_SWITCH_TIMEOUT_MS)
         }),
       ])
-      if (token !== modelSwitchToken) return
+      if (latestTokenBySession.get(key) !== token) return
       const actualModel = response.modelId || requestedModel
       // The confirmed model belongs to the session it was set on, even if the view moved on.
       useUIStore.getState().setSessionRunState(targetFile, { model: actualModel })
       commitSessionDisplayMeta(targetFile, { model: actualModel })
-      clearPendingSwitchIfToken(token)
+      clearPendingSwitchIfToken(key, token)
       const now = useUIStore.getState()
       if (!sessionFilesEqual(now.historySessionFile, targetFile)) return
       // Boot guard silences toast.success for the first 22s after launch; a
       // user-initiated model switch must still confirm visibly.
       userActionToast.success(t('composer:switchedModel', { key: actualModel }))
     } catch (e) {
-      if (token !== modelSwitchToken) return
+      if (latestTokenBySession.get(key) !== token) return
       // Revert: clearing the pending record drops the chip back to the store model,
-      // which was never overwritten optimistically.
-      clearPendingSwitchIfToken(token)
+      // which was never overwritten optimistically. (A late ack reconciles above.)
+      clearPendingSwitchIfToken(key, token)
       const now = useUIStore.getState()
       if (!sessionFilesEqual(now.historySessionFile, targetFile)) return
       console.error('model.set failed:', e)
@@ -266,7 +306,9 @@ export function ModelPicker() {
                 <span className={cn('min-w-0 flex-1 truncate text-[12.5px]', selected ? 'font-medium text-foreground' : 'text-foreground/85')}>
                   {row.label}
                 </span>
-                {pending && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />}
+                {/* No spinner in the picker (review batch 4C): switching state lives on
+                    the composer chip; this row is only disabled + aria-busy if the picker
+                    is reopened mid-switch. */}
               </button>
             )
           })

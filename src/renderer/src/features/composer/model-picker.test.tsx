@@ -176,12 +176,12 @@ describe('ModelPicker runtime confirmation', () => {
     expect(useUIStore.getState().modelPickerOpen).toBe(false)
     expect(screen.queryByRole('button', { name: /gpt\/new/i })).toBeNull()
     expect(useUIStore.getState().runState.model).toBe('anthropic/old')
-    expect(peekPendingModelSwitch()?.requestedModel).toBe('openai/gpt/new')
-    expect(peekPendingModelSwitch()?.sessionFile).toBe('C:/sessions/one.jsonl')
+    expect(peekPendingModelSwitch('C:/sessions/one.jsonl')?.requestedModel).toBe('openai/gpt/new')
+    expect(peekPendingModelSwitch('C:/sessions/one.jsonl')?.sessionFile).toBe('C:/sessions/one.jsonl')
 
     confirmSwitch?.({ modelId: 'openai/gpt/new' })
     await waitFor(() => expect(useUIStore.getState().runState.model).toBe('openai/gpt/new'))
-    await waitFor(() => expect(peekPendingModelSwitch()).toBeNull())
+    await waitFor(() => expect(peekPendingModelSwitch('C:/sessions/one.jsonl')).toBeNull())
   })
 
   it('stores a new-session preselection without touching a running Worker', async () => {
@@ -217,7 +217,7 @@ describe('ModelPicker runtime confirmation', () => {
     // Picker đã đóng ngay từ lúc chọn và KHÔNG mở lại khi lỗi: pending clear → chip
     // revert về mô hình cũ (store chưa từng bị ghi đè), lỗi báo qua toast.
     expect(useUIStore.getState().modelPickerOpen).toBe(false)
-    expect(peekPendingModelSwitch()).toBeNull()
+    expect(peekPendingModelSwitch('C:/sessions/one.jsonl')).toBeNull()
     expect(toastSpies.error).toHaveBeenCalledWith('provider rejected model')
   })
 
@@ -236,14 +236,14 @@ describe('ModelPicker runtime confirmation', () => {
     try {
       fireEvent.click(row)
       expect(useUIStore.getState().modelPickerOpen).toBe(false)
-      expect(peekPendingModelSwitch()?.requestedModel).toBe('openai/gpt/new')
+      expect(peekPendingModelSwitch('C:/sessions/one.jsonl')?.requestedModel).toBe('openai/gpt/new')
       await act(async () => {
         vi.advanceTimersByTime(MODEL_SWITCH_TIMEOUT_MS + 1)
       })
     } finally {
       vi.useRealTimers()
     }
-    await waitFor(() => expect(peekPendingModelSwitch()).toBeNull())
+    await waitFor(() => expect(peekPendingModelSwitch('C:/sessions/one.jsonl')).toBeNull())
     expect(useUIStore.getState().runState.model).toBe('anthropic/old')
     expect(toastSpies.error).toHaveBeenCalled()
   })
@@ -350,5 +350,109 @@ describe('ModelPicker runtime confirmation', () => {
     await waitFor(() =>
       expect(userActionToastMock.success).toHaveBeenCalledWith(expect.stringContaining('openai/gpt-next')),
     )
+  })
+
+  it('switches in two sessions settle independently — a pick in B does not invalidate A (batch 4C review)', async () => {
+    const sets: Array<{ sessionFile: string; resolve: (v: { modelId: string }) => void }> = []
+    invoke.mockImplementation(async (method, params) => {
+      if (method === 'model.list') {
+        return { models: [
+          { provider: 'openai', id: 'gpt/new', available: true },
+          { provider: 'openai', id: 'gpt-next', available: true },
+        ] }
+      }
+      if (method === 'model.set') {
+        return await new Promise<{ modelId: string }>((resolve) => {
+          sets.push({ sessionFile: (params as { sessionFile: string }).sessionFile, resolve })
+        })
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    render(<ModelPicker />)
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
+    expect(peekPendingModelSwitch('C:/sessions/one.jsonl')?.requestedModel).toBe('openai/gpt/new')
+
+    // Chuyển sang session hai và chọn model khác TRƯỚC khi lượt của session một ack.
+    useUIStore.setState({
+      historySessionFile: 'C:/sessions/two.jsonl',
+      runState: { ...useUIStore.getState().runState, model: 'anthropic/b' },
+      modelPickerOpen: true,
+    })
+    fireEvent.click(await screen.findByRole('button', { name: /gpt-next/i }))
+    expect(sets.map((s) => s.sessionFile)).toEqual(['C:/sessions/one.jsonl', 'C:/sessions/two.jsonl'])
+    expect(peekPendingModelSwitch('C:/sessions/two.jsonl')?.requestedModel).toBe('openai/gpt-next')
+
+    // Ack của session một về sau: phải settle độc lập (pending một clear), không toast
+    // (đang xem session hai), runState của session hai không bị đụng.
+    sets[0]?.resolve({ modelId: 'openai/gpt/new' })
+    await waitFor(() => expect(peekPendingModelSwitch('C:/sessions/one.jsonl')).toBeNull())
+    expect(peekPendingModelSwitch('C:/sessions/two.jsonl')).not.toBeNull()
+    expect(useUIStore.getState().runState.model).toBe('anthropic/b')
+    expect(userActionToastMock.success).not.toHaveBeenCalled()
+
+    sets[1]?.resolve({ modelId: 'openai/gpt-next' })
+    await waitFor(() => expect(peekPendingModelSwitch('C:/sessions/two.jsonl')).toBeNull())
+    await waitFor(() =>
+      expect(userActionToastMock.success).toHaveBeenCalledWith(expect.stringContaining('openai/gpt-next')),
+    )
+  })
+
+  it('a late ack after timeout silently reconciles the session model (batch 4C review)', async () => {
+    let resolveSet: ((value: { modelId: string }) => void) | undefined
+    invoke.mockImplementation(async (method) => {
+      if (method === 'model.list') {
+        return { models: [{ provider: 'openai', id: 'gpt/new', available: true }] }
+      }
+      if (method === 'model.set') {
+        return await new Promise<{ modelId: string }>((resolve) => { resolveSet = resolve })
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    render(<ModelPicker />)
+    const row = await screen.findByRole('button', { name: /gpt\/new/i })
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(row)
+      await act(async () => {
+        vi.advanceTimersByTime(MODEL_SWITCH_TIMEOUT_MS + 1)
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    // Timeout: nhãn revert + báo lỗi như cũ...
+    await waitFor(() => expect(peekPendingModelSwitch('C:/sessions/one.jsonl')).toBeNull())
+    expect(useUIStore.getState().runState.model).toBe('anthropic/old')
+    expect(toastSpies.error).toHaveBeenCalled()
+    // ...nhưng runtime thật sự hoàn tất sau đó: store phải hội tụ về model đã chuyển
+    // thật, không kẹt ở model cũ trong khi prompt gửi bằng model mới.
+    resolveSet?.({ modelId: 'openai/gpt/new' })
+    await waitFor(() => expect(useUIStore.getState().runState.model).toBe('openai/gpt/new'))
+  })
+
+  it('reopened picker shows no spinner for the pending row (batch 4C review)', async () => {
+    let resolveSet: ((value: { modelId: string }) => void) | undefined
+    invoke.mockImplementation(async (method) => {
+      if (method === 'model.list') {
+        return { models: [{ provider: 'openai', id: 'gpt/new', available: true }] }
+      }
+      if (method === 'model.set') {
+        return await new Promise<{ modelId: string }>((resolve) => { resolveSet = resolve })
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+
+    render(<ModelPicker />)
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
+    expect(useUIStore.getState().modelPickerOpen).toBe(false)
+
+    // Mở lại picker khi request còn treo: row pending chỉ disabled/aria-busy, không spinner.
+    useUIStore.setState({ modelPickerOpen: true })
+    const row = await screen.findByRole('button', { name: /gpt\/new/i })
+    expect(row).toBeDisabled()
+    expect(document.querySelector('.composer-popover .animate-spin')).toBeNull()
+    resolveSet?.({ modelId: 'openai/gpt/new' })
+    await waitFor(() => expect(useUIStore.getState().runState.model).toBe('openai/gpt/new'))
   })
 })
