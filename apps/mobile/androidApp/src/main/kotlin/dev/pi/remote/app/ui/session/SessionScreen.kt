@@ -130,6 +130,14 @@ fun latestTurnMeta(turns: List<Turn>): TurnMetaInfo {
     return TurnMetaInfo(model, thinking)
 }
 
+/** Composer model label source (web parity): explicit pick, then newest turn meta, then host state, then catalog selection. */
+fun effectiveComposerModel(picked: String?, latestMetaModel: String?, stateModel: String?, selectedModel: String?): String? =
+    picked ?: latestMetaModel ?: stateModel ?: selectedModel
+
+/** Composer thinking label source (web parity): explicit pick, then host state/selection, then newest turn meta. */
+fun effectiveComposerThinking(picked: String?, stateThinking: String?, selectedThinking: String?, latestMetaThinking: String?): String? =
+    picked ?: stateThinking ?: selectedThinking ?: latestMetaThinking
+
 @Composable
 fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit, onOpenSession: (String) -> Unit = {}) {
     val sessionId = remember(sessionKey) { canonicalSessionKey(sessionKey) }
@@ -149,13 +157,25 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     var sheet by remember { mutableStateOf<String?>(null) }
     var caps by remember { mutableStateOf<List<CapabilityRow>>(emptyList()) }
     var cache by remember { mutableStateOf<String?>(null) }
-    var models by remember { mutableStateOf<ModelListResult?>(null) }
+    var models by remember(sessionKey) { mutableStateOf<ModelListResult?>(null) }
     // Explicit picks this session (web-style pending override): the composer label follows the
     // pick immediately instead of the last recorded turn meta; cleared once the host confirms.
     var pickedModel by remember(sessionKey) { mutableStateOf<String?>(null) }
     var pickedThinking by remember(sessionKey) { mutableStateOf<String?>(null) }
-    LaunchedEffect(pickedModel, models?.current) { if (pickedModel != null && pickedModel == models?.current) pickedModel = null }
-    LaunchedEffect(pickedThinking, models?.thinking) { if (pickedThinking != null && pickedThinking == models?.thinking) pickedThinking = null }
+    val parentMeta = remember(timeline) { latestTurnMeta(timeline?.turns.orEmpty()) }
+    // Picked overrides stand until the value shown WITHOUT them (web composite — model:
+    // latestTurnMeta ?: host state ?: selection; thinking: host state ?: selection ?: turn meta)
+    // equals the pick itself (host confirmed or a new turn stamped it). Clearing any earlier
+    // (e.g. against an optimistic copy of models.current) reverts the composer label to stale
+    // turn meta in history/running sessions — post-handoff review P1.
+    LaunchedEffect(pickedModel, parentMeta.model, timeline?.state?.model, models?.current) {
+        val composite = parentMeta.model ?: timeline?.state?.model ?: models?.current
+        if (pickedModel != null && pickedModel == composite) pickedModel = null
+    }
+    LaunchedEffect(pickedThinking, timeline?.state?.thinking, models?.thinking, parentMeta.thinking) {
+        val composite = timeline?.state?.thinking ?: models?.thinking ?: parentMeta.thinking
+        if (pickedThinking != null && pickedThinking == composite) pickedThinking = null
+    }
     var deferred by remember { mutableStateOf(setOf<String>()) }
     val context = LocalContext.current
     val attachments = remember(sessionKey) { mutableStateListOf<Attachment>() }
@@ -298,7 +318,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val slash = remember(commands, builtinDesc) { commands?.let { slashItems(it, builtinDesc) } }
     fun runBuiltin(name: String) {
         when (name) {
-            "/model" -> { sheet = "model"; scope.launch { models = repo.models(sessionKey) } }
+            "/model" -> { sheet = "model"; scope.launch { repo.models(sessionKey)?.let { models = it } } }
             "/thinking" -> scope.launch { repo.models(sessionKey)?.let { models = it }; sheet = "thinking" }
             "/tools" -> sheet = "tools"
             "/new" -> {
@@ -482,7 +502,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         },
         onModel = {
             sheet = "model"
-            scope.launch { models = repo.models(sessionKey) }
+            scope.launch { repo.models(sessionKey)?.let { models = it } }
         },
         onThinkingSheet = {
             // Open after the catalog lands so levels are never picked blind from a stale/empty list.
@@ -571,9 +591,9 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         )
         "model" -> ModelSheet(
             models, repo.canWrite,
+            currentOverride = effectiveComposerModel(pickedModel, parentMeta.model, timeline?.state?.model, models?.current),
             onModel = { id ->
                 pickedModel = id
-                models = models?.copy(current = id)
                 scope.launch { repo.setModel(sessionKey, id) }
                 // Single-choice action like the desktop picker: close immediately on pick.
                 sheet = null
@@ -581,10 +601,9 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             onDismiss = { sheet = null },
         )
         "thinking" -> ThinkingSheet(
-            models?.thinking ?: timeline?.state?.thinking, models?.availableThinking.orEmpty(), repo.canWrite,
+            effectiveComposerThinking(pickedThinking, timeline?.state?.thinking, models?.thinking, parentMeta.thinking), models?.availableThinking.orEmpty(), repo.canWrite,
             onCommit = { level ->
                 pickedThinking = level
-                models = models?.copy(thinking = level)
                 scope.launch { repo.setThinking(sessionKey, level) }
             },
             onDismiss = { sheet = null },
@@ -784,8 +803,8 @@ fun SessionContent(
                 running = running,
                 enabled = canWrite && sessionReady && connection is HostConnection.State.Ready,
                 editable = canWrite,
-                modelLabel = (pickedModel ?: latestMeta.model ?: state?.model ?: selectedModel)?.substringAfter('/')?.ifEmpty { null } ?: stringResource(R.string.model),
-                thinkingLabel = thinkingLabel(pickedThinking ?: latestMeta.thinking ?: state?.thinking ?: selectedThinking),
+                modelLabel = effectiveComposerModel(pickedModel, latestMeta.model, state?.model, selectedModel)?.substringAfter('/')?.ifEmpty { null } ?: stringResource(R.string.model),
+                thinkingLabel = thinkingLabel(effectiveComposerThinking(pickedThinking, state?.thinking, selectedThinking, latestMeta.thinking)),
                 onThinking = onThinkingSheet,
                 toolsOn = toolsOn,
                 queue = state?.queue,

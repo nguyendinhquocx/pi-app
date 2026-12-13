@@ -2,6 +2,8 @@ package dev.pi.remote.app
 
 import dev.pi.remote.app.ui.inbox.normalizeSearchText
 import dev.pi.remote.app.ui.inbox.sessionMatchesQuery
+import dev.pi.remote.app.ui.session.effectiveComposerModel
+import dev.pi.remote.app.ui.session.effectiveComposerThinking
 import dev.pi.remote.app.ui.session.latestTurnMeta
 import dev.pi.remote.app.ui.session.modelPickerRows
 import dev.pi.remote.app.ui.session.modelRowLabel
@@ -88,6 +90,45 @@ class UiBatchTest {
         assertEquals("gpt-6-luna [openai-codex]", modelRowLabel(ModelInfo("openai-codex/gpt-6-luna", provider = "openai-codex")))
         assertEquals("glm-5.3-flash [zai]", modelRowLabel(ModelInfo("zai/glm-5.3-flash")))
         assertEquals("plain", modelRowLabel(ModelInfo("plain")))
+    }
+
+    @Test fun composerModelChainPickedBeatsStaleTurnMeta() {
+        // Post-handoff P1 regression: after an explicit pick, the composer must keep showing
+        // the pick even though the newest completed turn still carries the old model meta
+        // and the host selection has not confirmed yet.
+        assertEquals(
+            "openai-codex/gpt-6.2-sol",
+            effectiveComposerModel("openai-codex/gpt-6.2-sol", "openai-codex/gpt-6-luna", null, "openai-codex/gpt-6-luna"),
+        )
+        // No pick: turn meta wins (history sessions), then host state, then catalog selection.
+        assertEquals("a/turn", effectiveComposerModel(null, "a/turn", "a/state", "a/selected"))
+        assertEquals("a/state", effectiveComposerModel(null, null, "a/state", "a/selected"))
+        assertEquals("a/selected", effectiveComposerModel(null, null, null, "a/selected"))
+        assertEquals(null, effectiveComposerModel(null, null, null, null))
+    }
+
+    @Test fun composerThinkingChainHostBeforeTurnMeta() {
+        // Web parity: thinking prefers host state/selection over the last turn's recorded meta.
+        assertEquals("high", effectiveComposerThinking("high", "low", "low", "low"))
+        assertEquals("max", effectiveComposerThinking(null, "max", "low", "low"))
+        assertEquals("medium", effectiveComposerThinking(null, null, "medium", "low"))
+        assertEquals("low", effectiveComposerThinking(null, null, null, "low"))
+    }
+
+    @Test fun modelRowsPinOverrideOutsideList() {
+        // Effective-current override (picked / turn meta) pins even when host current-in-catalog differs.
+        val rows = modelPickerRows(
+            models("openai-codex/gpt-6-luna", "openai-codex/gpt-6.2-sol", current = "openai-codex/gpt-6-luna"),
+            currentOverride = "other/picked",
+        )
+        assertEquals("other/picked", rows.first().id)
+        assertEquals("other", rows.first().provider)
+        // Override inside curated list: no duplicate pin, override is the selected one in the sheet.
+        val inside = modelPickerRows(
+            models("openai-codex/gpt-6-luna", "openai-codex/gpt-6.2-sol", current = "openai-codex/gpt-6-luna"),
+            currentOverride = "openai-codex/gpt-6.2-sol",
+        )
+        assertEquals(listOf("openai-codex/gpt-6-luna", "openai-codex/gpt-6.2-sol"), inside.map { it.id })
     }
 
     @Test fun thinkingLevelsFollowModelCatalog() {

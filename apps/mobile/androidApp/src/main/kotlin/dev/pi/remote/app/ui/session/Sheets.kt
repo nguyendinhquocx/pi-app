@@ -231,12 +231,14 @@ fun modelRowLabel(m: ModelInfo): String {
  * intersection falls back to the full catalog, still flat. A current model outside the list
  * is pinned first (synthetic row when the catalog does not carry it).
  */
-fun modelPickerRows(models: ModelListResult?): List<ModelInfo> {
+fun modelPickerRows(models: ModelListResult?, currentOverride: String? = null): List<ModelInfo> {
     val all = models?.models.orEmpty()
     val byId = all.associateBy { it.id }
     val curated = CURATED_MODEL_IDS.mapNotNull { byId[it] }
     val base = curated.ifEmpty { all }
-    val current = models?.current?.takeIf { it.isNotBlank() }
+    // Pin the EFFECTIVE current (web pending ?? host current): a pick outside the curated list
+    // or a turn-meta model with host current=null must still show selected/pinned.
+    val current = (currentOverride?.takeIf { it.isNotBlank() } ?: models?.current)?.takeIf { it.isNotBlank() }
     if (current != null && base.none { it.id == current }) {
         val pinned = byId[current] ?: ModelInfo(id = current, name = current, provider = current.substringBefore('/').takeIf { '/' in current })
         return listOf(pinned) + base
@@ -246,9 +248,9 @@ fun modelPickerRows(models: ModelListResult?): List<ModelInfo> {
 
 /** Flat curated model picker ([modelPickerRows]); selected row is bold. Thinking has its own sheet. */
 @Composable
-fun ModelSheet(models: ModelListResult?, canWrite: Boolean, onModel: (String) -> Unit, onDismiss: () -> Unit) {
-    val rows = modelPickerRows(models)
-    val current = models?.current
+fun ModelSheet(models: ModelListResult?, canWrite: Boolean, currentOverride: String? = null, onModel: (String) -> Unit, onDismiss: () -> Unit) {
+    val rows = modelPickerRows(models, currentOverride)
+    val current = currentOverride?.takeIf { it.isNotBlank() } ?: models?.current
     PiSheet(onDismiss) {
         Column(Modifier.padding(bottom = 18.dp).heightIn(max = 600.dp).verticalScroll(rememberScrollState())) {
             if (models == null) {

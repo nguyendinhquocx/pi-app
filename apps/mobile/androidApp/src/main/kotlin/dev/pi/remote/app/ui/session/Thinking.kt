@@ -61,8 +61,11 @@ fun thinkingLevelsFor(available: List<String>): List<String> {
 /** One selectable thinking level: label (bold when current) + description, tap picks directly. */
 @Composable
 fun ThinkingSheet(current: String?, available: List<String>, canWrite: Boolean, onCommit: (String) -> Unit, onDismiss: () -> Unit) {
-    val levels = thinkingLevelsFor(available)
+    val baseLevels = thinkingLevelsFor(available)
     val selected = current ?: "off"
+    // Pin the effective current like the model picker: a level outside the model's available
+    // list still renders as the selected row instead of leaving the sheet with no selection.
+    val levels = if (selected in baseLevels) baseLevels else listOf(selected) + baseLevels
     PiSheet(onDismiss) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 18.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
             Text(stringResource(R.string.thinking), style = Pi.t.meta.copy(color = Pi.c.fg3), modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))

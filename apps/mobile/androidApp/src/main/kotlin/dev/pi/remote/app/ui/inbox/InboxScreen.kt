@@ -322,7 +322,7 @@ fun InboxContent(
                         // Searching forces groups open visually (stored collapse state untouched).
                         val closed = query.isBlank() && collapsed[p.id] == true
                         item("p-${p.id}") {
-                            ProjectHeader(p.name, list.size, closed, onToggle = { collapsed[p.id] = !closed }, onNew = if (canCreate && onNewIn != null) ({ onNewIn(p.id) }) else null)
+                            ProjectHeader(p.name, list.size, closed, onToggle = { if (query.isBlank()) collapsed[p.id] = !closed }, onNew = if (canCreate && onNewIn != null) ({ onNewIn(p.id) }) else null)
                         }
                         if (!closed) items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
@@ -330,8 +330,19 @@ fun InboxContent(
                     val temp = rest.filter { it.projectId in temporaryIds }
                     if (temp.isNotEmpty()) {
                         val closed = query.isBlank() && (collapsed[TEMPORARY] ?: true)
-                        item("p-temp") { ProjectHeader(stringResource(R.string.temporary_chats), temp.size, closed, onToggle = { collapsed[TEMPORARY] = !closed }, onNew = null) }
+                        item("p-temp") { ProjectHeader(stringResource(R.string.temporary_chats), temp.size, closed, onToggle = { if (query.isBlank()) collapsed[TEMPORARY] = !closed }, onNew = null) }
                         if (!closed) items(temp, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
+                    }
+                    // Sessions whose project is not (yet) in the project list (cache restore,
+                    // deleted project) still get a group per project id — never invisible.
+                    val knownIds = regular.map { it.id }.toSet() + temporaryIds
+                    val orphanGroups = rest.filter { it.projectId !in knownIds }.groupBy { it.projectId }
+                        .entries.sortedByDescending { e -> e.value.maxOf { it.updatedAt } }
+                    for ((pid, list) in orphanGroups) {
+                        val key = "orphan-$pid"
+                        val closed = query.isBlank() && collapsed[key] == true
+                        item("p-$key") { ProjectHeader(pid, list.size, closed, onToggle = { if (query.isBlank()) collapsed[key] = !closed }, onNew = null) }
+                        if (!closed) items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
                 } else {
                     val buckets = rest.groupBy { dayBucket(it.updatedAt, now) }.toSortedMap()
