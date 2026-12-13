@@ -35,8 +35,9 @@
     <string name="conn_refused">Máy tính đã từ chối điện thoại này.</string>
     <string name="conn_retry">Thử lại</string>
     <string name="inbox_all">Tất cả</string>
-    <string name="inbox_needs">Cần bạn</string>
     <string name="inbox_running">Đang chạy</string>
+    <string name="inbox_search">Tìm phiên</string>
+    <string name="inbox_no_match">Không có phiên phù hợp</string>
     <string name="inbox_recent">Gần đây</string>
     <string name="inbox_empty">Chưa có phiên nào</string>
     <string name="inbox_new">Phiên mới</string>

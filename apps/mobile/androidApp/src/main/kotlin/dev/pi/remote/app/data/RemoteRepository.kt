@@ -827,7 +827,10 @@ class RemoteRepository(
                     if (retainPendingOnFailure) current.copy(status = PendingSendStatus.Unknown) else null
                 }
             }
-            SendOutcome.Failed(e.message ?: "send failed", text = text)
+            // Retry keeps the Unknown bubble as the single resend channel (same message ID):
+            // reporting Failed here would also restore the draft and offer two retries.
+            if (retainPendingOnFailure) SendOutcome.Unknown
+            else SendOutcome.Failed(e.message ?: "send failed", text = text)
         }
     }
 

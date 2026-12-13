@@ -102,8 +102,8 @@ fun categoryIcon(category: String): ImageVector = when (category) {
 }
 
 /**
- * One turn: user message → collapsed activity → answer → files touched. Completed turns show one
- * activity line (expand on tap); the running turn shows live status plus its last three steps.
+ * One turn: user message → activity → answer → files touched. Activity (thinking + tool calls)
+ * starts expanded like the web timeline, running turns included; tap collapses a settled turn.
  */
 @Composable
 fun TurnItem(turn: Turn, expanded: Boolean, divider: Long?, now: Long, mermaid: MermaidSource?, cb: TurnCallbacks) {
@@ -261,7 +261,6 @@ private fun ActivityRow(turn: Turn, expanded: Boolean, cb: TurnCallbacks) {
         PiIcon(PiIcons.ChevronRight, Pi.c.fg3, 14.dp, Modifier.rotate(angle))
         Spacer(Modifier.width(6.dp))
         Text(workedLine(turn.durationMs, turn.activity.counts), style = Pi.t.secondary.copy(color = Pi.c.fg2), modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (turn.activity.failed > 0) Text("${turn.activity.failed} ${stringResource(R.string.step_failed)}  ", style = Pi.t.meta.copy(color = Pi.c.bad))
         DiffStat(add, del)
     }
 }
@@ -276,8 +275,8 @@ private fun LiveActivity(turn: Turn, now: Long, cb: TurnCallbacks) {
         Text(listOf(stringResource(R.string.act_working), counts).filter { it.isNotEmpty() }.joinToString(" · "), style = Pi.t.secondary.copy(color = Pi.c.fg2), modifier = Modifier.weight(1f), maxLines = 1)
         elapsed?.let { Text(it, style = Pi.t.monoSmall.copy(color = Pi.c.fg3)) }
     }
-    val recent = turn.steps.filter { it !is ProseStep }.takeLast(3)
-    if (recent.isNotEmpty()) StepList(turn, recent, cb, liveId = turn.activity.live)
+    val steps = turn.steps.filter { it !is ProseStep }
+    if (steps.isNotEmpty()) StepList(turn, steps, cb, liveId = turn.activity.live)
 }
 
 @Composable
@@ -321,7 +320,7 @@ private fun StepList(turn: Turn, steps: List<Step>, cb: TurnCallbacks, liveId: S
 /** Thinking step: tap to read the reasoning; while live, its last lines show underneath. */
 @Composable
 private fun ThinkingRow(s: ThinkingStep, live: Boolean) {
-    var open by rememberSaveable(s.id) { mutableStateOf(false) }
+    var open by rememberSaveable(s.id) { mutableStateOf(true) }
     val hasText = s.text.isNotBlank()
     val angle by animateFloatAsState(if (open) 90f else 0f, label = "think")
     val line = Pi.c.line

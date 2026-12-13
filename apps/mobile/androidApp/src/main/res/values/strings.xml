@@ -36,8 +36,9 @@
     <string name="conn_refused">The computer refused this phone.</string>
     <string name="conn_retry">Retry</string>
     <string name="inbox_all">All</string>
-    <string name="inbox_needs">Needs you</string>
     <string name="inbox_running">Running</string>
+    <string name="inbox_search">Search sessions</string>
+    <string name="inbox_no_match">No matching sessions</string>
     <string name="inbox_recent">Recent</string>
     <string name="inbox_empty">No sessions yet</string>
     <string name="inbox_new">New session</string>

@@ -78,7 +78,6 @@ import androidx.compose.ui.unit.dp
 import dev.pi.remote.R
 import dev.pi.remote.app.data.RemoteRepository
 import dev.pi.remote.app.data.SendOutcome
-import dev.pi.remote.app.data.TuiNoticeState
 import dev.pi.remote.app.data.TuiSend
 import dev.pi.remote.app.theme.Pi
 import dev.pi.remote.app.theme.PiIcon
@@ -114,6 +113,23 @@ private suspend fun <T> retrying(block: suspend () -> T?): T? {
     return null
 }
 
+data class TurnMetaInfo(val model: String?, val thinking: String?)
+
+/**
+ * Newest recorded turn meta per field (mirrors web `latestTurnMeta`): model and thinking scan
+ * independently, so a newer turn carrying only one field never hides the other field's value.
+ */
+fun latestTurnMeta(turns: List<Turn>): TurnMetaInfo {
+    var model: String? = null
+    var thinking: String? = null
+    for (t in turns.asReversed()) {
+        if (model == null) model = t.meta?.model?.takeIf { it.isNotBlank() }
+        if (thinking == null) thinking = t.meta?.thinking?.takeIf { it.isNotBlank() }
+        if (model != null && thinking != null) break
+    }
+    return TurnMetaInfo(model, thinking)
+}
+
 @Composable
 fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit, onOpenSession: (String) -> Unit = {}) {
     val sessionId = remember(sessionKey) { canonicalSessionKey(sessionKey) }
@@ -130,13 +146,16 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val summary = inbox.sessions.firstOrNull { canonicalSessionKey(it.sessionKey) == sessionId }
     var draft by remember(sessionKey) { mutableStateOf(TextFieldValue("")) }
     var notice by remember { mutableStateOf<String?>(null) }
-    // TUI-inject disposition notice (spec §D). Draft + notice are memory-only state: a
-    // process restart loses both while the turn may already run in the TUI (documented).
-    var tuiNotice by remember { mutableStateOf<TuiNoticeState?>(null) }
     var sheet by remember { mutableStateOf<String?>(null) }
     var caps by remember { mutableStateOf<List<CapabilityRow>>(emptyList()) }
     var cache by remember { mutableStateOf<String?>(null) }
     var models by remember { mutableStateOf<ModelListResult?>(null) }
+    // Explicit picks this session (web-style pending override): the composer label follows the
+    // pick immediately instead of the last recorded turn meta; cleared once the host confirms.
+    var pickedModel by remember(sessionKey) { mutableStateOf<String?>(null) }
+    var pickedThinking by remember(sessionKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(pickedModel, models?.current) { if (pickedModel != null && pickedModel == models?.current) pickedModel = null }
+    LaunchedEffect(pickedThinking, models?.thinking) { if (pickedThinking != null && pickedThinking == models?.thinking) pickedThinking = null }
     var deferred by remember { mutableStateOf(setOf<String>()) }
     val context = LocalContext.current
     val attachments = remember(sessionKey) { mutableStateListOf<Attachment>() }
@@ -146,7 +165,6 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val tooLarge = stringResource(R.string.attach_too_large, "%s")
     val cameraDenied = stringResource(R.string.camera_denied)
     val attachPending = stringResource(R.string.attach_pending)
-    val sessionSyncing = stringResource(R.string.session_syncing)
 
     fun update(id: String, f: (Attachment) -> Attachment) {
         val i = attachments.indexOfFirst { it.id == id }
@@ -192,7 +210,6 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(9)) { addAll(it) }
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { addAll(it) }
     val prefs = dev.pi.remote.app.data.LocalUiPrefs.current
-    val recents by (prefs?.recentModels ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<String>()) }).collectAsState()
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     /** First send: ask for notifications so a finished run can reach the user in the background. */
     fun askNotificationsOnce() {
@@ -230,47 +247,12 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         val merged = (texts + draft.text.trim()).filter { it.isNotBlank() }.joinToString("\n")
         draft = TextFieldValue(merged, androidx.compose.ui.text.TextRange(merged.length))
     }
-    val maybeLost = stringResource(R.string.maybe_not_sent)
-    // TUI-inject copy (spec §D), resolved once per composition for use in callbacks.
+    // Send outcomes surface through the pending bubble + draft restore, never a banner.
     val tuiStopSent = stringResource(R.string.tui_stop_sent)
-    val tuiBusyCopy = stringResource(R.string.tui_busy)
-    val tuiUnknownCopy = stringResource(R.string.tui_unknown_state)
-    val tuiSlashCopy = stringResource(R.string.tui_slash_not_supported)
-    val tuiStaleCopy = stringResource(R.string.tui_stale_owner)
     val tuiNotSupportedCopy = stringResource(R.string.tui_not_supported)
-    val tuiAbortedCopy = stringResource(R.string.tui_notice_aborted)
-    val tuiScheduledCopy = stringResource(R.string.tui_notice_scheduled)
-    val tuiSteeredCopy = stringResource(R.string.tui_notice_steered)
-    val tuiFollowupCopy = stringResource(R.string.tui_notice_followup)
-    val tuiHandledCopy = stringResource(R.string.tui_notice_handled)
-    /** Definitive host rejection codes → §D copy; null keeps the host message verbatim. */
-    fun tuiCodeCopy(code: String?): String? = when (code) {
-        "busy" -> tuiBusyCopy
-        "unknown_state" -> tuiUnknownCopy
-        "slash_not_supported" -> tuiSlashCopy
-        "generation_stale", "not_owner" -> tuiStaleCopy
-        "not_supported" -> tuiNotSupportedCopy
-        "aborted_before_start" -> tuiAbortedCopy
-        else -> null
-    }
-    fun tuiDispositionCopy(kind: String): String = when (kind) {
-        "scheduled" -> tuiScheduledCopy
-        "steered" -> tuiSteeredCopy
-        "handled" -> tuiHandledCopy
-        else -> tuiFollowupCopy
-    }
-    /** Mutation rejections on TUI-owned sessions surface the §D banner copy, not raw host text. */
+    /** Mutation rejections on TUI-owned sessions surface the not-supported copy, not raw host text. */
     fun mutationFailureCopy(t: Throwable?, fallback: String): String =
         if (TuiSend.isNotSupported(t)) tuiNotSupportedCopy else fallback
-    val tuiFollowupUnverified = stringResource(R.string.tui_followup_unverified)
-    val tuiAwaitingCopy = stringResource(R.string.tui_awaiting)
-    /** Anchor of the newest answered turn; identity (not count) anchors scheduled settle. */
-    val lastAnsweredAnchor = timeline?.turns?.lastOrNull { it.answer.isNotBlank() }?.anchor
-    /** User-turn texts for exact-text followUp consumption proof (spec §D). */
-    val userTexts = timeline?.turns?.map { it.user.text }.orEmpty()
-    val userTextsNow by androidx.compose.runtime.rememberUpdatedState(userTexts)
-    /** When the current `maybe_not_sent` notice started; 60s later it escalates (spec §D). */
-    var unknownNoticeAt by remember { mutableStateOf(0L) }
     /** Restore an original send text ahead of anything typed meanwhile — never clobber it. */
     fun restoreDraftText(original: String) {
         val merged = listOf(original.trim(), draft.text.trim()).filter { it.isNotBlank() }.joinToString("\n")
@@ -283,68 +265,14 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     LaunchedEffect(sessionId, ready, summary?.updatedAt) {
         if (ready) repo.pollWriterOwner(sessionId)
     }
-    // scheduled settles when a NEW answered-turn identity appears (spec §D).
-    LaunchedEffect(lastAnsweredAnchor, tuiNotice?.kind, tuiNotice?.sentAt) {
-        val n = tuiNotice ?: return@LaunchedEffect
-        if (TuiSend.scheduledSettled(n.kind, lastAnsweredAnchor, n.lastAnsweredAnchorAtSend)) tuiNotice = null
-    }
-    // followUp-queued escalates to the unverified warning after 60s unconsumed: proof is
-    // the queued text appearing as a NEW user turn, not any reply landing (spec §D).
-    LaunchedEffect(tuiNotice?.kind, tuiNotice?.sentAt) {
-        val n = tuiNotice ?: return@LaunchedEffect
-        if (n.kind != "followUp-queued" || n.warned) return@LaunchedEffect
-        kotlinx.coroutines.delay(TuiSend.FOLLOWUP_WARN_MS)
-        val cur = tuiNotice
-        if (cur != null && cur.sentAt == n.sentAt &&
-            TuiSend.shouldWarnFollowUp(
-                kind = cur.kind,
-                sentAt = cur.sentAt,
-                warned = cur.warned,
-                consumed = TuiSend.countTextOccurrences(userTextsNow, cur.text) > cur.userTextCountAtSend,
-                now = System.currentTimeMillis(),
-            )
-        ) {
-            tuiNotice = cur.copy(warned = true)
-        }
-    }
-    // Transport-unknown notice escalates to the unverified warning at 60s FROM SEND START
-    // (spec §D) — the RPC itself may have consumed 30s of that window already.
-    LaunchedEffect(unknownNoticeAt) {
-        val at = unknownNoticeAt
-        if (at <= 0L) return@LaunchedEffect
-        val remaining = TuiSend.FOLLOWUP_WARN_MS - (System.currentTimeMillis() - at)
-        if (remaining > 0) kotlinx.coroutines.delay(remaining)
-        if (unknownNoticeAt == at && notice == maybeLost) notice = tuiUnknownCopy
-    }
-    // Waiting notice (spec §D transport row): from send start, at 5s with no ack the
-    // awaiting notice appears; at 60s from send start it escalates to unverified.
-    var awaitingSince by remember { mutableStateOf(0L) }
-    var awaitingText by remember { mutableStateOf("") }
-    LaunchedEffect(awaitingSince) {
-        val at = awaitingSince
-        if (at <= 0L) return@LaunchedEffect
-        kotlinx.coroutines.delay(5_000)
-        if (awaitingSince != at) return@LaunchedEffect
-        if (tuiNotice == null) {
-            tuiNotice = TuiNoticeState(
-                kind = "awaiting",
-                text = awaitingText,
-                sentAt = at,
-                lastAnsweredAnchorAtSend = lastAnsweredAnchor,
-                userTextCountAtSend = TuiSend.countTextOccurrences(userTextsNow, awaitingText),
-            )
-        }
-        val remaining = TuiSend.FOLLOWUP_WARN_MS - (System.currentTimeMillis() - at)
-        if (remaining > 0) kotlinx.coroutines.delay(remaining)
-        val cur = tuiNotice
-        if (awaitingSince == at && cur != null && cur.kind == "awaiting" && cur.sentAt == at && !cur.warned) {
-            tuiNotice = cur.copy(warned = true)
-        }
-    }
     LaunchedEffect(sessionKey, ready, settingsVersion) {
         if (ready) {
             caps = repo.capabilities(sessionKey)
             cache = repo.cacheWarming()
+            // Composer meta fallback needs the live selection; reset first so a previous
+            // session's catalog can never stand in for this session's.
+            models = null
+            repo.models(sessionKey)?.let { models = it }
         }
     }
     var commands by remember(sessionKey) { mutableStateOf(repo.cachedCommands(sessionKey)) }
@@ -371,7 +299,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     fun runBuiltin(name: String) {
         when (name) {
             "/model" -> { sheet = "model"; scope.launch { models = repo.models(sessionKey) } }
-            "/thinking" -> { sheet = "thinking"; scope.launch { models = repo.models(sessionKey) } }
+            "/thinking" -> scope.launch { repo.models(sessionKey)?.let { models = it }; sheet = "thinking" }
             "/tools" -> sheet = "tools"
             "/new" -> {
                 val project = summary?.projectId
@@ -394,16 +322,6 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     }
     androidx.compose.runtime.DisposableEffect(sessionId) { onDispose { repo.closeSession(sessionId) } }
 
-    val tuiNoticeText = tuiNotice?.let { n ->
-        val base = when {
-            n.kind == "awaiting" && n.warned -> tuiUnknownCopy
-            n.kind == "awaiting" -> tuiAwaitingCopy
-            n.warned -> tuiFollowupUnverified
-            else -> tuiDispositionCopy(n.kind)
-        }
-        if (n.kind != "handled" && n.kind != "aborted_before_start" && n.kind != "awaiting" && n.text.isNotBlank()) "$base — “${n.text}”" else base
-    }
-
     SessionContent(
         title = timeline?.title?.ifEmpty { null } ?: summary?.title?.ifEmpty { null } ?: stringResource(R.string.session_untitled),
         project = summary?.projectId?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty(),
@@ -414,39 +332,21 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         onDraft = { draft = it },
         notice = notice,
         writerOwnerKind = writerOwners[sessionId]?.kind,
-        tuiNoticeText = tuiNoticeText,
-        onDismissTuiNotice = { tuiNotice = null },
+        selectedModel = models?.current,
+        selectedThinking = models?.thinking,
+        pickedModel = pickedModel,
+        pickedThinking = pickedThinking,
         toolsOn = caps.count { it.enabled },
         deferredUi = deferred,
         pendingSends = pendingSends[sessionId].orEmpty(),
         sessionReady = sessionReady,
         onRetryPending = { messageId ->
             scope.launch {
-                awaitingText = pendingSends[sessionId]?.firstOrNull { it.messageId == messageId }?.text.orEmpty()
-                awaitingSince = System.currentTimeMillis()
                 when (val r = repo.retryPendingSend(sessionId, messageId)) {
-                    is SendOutcome.Sent -> {
-                        awaitingSince = 0L
-                        notice = null
-                        tuiNotice = r.disposition?.let { d ->
-                            TuiNoticeState(
-                                kind = d,
-                                text = r.text,
-                                sentAt = System.currentTimeMillis(),
-                                lastAnsweredAnchorAtSend = lastAnsweredAnchor,
-                                userTextCountAtSend = TuiSend.countTextOccurrences(userTexts, r.text),
-                            )
-                        }
-                    }
-                    SendOutcome.Unknown -> {
-                        val sendStartedAt = awaitingSince; awaitingSince = 0L
-                        notice = maybeLost
-                        unknownNoticeAt = if (sendStartedAt > 0L) sendStartedAt else System.currentTimeMillis()
-                    }
-                    SendOutcome.SessionNotReady -> { awaitingSince = 0L; notice = sessionSyncing }
+                    is SendOutcome.Sent -> notice = null
+                    // Unknown / not-ready keep the pending bubble (with its retry); no banner.
+                    SendOutcome.Unknown, SendOutcome.SessionNotReady -> Unit
                     is SendOutcome.Failed -> {
-                        awaitingSince = 0L
-                        notice = tuiCodeCopy(r.code) ?: r.message
                         // Definitive verdict: the bubble is gone — restore its text to the draft.
                         if (r.text.isNotBlank()) restoreDraftText(r.text)
                     }
@@ -484,38 +384,15 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
                     if (text.isEmpty()) return@launch
                     draft = TextFieldValue("")
                     attachments.clear()
-                    awaitingText = text
-                    awaitingSince = System.currentTimeMillis()
                     when (val r = repo.send(sessionId, text, mode)) {
-                        is SendOutcome.Sent -> {
-                            awaitingSince = 0L
-                            notice = null
-                            // Routed into the TUI (spec §D): the notice carries the disposition
-                            // (and the original text); legacy accepts clear it.
-                            tuiNotice = r.disposition?.let { d ->
-                                TuiNoticeState(
-                                    kind = d,
-                                    text = r.text.ifBlank { text },
-                                    sentAt = System.currentTimeMillis(),
-                                    lastAnsweredAnchorAtSend = lastAnsweredAnchor,
-                                    userTextCountAtSend = TuiSend.countTextOccurrences(userTexts, text),
-                                )
-                            }
-                        }
-                        SendOutcome.Unknown -> {
-                            val sendStartedAt = awaitingSince; awaitingSince = 0L
-                            notice = maybeLost
-                            unknownNoticeAt = if (sendStartedAt > 0L) sendStartedAt else System.currentTimeMillis()
-                        }
+                        is SendOutcome.Sent -> notice = null
+                        // Unknown keeps the pending bubble (with retry); no banner, no draft restore.
+                        SendOutcome.Unknown -> Unit
                         SendOutcome.SessionNotReady -> {
-                            awaitingSince = 0L
-                            notice = sessionSyncing
                             restoreDraftText(typed)
                             attachments.addAll(sent)
                         }
                         is SendOutcome.Failed -> {
-                            awaitingSince = 0L
-                            notice = tuiCodeCopy(r.code) ?: r.message
                             restoreDraftText(typed)
                             attachments.addAll(sent)
                         }
@@ -608,8 +485,8 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             scope.launch { models = repo.models(sessionKey) }
         },
         onThinkingSheet = {
-            sheet = "thinking"
-            scope.launch { models = repo.models(sessionKey) }
+            // Open after the catalog lands so levels are never picked blind from a stale/empty list.
+            scope.launch { repo.models(sessionKey)?.let { models = it }; sheet = "thinking" }
         },
         onTools = { sheet = "tools" },
         onAnswer = { resp -> scope.launch { repo.respondUi(sessionKey, resp) } },
@@ -694,9 +571,8 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         )
         "model" -> ModelSheet(
             models, repo.canWrite,
-            recents = recents,
             onModel = { id ->
-                prefs?.rememberModel(id)
+                pickedModel = id
                 models = models?.copy(current = id)
                 scope.launch { repo.setModel(sessionKey, id) }
                 // Single-choice action like the desktop picker: close immediately on pick.
@@ -707,6 +583,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         "thinking" -> ThinkingSheet(
             models?.thinking ?: timeline?.state?.thinking, models?.availableThinking.orEmpty(), repo.canWrite,
             onCommit = { level ->
+                pickedThinking = level
                 models = models?.copy(thinking = level)
                 scope.launch { repo.setThinking(sessionKey, level) }
             },
@@ -770,13 +647,18 @@ fun SessionContent(
     initialExpanded: Set<String> = emptySet(),
     /** Writer-owner display hint (spec C): `tui` adds the ownership cue to the subtitle. */
     writerOwnerKind: String? = null,
-    /** Rendered TUI disposition notice text (spec §D), null when no notice is active. */
-    tuiNoticeText: String? = null,
-    onDismissTuiNotice: () -> Unit = {},
+    /** Current model.list selection; last fallback of the composer meta chain (turn → session → selection). */
+    selectedModel: String? = null,
+    selectedThinking: String? = null,
+    /** Explicit pick this session: wins over recorded turn meta until the host confirms it. */
+    pickedModel: String? = null,
+    pickedThinking: String? = null,
 ) {
     val turns = timeline?.turns.orEmpty()
     val state = timeline?.state
+    val latestMeta = remember(turns) { latestTurnMeta(turns) }
     val running = state?.running == true || turns.lastOrNull()?.running == true
+    // Absent = expanded (web-like default); only an explicit false collapses a turn.
     val expanded = remember { mutableStateMapOf<String, Boolean>().apply { initialExpanded.forEach { put(it, true) } } }
     val now = useTicker(running)
     val scope = rememberCoroutineScope()
@@ -789,7 +671,7 @@ fun SessionContent(
     // One instance for the screen's lifetime: a fresh object per recomposition would defeat skipping on every turn.
     val callbacks = remember {
         TurnCallbacks(
-            onToggle = { id -> expanded[id] = expanded[id] != true },
+            onToggle = { id -> expanded[id] = expanded[id] == false },
             onStep = { turn, step ->
                 val tools = turn.steps.filterIsInstance<ToolStep>()
                 detail = tools to tools.indexOfFirst { it.id == step.id }
@@ -854,7 +736,6 @@ fun SessionContent(
         ) { IconAction(PiIcons.More, stringResource(R.string.panel_title), { settlePanel(-1000f) }) }
         ConnectionBanner(connection, onRetry)
         notice?.let { Banner(it) }
-        tuiNoticeText?.let { Banner(it, action = stringResource(R.string.tui_dismiss), onAction = onDismissTuiNotice) }
         if (!canWrite) Banner(stringResource(R.string.readonly))
         else if (!sessionReady && connection is HostConnection.State.Ready) Banner(stringResource(R.string.session_syncing))
 
@@ -872,7 +753,7 @@ fun SessionContent(
                     val prev = turns.getOrNull(i - 1)
                     val divider = t.startedAt?.takeIf { TimeDividers.showDivider(prev?.startedAt, it, offset) }
                     // Only the running turn reads the ticking clock; settled turns keep skipping.
-                    TurnItem(t, expanded[t.id] == true, divider, if (t.running) now else 0L, mermaid, callbacks)
+                    TurnItem(t, expanded[t.id] != false, divider, if (t.running) now else 0L, mermaid, callbacks)
                 }
                 if (timeline?.hasOlder == true) {
                     item("older") {
@@ -881,20 +762,6 @@ fun SessionContent(
                 }
                 item("pad-top") { Spacer(Modifier.height(12.dp)) }
             }
-
-            val marks = remember(turns) {
-                turns.mapIndexedNotNull { i, t -> t.user.text.takeIf { it.isNotBlank() }?.let { ScrubMark(i, it.replace(Regex("\\s+"), " ").take(80), t.startedAt) } }
-            }
-            val active by remember(marks) {
-                derivedStateOf {
-                    val bottomTurn = turns.size - 1 - (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
-                    marks.indexOfLast { it.turnIndex <= bottomTurn }.coerceAtLeast(0)
-                }
-            }
-            ScrubberRail(marks, active, onJump = { turnIndex ->
-                // Instant while dragging: the list follows the finger mark by mark.
-                scope.launch { listState.scrollToItem(turns.size - turnIndex) }
-            }, modifier = Modifier.align(Alignment.CenterEnd).padding(vertical = 12.dp))
 
             if (question == null) state?.todo?.let { TodoList(it, todoOpen, Modifier.align(Alignment.BottomCenter)) }
 
@@ -917,8 +784,8 @@ fun SessionContent(
                 running = running,
                 enabled = canWrite && sessionReady && connection is HostConnection.State.Ready,
                 editable = canWrite,
-                modelLabel = state?.model?.substringAfter('/')?.ifEmpty { null } ?: stringResource(R.string.model),
-                thinkingLabel = thinkingLabel(state?.thinking),
+                modelLabel = (pickedModel ?: latestMeta.model ?: state?.model ?: selectedModel)?.substringAfter('/')?.ifEmpty { null } ?: stringResource(R.string.model),
+                thinkingLabel = thinkingLabel(pickedThinking ?: latestMeta.thinking ?: state?.thinking ?: selectedThinking),
                 onThinking = onThinkingSheet,
                 toolsOn = toolsOn,
                 queue = state?.queue,

@@ -11,6 +11,7 @@ import dev.pi.remote.app.ui.Segmented
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,8 +26,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,8 +39,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pi.remote.R
@@ -197,6 +206,19 @@ private fun dayBucket(ms: Long, now: Long): Int {
     }
 }
 
+/** Lowercase + strip diacritics (đ→d) so the inbox filter matches regardless of case/accents. */
+fun normalizeSearchText(text: String): String {
+    val nfd = java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+    return nfd.replace('đ', 'd').replace(Regex("\\p{Mn}+"), "")
+}
+
+/** Realtime inbox filter: title or preview contains the query (case/diacritic-insensitive). */
+fun sessionMatchesQuery(s: SessionSummary, rawQuery: String): Boolean {
+    val q = normalizeSearchText(rawQuery.trim())
+    if (q.isEmpty()) return true
+    return normalizeSearchText(s.title).contains(q) || normalizeSearchText(s.preview.orEmpty()).contains(q)
+}
+
 /** Stateless inbox (also used by screenshot tests). */
 @Composable
 fun InboxContent(
@@ -216,6 +238,10 @@ fun InboxContent(
     modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(searchOpen) { if (searchOpen) focusRequester.requestFocus() }
     val collapsed = remember { mutableStateMapOf<String, Boolean>() }
     val byProject = grouping == "project"
     val temporaryIds = inbox.projects.filter { it.temporary }.map { it.id }.toSet()
@@ -223,9 +249,10 @@ fun InboxContent(
     val sessions = inbox.sessions.filter {
         byProject || filter == null || (if (filter == TEMPORARY) it.projectId in temporaryIds else it.projectId == filter)
     }
-    val needs = sessions.filter { it.status == "needsInput" || it.status == "failed" }
-    val running = sessions.filter { it.status == "running" }
-    val recent = sessions.filter { it.status == "idle" }
+    val searched = if (query.isBlank()) sessions else sessions.filter { sessionMatchesQuery(it, query) }
+    val running = searched.filter { it.status == "running" }
+    // Everything else (idle / needsInput / failed) falls into the normal time/project groups.
+    val rest = searched.filter { it.status != "running" }
     val online = connection is HostConnection.State.Ready
     val now = useTicker(running.isNotEmpty())
     val dayLabels = listOf(stringResource(R.string.bucket_today), stringResource(R.string.bucket_yesterday), stringResource(R.string.bucket_week), stringResource(R.string.bucket_older))
@@ -241,10 +268,28 @@ fun InboxContent(
                     PiIcon(PiIcons.ChevronDown, Pi.c.fg3, 14.dp)
                 }
             }
+            IconAction(PiIcons.Search, stringResource(R.string.inbox_search), onClick = {
+                searchOpen = !searchOpen
+                if (!searchOpen) query = ""
+            })
             if (canCreate) IconAction(PiIcons.Plus, stringResource(R.string.inbox_new), onNew)
             onMenu?.let { IconAction(PiIcons.More, stringResource(R.string.more), it) }
         }
         ConnectionBanner(connection, onRetry)
+        if (searchOpen) {
+            val searchLabel = stringResource(R.string.inbox_search)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(Pi.c.surface).padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    if (query.isEmpty()) Text(searchLabel, style = Pi.t.secondary.copy(color = Pi.c.fg3))
+                    BasicTextField(query, { query = it }, textStyle = Pi.t.secondary.copy(color = Pi.c.fg), cursorBrush = SolidColor(Pi.c.fg), singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(focusRequester).semantics { contentDescription = searchLabel })
+                }
+                if (query.isNotEmpty()) {
+                    Box(Modifier.size(36.dp).clickable(role = Role.Button) { query = "" }.semantics { contentDescription = searchLabel }, contentAlignment = Alignment.Center) {
+                        PiIcon(PiIcons.X, Pi.c.fg3, 16.dp)
+                    }
+                }
+            }
+        }
         if (!byProject && inbox.projects.size > 1) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 FilterTab(stringResource(R.string.inbox_all), filter == null) { filter = null }
@@ -254,45 +299,42 @@ fun InboxContent(
             Hairline()
         }
         PullRefresh(refreshing, onRefresh, Modifier.fillMaxSize()) {
-            if (sessions.isEmpty() && !byProject) {
+            if (searched.isEmpty()) {
                 // Scrollable so the empty state can be pulled too.
                 LazyColumn(Modifier.fillMaxSize()) {
                     item("empty") {
                         Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
-                            if (!inbox.loaded && online) Spinner(Pi.c.fg3, 18.dp) else Text(stringResource(R.string.inbox_empty), style = Pi.t.secondary.copy(color = Pi.c.fg3))
+                            if (!inbox.loaded && online) Spinner(Pi.c.fg3, 18.dp) else Text(stringResource(if (query.isNotBlank()) R.string.inbox_no_match else R.string.inbox_empty), style = Pi.t.secondary.copy(color = Pi.c.fg3))
                         }
                     }
                 }
                 return@PullRefresh
             }
             LazyColumn(Modifier.fillMaxSize()) {
-                if (needs.isNotEmpty()) {
-                    item("h-needs") { SectionLabel("${stringResource(R.string.inbox_needs)} · ${needs.size}") }
-                    items(needs, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = true) }
-                }
                 if (running.isNotEmpty()) {
                     item("h-run") { SectionLabel("${stringResource(R.string.inbox_running)} · ${running.size}") }
                     items(running, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = true) }
                 }
                 if (byProject) {
-                    // One collapsible group per project, idle sessions only (attention items stay on top).
+                    // One collapsible group per project (running sessions stay in their group on top).
                     for (p in regular) {
-                        val list = recent.filter { it.projectId == p.id }
-                        val closed = collapsed[p.id] == true
+                        val list = rest.filter { it.projectId == p.id }
+                        // Searching forces groups open visually (stored collapse state untouched).
+                        val closed = query.isBlank() && collapsed[p.id] == true
                         item("p-${p.id}") {
                             ProjectHeader(p.name, list.size, closed, onToggle = { collapsed[p.id] = !closed }, onNew = if (canCreate && onNewIn != null) ({ onNewIn(p.id) }) else null)
                         }
                         if (!closed) items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
                     // All desktop temporary chats in one group, folded by default.
-                    val temp = recent.filter { it.projectId in temporaryIds }
+                    val temp = rest.filter { it.projectId in temporaryIds }
                     if (temp.isNotEmpty()) {
-                        val closed = collapsed[TEMPORARY] ?: true
+                        val closed = query.isBlank() && (collapsed[TEMPORARY] ?: true)
                         item("p-temp") { ProjectHeader(stringResource(R.string.temporary_chats), temp.size, closed, onToggle = { collapsed[TEMPORARY] = !closed }, onNew = null) }
                         if (!closed) items(temp, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
                 } else {
-                    val buckets = recent.groupBy { dayBucket(it.updatedAt, now) }.toSortedMap()
+                    val buckets = rest.groupBy { dayBucket(it.updatedAt, now) }.toSortedMap()
                     for ((b, list) in buckets) {
                         item("d-$b") { SectionLabel(dayLabels[b]) }
                         items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = filter == null) }

@@ -35,8 +35,9 @@
     <string name="conn_refused">电脑拒绝了这台手机的连接。</string>
     <string name="conn_retry">重试</string>
     <string name="inbox_all">全部</string>
-    <string name="inbox_needs">需要你处理</string>
     <string name="inbox_running">运行中</string>
+    <string name="inbox_search">搜索会话</string>
+    <string name="inbox_no_match">没有匹配的会话</string>
     <string name="inbox_recent">最近</string>
     <string name="inbox_empty">还没有会话</string>
     <string name="inbox_new">新建会话</string>
