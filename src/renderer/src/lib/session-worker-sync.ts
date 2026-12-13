@@ -246,9 +246,15 @@ export function applyLiveSnapshotToView(
     return
   }
 
-  // A vacuous idle (bound:false — no desktop pool slot for this session) must not clear
-  // the watcher's running state; same principle as the `unknown` early-return above.
-  if (boundSnap.status !== 'running' && viewSessionFile && boundSnap.bound !== false) {
+  // A vacuous idle (bound:false — no desktop pool slot for this session) carries no
+  // evidence about the viewed session: ignore the sample completely, like the
+  // bootstrapping guard above. Otherwise the 2s composer poll would clear both the
+  // watcher-owned running flag and the live run/tool state for TUI-owned sessions.
+  if (boundSnap.status !== 'running' && boundSnap.bound === false) {
+    return
+  }
+
+  if (boundSnap.status !== 'running' && viewSessionFile) {
     store.reconcileSessionRuntimeIdle?.(viewSessionFile)
   }
   store.setWorkerLiveSnapshot(boundSnap)
