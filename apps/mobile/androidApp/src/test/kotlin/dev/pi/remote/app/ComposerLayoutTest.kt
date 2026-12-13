@@ -47,7 +47,7 @@ class ComposerLayoutTest {
                     Composer(
                         text = TextFieldValue("hi"), onText = {}, running = true, enabled = true,
                         modelLabel = "gemini-3.8-flash-high-preview-experimental-0925", thinkingLabel = "Extra high",
-                        toolsOn = 12, queue = null, onSend = {}, onStop = {}, onModel = {}, onTools = {},
+                        queue = null, onSend = {}, onStop = {}, onModel = {},
                     )
                 }
             }
@@ -61,6 +61,31 @@ class ComposerLayoutTest {
         // The model name keeps room to read (it ellipsizes rather than vanishing).
         val model = compose.onNodeWithText("gemini", substring = true).getBoundsInRoot()
         assertTrue("model is ${model.right - model.left} wide", model.right - model.left >= 56.dp)
+        // Thinking stays a visible text label on the narrow screen (never icon-only/clipped away).
+        val thinking = compose.onNodeWithText("Extra high").getBoundsInRoot()
+        assertTrue("thinking ends at ${thinking.right}, screen is $width", thinking.right <= width && thinking.right - thinking.left >= 36.dp)
+    }
+
+    @Test fun thinkingDefaultLabelVisible() {
+        compose.setContent {
+            PiTheme(dark = false) {
+                Box(Modifier.fillMaxSize().background(Pi.c.bg), contentAlignment = Alignment.BottomCenter) {
+                    Composer(
+                        text = TextFieldValue("hi"), onText = {}, running = true, enabled = true,
+                        modelLabel = "gemini-3.8-flash-high-preview-experimental-0925", thinkingLabel = null,
+                        queue = null, onSend = {}, onStop = {}, onModel = {},
+                    )
+                }
+            }
+        }
+        val width = compose.onRoot().getBoundsInRoot().right
+        // No level selected: the button reads "Thinking" and stays on screen next to stop/send.
+        val thinking = compose.onNodeWithText(ctx.getString(R.string.thinking)).getBoundsInRoot()
+        assertTrue("thinking ends at ${thinking.right}, screen is $width", thinking.right <= width && thinking.right - thinking.left >= 36.dp)
+        for (desc in listOf(R.string.send_steer, R.string.stop)) {
+            val b = compose.onNodeWithContentDescription(ctx.getString(desc)).getBoundsInRoot()
+            assertTrue("${ctx.getString(desc)} ends at ${b.right}, screen is $width", b.right <= width)
+        }
     }
 
     @Test fun longHostNameKeepsActions() {

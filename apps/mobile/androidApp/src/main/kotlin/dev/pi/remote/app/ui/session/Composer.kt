@@ -7,7 +7,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,7 +54,6 @@ import androidx.compose.runtime.setValue
 import dev.pi.remote.app.theme.Pi
 import dev.pi.remote.app.theme.PiIcon
 import dev.pi.remote.app.theme.PiIcons
-import dev.pi.remote.app.ui.Hairline
 import dev.pi.remote.app.ui.Spinner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -66,7 +64,8 @@ import dev.pi.remote.protocol.PromptQueue
 
 /**
  * Bottom composer. Idle: send = new prompt. Running: send steers the run, long-press queues a
- * follow-up, and the stop button aborts. Model · thinking and tools open their sheets.
+ * follow-up, and the stop button aborts. Bar: + menu (attach, commands, file mentions, tools),
+ * model and thinking pickers, send/stop.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -81,7 +80,6 @@ fun Composer(
     modelLabel: String,
     thinkingLabel: String? = null,
     onThinking: () -> Unit = {},
-    toolsOn: Int,
     queue: PromptQueue?,
     onSend: (mode: String) -> Unit,
     onStop: () -> Unit,
@@ -92,12 +90,7 @@ fun Composer(
     /** Commands for inline `/` suggestions. */
     slashItems: List<SlashItem> = emptyList(),
     onSlashPick: (SlashItem) -> Unit = {},
-    /** Open the full command panel. */
-    onCommands: () -> Unit = {},
-    /** Open the project file picker (`@` mentions). */
-    onFiles: () -> Unit = {},
     onModel: () -> Unit,
-    onTools: () -> Unit,
     attachments: List<Attachment> = emptyList(),
     onAttach: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
@@ -107,7 +100,6 @@ fun Composer(
 ) {
     val haptic = LocalHapticFeedback.current
     Column(Modifier.fillMaxWidth().background(Pi.c.bg)) {
-        Hairline()
         Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val queued = queue?.let { it.steering + it.followUp }.orEmpty()
             if (queued.isNotEmpty()) QueuedRows(queued, enabled, onDequeue)
@@ -130,52 +122,27 @@ fun Composer(
                 )
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                // Left group takes what stop / send leave. Narrow: thinking shows only its icon; the model
-                // name gives way next (ellipsis), and the group clips as a last resort.
-                BoxWithConstraints(Modifier.weight(1f)) {
-                    val compact = maxWidth < 320.dp
-                    Row(Modifier.clipToBounds(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier.size(36.dp).clip(CircleShape).clickable(enabled = editable, role = Role.Button, onClick = onAttach),
-                            contentAlignment = Alignment.Center,
-                        ) { PiIcon(PiIcons.Plus, Pi.c.fg2, 18.dp, contentDescription = stringResource(R.string.attach)) }
-                        Box(
-                            Modifier.size(36.dp).clip(CircleShape).clickable(enabled = editable, role = Role.Button, onClick = onCommands),
-                            contentAlignment = Alignment.Center,
-                        ) { PiIcon(PiIcons.Slash, Pi.c.fg2, 17.dp, contentDescription = stringResource(R.string.slash_open)) }
-                        Box(
-                            Modifier.size(36.dp).clip(CircleShape).clickable(enabled = editable, role = Role.Button, onClick = onFiles),
-                            contentAlignment = Alignment.Center,
-                        ) { PiIcon(PiIcons.At, Pi.c.fg2, 17.dp, contentDescription = stringResource(R.string.files_open)) }
-                        Row(Modifier.weight(1f, fill = false).heightIn(min = 36.dp).clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = onModel).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(modelLabel, style = Pi.t.secondary.copy(color = Pi.c.fg2), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                            Spacer(Modifier.width(4.dp))
-                            PiIcon(PiIcons.ChevronDown, Pi.c.fg3, 12.dp)
-                        }
-                        if (thinkingLabel != null) {
-                            Row(
-                                Modifier.widthIn(max = 96.dp).heightIn(min = 36.dp).clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = onThinking)
-                                    .semantics { contentDescription = thinkingLabel }.padding(horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                PiIcon(PiIcons.Bulb, Pi.c.fg3, 14.dp)
-                                if (!compact) {
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(thinkingLabel, style = Pi.t.secondary.copy(color = Pi.c.fg2), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                        val toolsDesc = stringResource(R.string.tools_count, toolsOn)
-                        Row(
-                            Modifier.heightIn(min = 36.dp).clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = onTools).semantics { contentDescription = toolsDesc }.padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            PiIcon(PiIcons.Sparkles, Pi.c.fg2, 16.dp)
-                            if (toolsOn > 0) {
-                                Spacer(Modifier.width(3.dp))
-                                Text("$toolsOn", style = Pi.t.meta.copy(color = Pi.c.fg2), maxLines = 1)
-                            }
-                        }
+                // Left group takes what stop / send leave: + (its menu also carries commands, file
+                // mentions and tools; write actions gate inside the sheet so read-only can still open
+                // Tools), the model, and the thinking level as text — always labelled, never icon-only.
+                // The model name ellipsizes first; the group clips as a last resort.
+                Row(Modifier.weight(1f).clipToBounds(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(36.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onAttach),
+                        contentAlignment = Alignment.Center,
+                    ) { PiIcon(PiIcons.Plus, Pi.c.fg2, 18.dp, contentDescription = stringResource(R.string.attach)) }
+                    Row(Modifier.weight(1f, fill = false).heightIn(min = 36.dp).clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = onModel).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(modelLabel, style = Pi.t.secondary.copy(color = Pi.c.fg2), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Spacer(Modifier.width(4.dp))
+                        PiIcon(PiIcons.ChevronDown, Pi.c.fg3, 12.dp)
+                    }
+                    val thinkingText = thinkingLabel ?: stringResource(R.string.thinking)
+                    Row(
+                        Modifier.widthIn(max = 96.dp).heightIn(min = 36.dp).clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = onThinking)
+                            .semantics { contentDescription = thinkingText }.padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(thinkingText, style = Pi.t.secondary.copy(color = Pi.c.fg2), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Spacer(Modifier.width(8.dp))

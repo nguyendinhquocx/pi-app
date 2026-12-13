@@ -176,26 +176,40 @@ fun MessageActionsSheet(
 }
 
 @Composable
-private fun ActionRow(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun ActionRow(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick).padding(horizontal = 20.dp),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 20.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Start,
     ) {
-        PiIcon(icon, Pi.c.fg2, 17.dp)
+        PiIcon(icon, if (enabled) Pi.c.fg2 else Pi.c.fg3, 17.dp)
         Spacer(Modifier.width(14.dp))
-        Text(label, style = Pi.t.body.copy(color = Pi.c.fg))
+        Text(label, style = Pi.t.body.copy(color = if (enabled) Pi.c.fg else Pi.c.fg3))
     }
 }
 
-/** Attach menu: native camera, system photo picker, any file. */
+/** Attach menu (+ button): camera, photos and files to attach, plus commands, file mentions and tools. */
 @Composable
-fun AttachSheet(onCamera: () -> Unit, onPhotos: () -> Unit, onFiles: () -> Unit, onDismiss: () -> Unit) {
+fun AttachSheet(
+    onCamera: () -> Unit,
+    onPhotos: () -> Unit,
+    onFiles: () -> Unit,
+    onDismiss: () -> Unit,
+    onCommands: (() -> Unit)? = null,
+    onMentionFiles: (() -> Unit)? = null,
+    onTools: (() -> Unit)? = null,
+    toolsOn: Int = 0,
+    /** Read-only: attach / commands / mentions stay locked; Tools still opens (it self-gates). */
+    canWrite: Boolean = true,
+) {
     PiSheet(onDismiss) {
         Column(Modifier.padding(bottom = 14.dp)) {
-            ActionRow(PiIcons.Camera, stringResource(R.string.attach_camera)) { onDismiss(); onCamera() }
-            ActionRow(PiIcons.Image, stringResource(R.string.attach_photos)) { onDismiss(); onPhotos() }
-            ActionRow(PiIcons.Paperclip, stringResource(R.string.attach_files)) { onDismiss(); onFiles() }
+            ActionRow(PiIcons.Camera, stringResource(R.string.attach_camera), enabled = canWrite) { onDismiss(); onCamera() }
+            ActionRow(PiIcons.Image, stringResource(R.string.attach_photos), enabled = canWrite) { onDismiss(); onPhotos() }
+            ActionRow(PiIcons.Paperclip, stringResource(R.string.attach_files), enabled = canWrite) { onDismiss(); onFiles() }
+            if (onCommands != null) ActionRow(PiIcons.Slash, stringResource(R.string.slash_open), enabled = canWrite) { onDismiss(); onCommands() }
+            if (onMentionFiles != null) ActionRow(PiIcons.At, stringResource(R.string.files_open), enabled = canWrite) { onDismiss(); onMentionFiles() }
+            if (onTools != null) ActionRow(PiIcons.Sparkles, stringResource(R.string.tools_count, toolsOn)) { onDismiss(); onTools() }
         }
     }
 }

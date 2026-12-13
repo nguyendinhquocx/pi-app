@@ -38,6 +38,7 @@
     <string name="inbox_all">All</string>
     <string name="inbox_running">Running</string>
     <string name="inbox_search">Search sessions</string>
+    <string name="inbox_search_clear">Clear search</string>
     <string name="inbox_no_match">No matching sessions</string>
     <string name="inbox_recent">Recent</string>
     <string name="inbox_empty">No sessions yet</string>
@@ -65,7 +66,7 @@
     <string name="more_steps">%1$d more steps</string>
     <string name="step_ok">passed</string>
     <string name="step_failed">failed</string>
-    <string name="composer_hint_idle">Continue the conversation</string>
+    <string name="composer_hint_idle">Goin nhan</string>
     <string name="composer_hint_running">Add a note — sending steers the run</string>
     <string name="composer_label">Message for pi</string>
     <string name="queued">Queued: %1$s</string>

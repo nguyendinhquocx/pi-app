@@ -60,7 +60,7 @@ class ScreenshotTest {
     private fun Session(timeline: SessionTimeline, expanded: Set<String> = emptySet(), attachments: List<Attachment> = emptyList(), draft: String = "") = SessionContent(
         title = timeline.title, project = "pi-app", timeline = timeline, connection = ready, canWrite = true,
         draft = TextFieldValue(draft), onDraft = {}, notice = null, toolsOn = 1, deferredUi = emptySet(), attachments = attachments, mermaid = null,
-        onBack = {}, onRetry = {}, onLoadOlder = {}, onSend = {}, onStop = {}, onModel = {}, onTools = {}, onAnswer = {}, onSkip = {}, onDefer = {},
+        onBack = {}, onRetry = {}, onLoadOlder = {}, onSend = {}, onStop = {}, onModel = {}, onAnswer = {}, onSkip = {}, onDefer = {},
         loadDetail = { null }, initialExpanded = expanded,
     )
 

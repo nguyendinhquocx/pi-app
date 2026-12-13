@@ -37,6 +37,7 @@
     <string name="inbox_all">全部</string>
     <string name="inbox_running">运行中</string>
     <string name="inbox_search">搜索会话</string>
+    <string name="inbox_search_clear">清除搜索</string>
     <string name="inbox_no_match">没有匹配的会话</string>
     <string name="inbox_recent">最近</string>
     <string name="inbox_empty">还没有会话</string>
@@ -64,7 +65,7 @@
     <string name="more_steps">还有 %1$d 步</string>
     <string name="step_ok">通过</string>
     <string name="step_failed">失败</string>
-    <string name="composer_hint_idle">继续对话</string>
+    <string name="composer_hint_idle">Goin nhan</string>
     <string name="composer_hint_running">补充指示，发送即 steer</string>
     <string name="composer_label">给 pi 的指示</string>
     <string name="queued">排队：%1$s</string>

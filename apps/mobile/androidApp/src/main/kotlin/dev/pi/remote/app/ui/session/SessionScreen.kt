@@ -87,6 +87,7 @@ import dev.pi.remote.app.ui.ConnectionBanner
 import dev.pi.remote.app.ui.Dot
 import dev.pi.remote.app.ui.IconAction
 import dev.pi.remote.app.ui.QuietButton
+import dev.pi.remote.app.ui.Spinner
 import dev.pi.remote.app.ui.TopBar
 import dev.pi.remote.app.ui.rich.MermaidSource
 import dev.pi.remote.app.ui.useTicker
@@ -319,7 +320,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
     fun runBuiltin(name: String) {
         when (name) {
             "/model" -> { sheet = "model"; scope.launch { repo.models(sessionKey)?.let { models = it } } }
-            "/thinking" -> scope.launch { repo.models(sessionKey)?.let { models = it }; sheet = "thinking" }
+            "/thinking" -> { sheet = "thinking"; scope.launch { repo.models(sessionKey)?.let { models = it } } }
             "/tools" -> sheet = "tools"
             "/new" -> {
                 val project = summary?.projectId
@@ -439,8 +440,6 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         },
         slashItems = slash.orEmpty(),
         onSlashPick = ::pickSlash,
-        onCommands = { commandSheet = true },
-        onFiles = { filePicker = true },
         projectPath = summary?.projectId.orEmpty(),
         stats = stats,
         usage = usage,
@@ -505,10 +504,10 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             scope.launch { repo.models(sessionKey)?.let { models = it } }
         },
         onThinkingSheet = {
-            // Open after the catalog lands so levels are never picked blind from a stale/empty list.
-            scope.launch { repo.models(sessionKey)?.let { models = it }; sheet = "thinking" }
+            // Open now (full scale until the catalog lands); the refresh updates the open sheet.
+            sheet = "thinking"
+            scope.launch { repo.models(sessionKey)?.let { models = it } }
         },
-        onTools = { sheet = "tools" },
         onAnswer = { resp -> scope.launch { repo.respondUi(sessionKey, resp) } },
         onSkip = { id -> scope.launch { repo.cancelUi(sessionKey, id) } },
         onDefer = { id -> deferred = deferred + id },
@@ -573,6 +572,11 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             onPhotos = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             onFiles = { pickFiles.launch(arrayOf("*/*")) },
             onDismiss = { attachSheet = false },
+            onCommands = { commandSheet = true },
+            onMentionFiles = { filePicker = true },
+            onTools = { sheet = "tools" },
+            toolsOn = caps.count { it.enabled },
+            canWrite = repo.canWrite,
         )
     }
 
@@ -642,8 +646,6 @@ fun SessionContent(
     onDequeue: () -> Unit = {},
     slashItems: List<SlashItem> = emptyList(),
     onSlashPick: (SlashItem) -> Unit = {},
-    onCommands: () -> Unit = {},
-    onFiles: () -> Unit = {},
     onRewind: (String) -> Unit = {},
     projectPath: String = "",
     stats: ContextStats? = null,
@@ -657,7 +659,6 @@ fun SessionContent(
     onFork: (String) -> Unit = {},
     onModel: () -> Unit,
     onThinkingSheet: () -> Unit = {},
-    onTools: () -> Unit,
     onAnswer: (UiResponse) -> Unit,
     onSkip: (String) -> Unit,
     onDefer: (String) -> Unit,
@@ -752,6 +753,7 @@ fun SessionContent(
             },
             onBack = onBack,
             backLabel = stringResource(R.string.back),
+            showHairline = false,
         ) { IconAction(PiIcons.More, stringResource(R.string.panel_title), { settlePanel(-1000f) }) }
         ConnectionBanner(connection, onRetry)
         notice?.let { Banner(it) }
@@ -782,6 +784,16 @@ fun SessionContent(
                 item("pad-top") { Spacer(Modifier.height(12.dp)) }
             }
 
+            // Navigated in already; until the timeline lands the area must say so, not sit blank.
+            // Offline the connection banner owns the explanation — no fake "syncing" spinner then.
+            if ((timeline == null || (!sessionReady && turns.isEmpty() && pendingSends.isEmpty())) && connection is HostConnection.State.Ready) {
+                Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Spinner(Pi.c.fg3, 22.dp)
+                    Spacer(Modifier.height(10.dp))
+                    Text(stringResource(R.string.session_syncing), style = Pi.t.secondary.copy(color = Pi.c.fg3))
+                }
+            }
+
             if (question == null) state?.todo?.let { TodoList(it, todoOpen, Modifier.align(Alignment.BottomCenter)) }
 
             if (!atBottom && turns.isNotEmpty() && !todoOpen) {
@@ -804,9 +816,8 @@ fun SessionContent(
                 enabled = canWrite && sessionReady && connection is HostConnection.State.Ready,
                 editable = canWrite,
                 modelLabel = effectiveComposerModel(pickedModel, latestMeta.model, state?.model, selectedModel)?.substringAfter('/')?.ifEmpty { null } ?: stringResource(R.string.model),
-                thinkingLabel = thinkingLabel(effectiveComposerThinking(pickedThinking, state?.thinking, selectedThinking, latestMeta.thinking)),
+                thinkingLabel = effectiveComposerThinking(pickedThinking, state?.thinking, selectedThinking, latestMeta.thinking)?.let { thinkingLabel(it) },
                 onThinking = onThinkingSheet,
-                toolsOn = toolsOn,
                 queue = state?.queue,
                 onSend = onSend,
                 onStop = onStop,
@@ -814,10 +825,7 @@ fun SessionContent(
                 onDequeue = onDequeue,
                 slashItems = slashItems,
                 onSlashPick = onSlashPick,
-                onCommands = onCommands,
-                onFiles = onFiles,
                 onModel = onModel,
-                onTools = onTools,
                 attachments = attachments,
                 onAttach = onAttach,
                 onRemoveAttachment = onRemoveAttachment,

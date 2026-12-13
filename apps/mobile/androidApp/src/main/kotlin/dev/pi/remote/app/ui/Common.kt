@@ -101,7 +101,7 @@ fun ShimmerText(text: String, style: TextStyle, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun TopBar(title: String, subtitle: (@Composable () -> Unit)? = null, onBack: (() -> Unit)? = null, backLabel: String = "", actions: @Composable RowScope.() -> Unit = {}) {
+fun TopBar(title: String, subtitle: (@Composable () -> Unit)? = null, onBack: (() -> Unit)? = null, backLabel: String = "", showHairline: Boolean = true, actions: @Composable RowScope.() -> Unit = {}) {
     Column {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (onBack != null) IconAction(PiIcons.ChevronLeft, backLabel, onBack) else Spacer(Modifier.width(14.dp))
@@ -111,7 +111,7 @@ fun TopBar(title: String, subtitle: (@Composable () -> Unit)? = null, onBack: ((
             }
             actions()
         }
-        Hairline()
+        if (showHairline) Hairline()
     }
 }
 

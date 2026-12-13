@@ -42,11 +42,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pi.remote.R
@@ -238,8 +241,9 @@ fun InboxContent(
     modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
-    var searchOpen by rememberSaveable { mutableStateOf(false) }
-    var query by rememberSaveable { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(true) }
+    var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    val queryText = query.text
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(searchOpen) { if (searchOpen) focusRequester.requestFocus() }
     val collapsed = remember { mutableStateMapOf<String, Boolean>() }
@@ -249,7 +253,7 @@ fun InboxContent(
     val sessions = inbox.sessions.filter {
         byProject || filter == null || (if (filter == TEMPORARY) it.projectId in temporaryIds else it.projectId == filter)
     }
-    val searched = if (query.isBlank()) sessions else sessions.filter { sessionMatchesQuery(it, query) }
+    val searched = if (queryText.isBlank()) sessions else sessions.filter { sessionMatchesQuery(it, queryText) }
     val running = searched.filter { it.status == "running" }
     // Everything else (idle / needsInput / failed) falls into the normal time/project groups.
     val rest = searched.filter { it.status != "running" }
@@ -270,7 +274,7 @@ fun InboxContent(
             }
             IconAction(PiIcons.Search, stringResource(R.string.inbox_search), onClick = {
                 searchOpen = !searchOpen
-                if (!searchOpen) query = ""
+                if (!searchOpen) query = TextFieldValue("")
             })
             if (canCreate) IconAction(PiIcons.Plus, stringResource(R.string.inbox_new), onNew)
             onMenu?.let { IconAction(PiIcons.More, stringResource(R.string.more), it) }
@@ -278,14 +282,22 @@ fun InboxContent(
         ConnectionBanner(connection, onRetry)
         if (searchOpen) {
             val searchLabel = stringResource(R.string.inbox_search)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(Pi.c.surface).padding(horizontal = 12.dp, vertical = 9.dp)) {
-                    if (query.isEmpty()) Text(searchLabel, style = Pi.t.secondary.copy(color = Pi.c.fg3))
-                    BasicTextField(query, { query = it }, textStyle = Pi.t.secondary.copy(color = Pi.c.fg), cursorBrush = SolidColor(Pi.c.fg), singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(focusRequester).semantics { contentDescription = searchLabel })
-                }
-                if (query.isNotEmpty()) {
-                    Box(Modifier.size(36.dp).clickable(role = Role.Button) { query = "" }.semantics { contentDescription = searchLabel }, contentAlignment = Alignment.Center) {
-                        PiIcon(PiIcons.X, Pi.c.fg3, 16.dp)
+            val clearLabel = stringResource(R.string.inbox_search_clear)
+            Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp)) {
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Pi.c.surface).padding(start = 12.dp, end = 4.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        if (queryText.isEmpty()) Text(searchLabel, style = Pi.t.secondary.copy(color = Pi.c.fg3))
+                        BasicTextField(
+                            query, { query = it }, textStyle = Pi.t.secondary.copy(color = Pi.c.fg), cursorBrush = SolidColor(Pi.c.fg), singleLine = true,
+                            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+                                .onFocusChanged { if (it.isFocused) query = query.copy(selection = TextRange(query.text.length)) }
+                                .semantics { contentDescription = searchLabel },
+                        )
+                    }
+                    if (queryText.isNotEmpty()) {
+                        Box(Modifier.size(36.dp).clickable(role = Role.Button) { query = TextFieldValue("") }.semantics { contentDescription = clearLabel }, contentAlignment = Alignment.Center) {
+                            PiIcon(PiIcons.X, Pi.c.fg3, 16.dp)
+                        }
                     }
                 }
             }
@@ -304,7 +316,7 @@ fun InboxContent(
                 LazyColumn(Modifier.fillMaxSize()) {
                     item("empty") {
                         Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
-                            if (!inbox.loaded && online) Spinner(Pi.c.fg3, 18.dp) else Text(stringResource(if (query.isNotBlank()) R.string.inbox_no_match else R.string.inbox_empty), style = Pi.t.secondary.copy(color = Pi.c.fg3))
+                            if (!inbox.loaded && online) Spinner(Pi.c.fg3, 18.dp) else Text(stringResource(if (queryText.isNotBlank()) R.string.inbox_no_match else R.string.inbox_empty), style = Pi.t.secondary.copy(color = Pi.c.fg3))
                         }
                     }
                 }
@@ -320,17 +332,17 @@ fun InboxContent(
                     for (p in regular) {
                         val list = rest.filter { it.projectId == p.id }
                         // Searching forces groups open visually (stored collapse state untouched).
-                        val closed = query.isBlank() && collapsed[p.id] == true
+                        val closed = queryText.isBlank() && collapsed[p.id] == true
                         item("p-${p.id}") {
-                            ProjectHeader(p.name, list.size, closed, onToggle = { if (query.isBlank()) collapsed[p.id] = !closed }, onNew = if (canCreate && onNewIn != null) ({ onNewIn(p.id) }) else null)
+                            ProjectHeader(p.name, list.size, closed, onToggle = { if (queryText.isBlank()) collapsed[p.id] = !closed }, onNew = if (canCreate && onNewIn != null) ({ onNewIn(p.id) }) else null)
                         }
                         if (!closed) items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
                     // All desktop temporary chats in one group, folded by default.
                     val temp = rest.filter { it.projectId in temporaryIds }
                     if (temp.isNotEmpty()) {
-                        val closed = query.isBlank() && (collapsed[TEMPORARY] ?: true)
-                        item("p-temp") { ProjectHeader(stringResource(R.string.temporary_chats), temp.size, closed, onToggle = { if (query.isBlank()) collapsed[TEMPORARY] = !closed }, onNew = null) }
+                        val closed = queryText.isBlank() && (collapsed[TEMPORARY] ?: true)
+                        item("p-temp") { ProjectHeader(stringResource(R.string.temporary_chats), temp.size, closed, onToggle = { if (queryText.isBlank()) collapsed[TEMPORARY] = !closed }, onNew = null) }
                         if (!closed) items(temp, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
                     // Sessions whose project is not (yet) in the project list (cache restore,
@@ -340,8 +352,8 @@ fun InboxContent(
                         .entries.sortedByDescending { e -> e.value.maxOf { it.updatedAt } }
                     for ((pid, list) in orphanGroups) {
                         val key = "orphan-$pid"
-                        val closed = query.isBlank() && collapsed[key] == true
-                        item("p-$key") { ProjectHeader(pid, list.size, closed, onToggle = { if (query.isBlank()) collapsed[key] = !closed }, onNew = null) }
+                        val closed = queryText.isBlank() && collapsed[key] == true
+                        item("p-$key") { ProjectHeader(pid, list.size, closed, onToggle = { if (queryText.isBlank()) collapsed[key] = !closed }, onNew = null) }
                         if (!closed) items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = false) }
                     }
                 } else {
