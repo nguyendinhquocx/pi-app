@@ -1,4 +1,4 @@
-import { isAbsolute, posix, resolve } from 'path'
+import { dirname, isAbsolute, posix, resolve } from 'path'
 import { existsSync } from 'fs'
 import { isWslWindowsPath, wslPathToWindows, wslWindowsPathDistro } from '@shared/wsl-path'
 import { configStore } from './config-store'
@@ -7,6 +7,7 @@ import { readSessionMetaFromFile } from './session-file-meta'
 import { workerManager } from './worker-manager'
 import { getAgentRuntimeConfig } from './wsl/runtime-config'
 import { normalizeWorkspaceCwd } from './wsl/workspace-path'
+import { defaultSessionDirFor } from './session-list-incremental'
 
 /** Active workspace root for capability-bound IPC (git mutations, image preview). */
 export function getTrustedWorkspaceRoot(): string | null {
@@ -81,7 +82,14 @@ export async function authorizeTrustedSessionFile(
     ? wslPathToWindows(fileDistro, meta.cwd)
     : meta.cwd
   if (!workspacePathsEqual(sessionCwd, authorizedCwd.cwd)) {
-    return { ok: false, error: 'session_workspace_mismatch' }
+    // Dir ownership beats header cwd (SDK listSessionsFromDir semantics): sessions spawned
+    // from another cwd (EP/subagent children carry the parent repo as header cwd) are filed
+    // in THIS workspace's slug dir and listed under it. Physical containment in that dir
+    // authorizes the read; a foreign-cwd file elsewhere still mismatches.
+    const expectedDir = defaultSessionDirFor(authorizedCwd.cwd)
+    if (!workspacePathsEqual(dirname(sessionFile), expectedDir)) {
+      return { ok: false, error: 'session_workspace_mismatch' }
+    }
   }
 
   const workspaceDistro = wslWindowsPathDistro(authorizedCwd.cwd)
