@@ -37,7 +37,7 @@ export function formatAgentErrorForTimeline(raw: string): string {
   if (/Aborted after \d+ retry attempt/i.test(trimmed)) {
     return trimmed.replace(
       /Aborted after (\d+) retry attempt/i,
-      (_m, count: string) => i18n.t('timeline:agentErrorRetry', { count }),
+      (_m, count: string) => i18n.t('timeline:agentErrorRetry', { count: Number(count) }),
     )
   }
 

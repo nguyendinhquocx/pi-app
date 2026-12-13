@@ -179,7 +179,7 @@ const TimelineItemBase = memo(function TimelineItem({
                 {/* A failed request (retries exhausted) keeps its reason when read back from history. */}
                 {typeof item.errorMessage === 'string' && item.errorMessage.trim()
                   ? t('timeline:interruptedError', { error: item.errorMessage.trim() })
-                  : t('timeline:interruptedEmpty'))}
+                  : t('timeline:interruptedEmpty')}
               </div>
             </MessageHoverShell>
           </div>
