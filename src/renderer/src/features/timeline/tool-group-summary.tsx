@@ -18,14 +18,15 @@ import { displayToolName } from './mcp-tool'
 const toolKey = (tool: ToolTimelineItem) => tool.toolCallId || tool.id
 
 /**
- * Whether a sealed group is open. The user's choice for the group wins; otherwise it opens
- * when the user had expanded one of its tools before the group formed (sealing must not
- * close what the user opened).
+ * Whether a sealed group is open. The user's choice for the group wins; otherwise groups
+ * default open (owner UAT: the transcript is for reading, like web/android) and the user
+ * can still collapse one by hand. `_tools` is kept for the existing call signature.
  */
-export function groupExpanded(sessionMap: Record<string, boolean> | undefined, groupId: string, tools: ToolTimelineItem[]): boolean {
+export function groupExpanded(sessionMap: Record<string, boolean> | undefined, groupId: string, _tools: ToolTimelineItem[]): boolean {
+  void _tools
   const own = sessionMap?.[groupId]
   if (own !== undefined) return own
-  return tools.some((tool) => sessionMap?.[toolKey(tool)] === true)
+  return true
 }
 
 /**

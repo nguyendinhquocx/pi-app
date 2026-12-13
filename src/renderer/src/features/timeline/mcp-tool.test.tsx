@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { useUIStore } from '@renderer/stores/ui-store'
 import { ToolCallRow } from './tool-call-row'
@@ -72,7 +72,7 @@ describe('ToolCallRow for MCP tools', () => {
     )
     const row = screen.getByRole('button', { name: 'github/search_issues · label:bug' })
     expect(row).not.toHaveTextContent('mcp__')
-    fireEvent.click(row)
+    // Default open (owner UAT): args/output visible without a click.
     expect(row).toHaveAttribute('aria-expanded', 'true')
     expect(document.body.textContent).toContain('"total": 2')
     expect(document.body.textContent).toContain('"query": "label:bug"')

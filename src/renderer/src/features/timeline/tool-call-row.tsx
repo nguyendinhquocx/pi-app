@@ -99,8 +99,11 @@ function ToolCallRowImpl({
   const isRunning = item.toolPhase === 'start' || item.toolPhase === 'update'
   const hasToolBody = !!(item.toolOutput || item.toolDetails || item.toolArgs || item.toolDetail)
   const autoExpanded = autoExpandedInBudget && agentRunning && isCurrentRun && hasToolBody
+  // Default open when the row has a body (owner UAT, web/android parity): the transcript is
+  // for reading without clicking every row open. The live-run auto-expand budget above only
+  // widened this before; default-open supersedes it for rows with bodies.
   const expanded =
-    localExpanded ?? rememberedExpanded ?? autoExpanded
+    localExpanded ?? rememberedExpanded ?? (autoExpanded || hasToolBody)
   const mcpTool = useMemo(
     () => (resolveAdapterToolCardTemplate(item.toolName) ? null : resolveMcpTool(item.toolName, item.toolDetails, item.toolArgs)),
     [item.toolName, item.toolDetails, item.toolArgs],

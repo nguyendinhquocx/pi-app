@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { useUIStore } from '@renderer/stores/ui-store'
 import type { ToolTimelineItem } from '@renderer/stores/ui-store-types'
@@ -35,7 +35,7 @@ describe('ToolCallRow Skill context semantics', () => {
     expect(row.querySelector('svg.timeline-text-quiet')).toBeNull()
     expect(row).not.toHaveTextContent(/Read C:/i)
 
-    fireEvent.click(row)
+    // Tool rows default open (owner UAT): body visible without a click.
     expect(row).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText('# Frontend Taste')).toBeTruthy()
   })

@@ -39,11 +39,11 @@ describe('ToolCallRow for codemode', () => {
       />,
     )
 
-    const row = screen.getByRole('button')
+    const row = screen.getByRole('button', { name: /read app\.tsx, bash npm/ })
     expect(row.textContent).toContain('read app.tsx, bash npm')
     expect(row.textContent).not.toContain('Script completed')
 
-    fireEvent.click(row)
+    // Default open (owner UAT): nested calls visible without clicking the row open.
     expect(row).toHaveAttribute('aria-expanded', 'true')
     // Nested calls and stripped output are visible immediately; boilerplate header is stripped
     expect(document.body.textContent).toContain('src/app.tsx')
@@ -78,7 +78,7 @@ describe('ToolCallRow for codemode', () => {
         }}
       />,
     )
-    const row = screen.getByRole('button')
+    const row = screen.getByRole('button', { name: /bash vitest run/ })
     expect(row.textContent).toContain('1/2 · bash vitest run')
   })
 

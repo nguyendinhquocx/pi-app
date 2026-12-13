@@ -55,8 +55,9 @@ export function ThinkingChainBlock({
   leadingGlyph?: ReactNode
 }) {
   const { t } = useTranslation()
-  const [userOpen, setUserOpen] = useState(false)
-  const open = userOpen && !placeholder
+  // Default open (web/android parity, owner UAT); the user can still collapse by hand.
+  const [userOpen, setUserOpen] = useState<boolean | null>(null)
+  const open = !placeholder && (userOpen ?? true)
   const startedAtRef = useRef<number | null>(startedAt ?? null)
   const [elapsedMs, setElapsedMs] = useState(0)
   const body = text.trim()
@@ -116,7 +117,7 @@ export function ThinkingChainBlock({
         type="button"
         onClick={() => {
           if (placeholder || !body) return
-          setUserOpen((prev) => !prev)
+          setUserOpen(!open)
         }}
         className={cn(
           'timeline-activity-row',

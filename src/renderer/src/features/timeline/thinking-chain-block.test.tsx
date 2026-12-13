@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { ThinkingChainBlock } from './thinking-chain-block'
 
@@ -7,8 +7,7 @@ describe('ThinkingChainBlock', () => {
     const text = 'Inspect the event target before forwarding the wheel delta.'
     render(<ThinkingChainBlock text={text} />)
 
-    fireEvent.click(screen.getByRole('button'))
-
+    // Default open (owner UAT): the body is visible without a click; clicking collapses it.
     const body = screen.getByText(text)
     expect(body).toHaveAttribute('data-independent-scroll')
     expect(body).toHaveClass(
