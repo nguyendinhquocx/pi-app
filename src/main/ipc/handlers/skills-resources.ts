@@ -20,6 +20,7 @@ import {
 import { listRevisions, pushRevision, restoreRevision, readRevision } from '../../resource-revisions'
 import type { ResourceSource } from '../../pi-resources-editor'
 import { errorMessage } from '@shared/error-message'
+import { uiText } from '../../ui-language'
 import { normalizeSessionKey } from '../../worker-session-key'
 import { sessionPreviewProcess } from '../../session-preview-process'
 import { resolveActiveAgentDir } from '../../agent-dir'
@@ -156,7 +157,7 @@ export function registerSkillsResourceHandlers(): void {
     for (const a of listAgentsContextFiles(cwd)) push(a)
     for (const b of listPiBuiltinPromptFiles(cwd, projectTrusted)) {
       if (b.id === 'builtin:system:default' && defaultSystemPreview) {
-        push({ ...b, description: '当前会话实际组装的 system 提示词（只读预览）' })
+        push({ ...b, description: uiText({ vi: 'System prompt thực tế của phiên hiện tại (xem trước, chỉ đọc)', en: 'The system prompt actually assembled for the current session (read-only preview)', zh: '当前会话实际组装的 system 提示词（只读预览）' }) })
       } else push(b)
     }
     for (const plug of listPluginInjectedPromptFiles(cwd)) push(plug)
@@ -220,7 +221,7 @@ export function registerSkillsResourceHandlers(): void {
           normalizeSessionKey(workerManager.cwd || '') === normalizeSessionKey(cwd)
         ) {
           const ctx = await workerManager.getContextPrompts()
-          return { content: String(ctx.builtSystemPreview || '（空）'), path, revisions: [] }
+          return { content: String(ctx.builtSystemPreview || uiText({ vi: '(trống)', en: '(empty)', zh: '（空）' })), path, revisions: [] }
         }
         return {
           content: await sessionPreviewProcess.getSystemPrompt({
@@ -238,9 +239,11 @@ export function registerSkillsResourceHandlers(): void {
     const resolved = resolve(path)
     const isGlobalSystem = resolved.toLowerCase() === resolve(getGlobalSystemMd()).toLowerCase()
     if (isGlobalSystem && !existsSync(resolved)) {
-      let seed =
-        '# pi 系统提示词\n\n' +
-        '保存本文件后将替换 pi 内置 harness 默认文案（与终端 pi 的 SYSTEM.md 一致）。\n\n'
+      let seed = uiText({
+        vi: '# System prompt của pi\n\nLưu tệp này sẽ thay thế văn bản harness mặc định tích hợp sẵn của pi (giống SYSTEM.md của pi trên terminal).\n\n',
+        en: '# pi system prompt\n\nSaving this file replaces pi built-in default harness copy (same as the terminal pi SYSTEM.md).\n\n',
+        zh: '# pi 系统提示词\n\n保存本文件后将替换 pi 内置 harness 默认文案（与终端 pi 的 SYSTEM.md 一致）。\n\n',
+      })
       const cwd = configStore.get('currentProject') || workerManager.cwd || process.cwd()
       if (
         workerManager.isRunning &&
@@ -277,11 +280,11 @@ export function registerSkillsResourceHandlers(): void {
 
   registerHandler('ipc:resource.write', async (req) => {
     const path = String(req.path || '')
-    if (path.startsWith('pi-desktop://')) return { ok: false, error: '只读预览不可保存' }
+    if (path.startsWith('pi-desktop://')) return { ok: false, error: uiText({ vi: 'Bản xem trước chỉ đọc, không lưu được', en: 'Read-only preview cannot be saved', zh: '只读预览不可保存' }) }
     const content = String(req.content ?? '')
     if (!path) return { ok: false, error: 'missing path' }
     try {
-      pushRevision(path, req.revisionLabel || '保存前')
+      pushRevision(path, req.revisionLabel || uiText({ vi: 'Trước khi lưu', en: 'Before save', zh: '保存前' }))
       writeTextFileSafe(path, content)
       if (workerManager.isRunning) await workerManager.reloadResources().catch(() => {})
       // Prompt/skill file writes feed the static slash catalog — drop the cache (SPEC T5 hook).

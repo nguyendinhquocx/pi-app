@@ -7,6 +7,7 @@ import { remoteTap } from './remote/tap'
 import type { WorkerResponsePayload } from '@shared/worker-rpc-types'
 import { windowsPathToWsl } from '@shared/wsl-path'
 import { resolveActiveSdk } from './sdk-loader'
+import { uiText } from './ui-language'
 import type { WorkerInitResult, WorkerSlot } from './worker-manager-types'
 import { readMaxSessionWorkers, minutesToIdleDelayMs, readSessionWorkerIdleTimeoutMinutes } from './worker-pool-config'
 import { normalizeSessionKey, workspacePoolKey } from './worker-session-key'
@@ -426,13 +427,15 @@ export async function forkWorkerForCwd(
   if (runtime.mode === 'wsl' && runtime.distro) {
     const sdk = await resolveWslActiveSdk(runtime.distro)
     if (!sdk) {
-      throw new Error(
-        `[WSL] 发行版 ${runtime.distro} 内未找到 pi-coding-agent，请在 WSL 中执行 npm i -g @earendil-works/pi-coding-agent`,
-      )
+      throw new Error(uiText({
+        vi: `[WSL] Không tìm thấy pi-coding-agent trong distro ${runtime.distro}; hãy chạy npm i -g @earendil-works/pi-coding-agent trong WSL`,
+        en: `[WSL] pi-coding-agent not found in distro ${runtime.distro}; run npm i -g @earendil-works/pi-coding-agent in WSL`,
+        zh: `[WSL] 发行版 ${runtime.distro} 内未找到 pi-coding-agent，请在 WSL 中执行 npm i -g @earendil-works/pi-coding-agent`,
+      }))
     }
     const workerWslPath = await syncWorkerBundleToWsl(runtime.distro)
     if (!workerWslPath) {
-      throw new Error('[WSL] 无法将 worker 同步到 WSL 发行版（检查 out/main/worker.mjs）')
+      throw new Error(uiText({ vi: '[WSL] Không đồng bộ được worker vào distro WSL (kiểm tra out/main/worker.mjs)', en: '[WSL] Could not sync the worker into the WSL distro (check out/main/worker.mjs)', zh: '[WSL] 无法将 worker 同步到 WSL 发行版（检查 out/main/worker.mjs）' }))
     }
     const wslCwd = windowsPathToWsl(runtime.distro, cwd)
     workerCwd = wslCwd

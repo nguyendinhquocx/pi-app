@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync, readdirSync, statSync } from '
 import { join } from 'path'
 import { errorMessage } from '@shared/error-message'
 import { resolveActiveAgentDir } from './agent-dir'
+import { uiText } from './ui-language'
 
 const AGENT_DIR = () => resolveActiveAgentDir()
 
@@ -78,13 +79,17 @@ export function listMissingRuntimePackages(): MissingRuntimePackage[] {
       entry: rec.entry,
       repoFolder: rec.repoFolder,
       repoPath,
-      reason: '已在 ~/.pi/agent/git 发现克隆，但未列入 settings.packages，Pi Worker 不会加载其扩展',
+      reason: uiText({
+        vi: 'Đã tìm thấy bản sao trong ~/.pi/agent/git nhưng chưa có trong settings.packages; Pi Worker sẽ không tải extension của nó',
+        en: 'Clone found under ~/.pi/agent/git but not listed in settings.packages; the Pi Worker will not load its extensions',
+        zh: '已在 ~/.pi/agent/git 发现克隆，但未列入 settings.packages，Pi Worker 不会加载其扩展',
+      }),
     })
   }
   return out
 }
 
-/** 将缺失的推荐 git 包追加到 ~/.pi/agent/settings.json（与 pi-image-gen 同写法） */
+/** Append missing recommended git packages to ~/.pi/agent/settings.json (same shape as pi-image-gen). */
 export function appendMissingGitPackagesToSettings(): { added: string[]; error?: string } {
   const missing = listMissingRuntimePackages()
   if (missing.length === 0) return { added: [] }

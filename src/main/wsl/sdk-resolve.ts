@@ -118,7 +118,8 @@ export async function assertWslSdkAvailable(
 ): Promise<WslSdkResolution> {
   const sdk = await resolveWslActiveSdk(distro, opts)
   if (!sdk) {
-    throw new Error('WSL 发行版内未检测到 pi-coding-agent，无法切换到全局版本')
+    // English on purpose: this module runs inside the WSL worker process (no ui-language).
+    throw new Error('pi-coding-agent not found in the WSL distro; cannot switch to the global version')
   }
   return sdk
 }

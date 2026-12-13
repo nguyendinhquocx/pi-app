@@ -75,6 +75,16 @@
     "openFolderHint": "Chọn thư mục để làm việc như một dự án",
     "openFolderEmpty": "Mở thư mục để bắt đầu một dự án"
   },
+  "extensionUi": {
+    "imageReviewTitle": "Xem ảnh",
+    "imageReviewQuestion": "Ảnh này dùng được chưa?",
+    "imageReviewApprove": "Duyệt",
+    "imageReviewNeedsChanges": "Cần sửa",
+    "imageReviewRedo": "Làm lại",
+    "extensionQuestion": "Câu hỏi từ tiện ích",
+    "needsYourAction": "Cần thao tác của bạn",
+    "waitingTitle": "LiX · Đang chờ thao tác"
+  },
   "attention": { "needsYou": "Cần bạn xử lý", "done": "Vừa hoàn tất" },
   "composer": {
     "placeholder": "Tin nhắn hoặc lệnh /",

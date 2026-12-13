@@ -85,7 +85,13 @@
     "tuiStopSent": "Stop request sent to the TUI — the run may continue until the TUI stops",
     "tuiDequeueNotSupported": "Cannot pull back the queue — it belongs to the TUI on TUI-owned sessions",
     "tuiUnknownConfirm": "The previous message could not be verified as delivered to the TUI — resending may duplicate it. Send again anyway?",
-    "tuiUnknownConfirmAction": "Send anyway"
+    "tuiUnknownConfirmAction": "Send anyway",
+    "forkSelectorFailed": "Couldn't open the fork selector",
+    "switchedPanel": "Switched to the {{panel}} panel",
+    "openSettingsFromSidebar": "Open Settings from the left sidebar",
+    "queueRestored": "Restored {{count}} queued message(s) to the editor",
+    "queueEmptyRestore": "No queued messages to restore",
+    "queueRestoreFailed": "Failed to restore queued messages"
   },
   "voice": {
     "start": "Start recording",

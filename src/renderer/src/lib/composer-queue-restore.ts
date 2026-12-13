@@ -66,8 +66,8 @@ export async function restoreQueuedToComposer(options?: {
     if (!options?.abort) useUIStore.getState().clearPendingQueue()
     if (combined && options?.setText) options.setText(combined)
     if (!options?.quiet) {
-      if (n > 0 && !options?.abort) toast.info(`已拉回 ${n} 条排队消息到输入框`)
-      else if (!options?.abort) toast.message('没有可拉回的排队消息')
+      if (n > 0 && !options?.abort) toast.info(i18n.t('composer:toast.queueRestored', { count: n }))
+      else if (!options?.abort) toast.message(i18n.t('composer:toast.queueEmptyRestore'))
     }
     return n
   } catch (e) {
@@ -78,7 +78,7 @@ export async function restoreQueuedToComposer(options?: {
     if (e instanceof Error && e.message.includes('not_supported')) {
       toast.error(i18n.t('composer:toast.tuiDequeueNotSupported'))
     } else {
-      toast.error('拉回队列失败')
+      toast.error(i18n.t('composer:toast.queueRestoreFailed'))
     }
     return 0
   }

@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto'
 import { spawn, spawnSync } from 'child_process'
 import { app } from 'electron'
 import { errorMessage } from '@shared/error-message'
+import { uiText } from './ui-language'
 import { emitOperationEvent } from './operation-events'
 import {
   resolveActiveSdk,
@@ -241,7 +242,7 @@ export function installVersion(
   version: string,
   onProgress: (line: string) => void,
 ): Promise<InstalledSdkVersion> {
-  if (installing) return Promise.reject(new Error('正在安装，请等待当前升级完成'))
+  if (installing) return Promise.reject(new Error(uiText({ vi: 'Đang cài đặt, hãy đợi lần nâng cấp hiện tại hoàn tất', en: 'Install in progress — wait for the current upgrade to finish', zh: '正在安装，请等待当前升级完成' })))
   installing = true
   return new Promise<InstalledSdkVersion>((resolve, reject) => {
     const generation = `user-${Date.now()}-${randomUUID()}`
@@ -263,7 +264,7 @@ export function installVersion(
     } catch (e: unknown) {
       installing = false
       removeStage()
-      reject(new Error(`准备安装目录失败: ${errorMessage(e)}`))
+      reject(new Error(uiText({ vi: `Chuẩn bị thư mục cài đặt thất bại: ${errorMessage(e)}`, en: `Failed to prepare install directory: ${errorMessage(e)}`, zh: `准备安装目录失败: ${errorMessage(e)}` })))
       return
     }
 
@@ -277,7 +278,7 @@ export function installVersion(
     } catch (error) {
       installing = false
       removeStage()
-      reject(new Error(`npm 启动失败: ${errorMessage(error)}`))
+      reject(new Error(uiText({ vi: `npm khởi động thất bại: ${errorMessage(error)}`, en: `Failed to start npm: ${errorMessage(error)}`, zh: `npm 启动失败: ${errorMessage(error)}` })))
       return
     }
     let settled = false
@@ -297,14 +298,14 @@ export function installVersion(
     child.stdout?.on('data', onLine)
     child.stderr?.on('data', onLine)
     child.on('error', (err) => {
-      fail(new Error(`npm 启动失败: ${err.message}`))
+      fail(new Error(uiText({ vi: `npm khởi động thất bại: ${err.message}`, en: `Failed to start npm: ${err.message}`, zh: `npm 启动失败: ${err.message}` })))
     })
     child.on('close', (code) => {
       if (settled) return
       if (code === 0) {
         // 校验安装结果可解析再写 current
         if (!resolveUserSdkPath(app.getPath('userData'), generation)) {
-          fail(new Error('npm 退出 0 但独立环境入口缺失，未切换'))
+          fail(new Error(uiText({ vi: 'npm thoát 0 nhưng thiếu điểm vào môi trường độc lập, chưa chuyển', en: 'npm exited 0 but the standalone install entry is missing; not switched', zh: 'npm 退出 0 但独立环境入口缺失，未切换' })))
           return
         }
         try {
@@ -314,10 +315,10 @@ export function installVersion(
           invalidateSdkManagerCaches()
           resolve({ userDir: generation })
         } catch (e: unknown) {
-          fail(new Error(`安装成功但写入配置失败: ${errorMessage(e)}`))
+          fail(new Error(uiText({ vi: `Cài đặt xong nhưng ghi cấu hình thất bại: ${errorMessage(e)}`, en: `Installed but writing config failed: ${errorMessage(e)}`, zh: `安装成功但写入配置失败: ${errorMessage(e)}` })))
         }
       } else {
-        fail(new Error(`npm 退出码 ${code}`))
+        fail(new Error(uiText({ vi: `npm thoát với mã ${code}`, en: `npm exited with code ${code}`, zh: `npm 退出码 ${code}` })))
       }
     })
   })
@@ -350,7 +351,7 @@ export async function switchTo(selection: SdkSelection): Promise<void> {
     if (wslDistro) {
       // WSL 模式下 worker 由 resolveWslActiveSdk 决定 SDK，current.json 只在宿主生效，
       // 写入 builtin 标记是无效的，直接拒绝以免 UI 状态与真实行为不一致。
-      return Promise.reject(new Error('WSL 模式下仅支持发行版内全局 SDK，无法切换到内置环境'))
+      return Promise.reject(new Error(uiText({ vi: 'Chế độ WSL chỉ hỗ trợ SDK toàn cục trong distro; không chuyển sang môi trường tích hợp được', en: 'In WSL mode only the distro-global SDK is supported; cannot switch to the built-in environment', zh: 'WSL 模式下仅支持发行版内全局 SDK，无法切换到内置环境' })))
     }
     writeActive({ kind: 'builtin' })
     done()
@@ -360,7 +361,7 @@ export async function switchTo(selection: SdkSelection): Promise<void> {
     if (wslDistro) {
       await assertWslSdkAvailable(wslDistro, { refresh: true })
     } else if (!resolveGlobalSdkPath()) {
-      return Promise.reject(new Error('全局 pi 不可用，无法切换到全局版本'))
+      return Promise.reject(new Error(uiText({ vi: 'pi toàn cục không sẵn sàng, không chuyển sang bản toàn cục được', en: 'Global pi is unavailable; cannot switch to the global version', zh: '全局 pi 不可用，无法切换到全局版本' })))
     }
     writeActive({ kind: 'global' })
     done()
@@ -368,10 +369,10 @@ export async function switchTo(selection: SdkSelection): Promise<void> {
   }
   // user
   if (wslDistro) {
-    return Promise.reject(new Error('WSL 模式下暂不支持独立环境，请直接在发行版内使用 npm 管理'))
+    return Promise.reject(new Error(uiText({ vi: 'Chế độ WSL tạm chưa hỗ trợ môi trường độc lập; hãy dùng npm trực tiếp trong distro', en: 'WSL mode does not support standalone installs yet; manage the SDK with npm inside the distro', zh: 'WSL 模式下暂不支持独立环境，请直接在发行版内使用 npm 管理' })))
   }
   if (!userRoot) {
-    return Promise.reject(new Error('独立环境未安装，无法切换；请先升级安装'))
+    return Promise.reject(new Error(uiText({ vi: 'Chưa cài môi trường độc lập, không chuyển được; hãy lắp đặt trước', en: 'Standalone install not present; cannot switch — install it first', zh: '独立环境未安装，无法切换；请先升级安装' })))
   }
   writeActive({ kind: 'user', userDir })
   done()

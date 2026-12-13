@@ -80,6 +80,16 @@
     "openFolderHint": "Choose a folder to work in as a project",
     "openFolderEmpty": "Open a folder to start a project"
   },
+  "extensionUi": {
+    "imageReviewTitle": "Image review",
+    "imageReviewQuestion": "Is this image usable?",
+    "imageReviewApprove": "Approve",
+    "imageReviewNeedsChanges": "Needs changes",
+    "imageReviewRedo": "Redo",
+    "extensionQuestion": "Extension question",
+    "needsYourAction": "Your action is needed",
+    "waitingTitle": "LiX · Waiting for you"
+  },
   "attention": {
     "needsYou": "Needs you",
     "done": "Just finished"

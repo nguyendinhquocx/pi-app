@@ -135,7 +135,7 @@ export function SettingsDraftProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void reload()
-  }, []) // 仅 mount 时加载一次
+  }, []) // load once on mount
 
   const draftDirty = draft ? draftSignature(draft) !== baselineSig : false
   draftDirtyRef.current = draftDirty

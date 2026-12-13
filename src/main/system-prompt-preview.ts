@@ -158,7 +158,8 @@ export async function buildSystemPromptPreview(
     sessionManager: sdk.SessionManager.inMemory(cwd),
   })
   try {
-    return session.systemPrompt?.slice(0, 12000) || '（空）'
+    // English placeholder: this module also runs in the preview process (no ui-language there).
+  return session.systemPrompt?.slice(0, 12000) || '(empty)'
   } finally {
     await session.dispose()
   }

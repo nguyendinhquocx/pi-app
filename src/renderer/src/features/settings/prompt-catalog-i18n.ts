@@ -30,14 +30,14 @@ const BUILTIN_ID_KEYS: Record<string, { name: string; description: string }> = {
 }
 
 function systemGlobalName(t: TFunction, row: PromptRowLike): string {
-  if (row.description.includes('尚未创建') || row.description.includes('Saving will write')) {
+  if (row.description.includes('尚未创建') || row.description.includes('Chưa được tạo') || row.description.includes('Saving will write')) {
     return t('settings:prompts.items.systemGlobal.nameCreate')
   }
   return t('settings:prompts.items.systemGlobal.nameExists')
 }
 
 function systemGlobalDescription(t: TFunction, row: PromptRowLike): string {
-  if (row.description.includes('尚未创建') || row.description.includes('Saving will write')) {
+  if (row.description.includes('尚未创建') || row.description.includes('Chưa được tạo') || row.description.includes('Saving will write')) {
     return t('settings:prompts.items.systemGlobal.descriptionCreate')
   }
   return t('settings:prompts.items.systemGlobal.descriptionExists')
@@ -49,7 +49,7 @@ function agentsContextDescription(t: TFunction, row: PromptRowLike): string | nu
   }
   if (row.source === 'project') {
     const rel =
-      row.description.replace(/^工作区路径：/, '').replace(/^Workspace path:\s*/i, '').trim() ||
+      row.description.replace(/^工作区路径：/, '').replace(/^Workspace path:\s*/i, '').replace(/^Đường dẫn workspace:\s*/, '').trim() ||
       row.path ||
       ''
     return t('settings:prompts.items.agentsProject.description', { rel })

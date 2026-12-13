@@ -8,6 +8,7 @@ import { applyRuntimeCapabilities } from '../../adapter-resource-inventory'
 import { buildPluginAdapters } from '../../../extension-compat/plugin-adapters'
 import { invalidateAdapterCatalog, prepareAdapterCatalog, loadAdapterCatalog } from '../../../extension-compat/adapter-loader'
 import { listMissingRuntimePackages, appendMissingGitPackagesToSettings } from '../../pi-packages-sync'
+import { uiText } from '../../ui-language'
 
 export function registerExtensionHandlers(): void {
   registerHandler('ipc:extensions.list', async (req) => {
@@ -29,7 +30,7 @@ export function registerExtensionHandlers(): void {
     applyPiSyncToExtensionProbes(cwd, probes)
     const ext = probes.find((p) => p.id === extensionId)
     if (!ext?.toggleTarget) {
-      return { ok: false, extensionId, enabled, error: '无法同步：未找到扩展或未列入 settings.packages' }
+      return { ok: false, extensionId, enabled, error: uiText({ vi: 'Không đồng bộ được: không tìm thấy extension hoặc chưa liệt kê trong settings.packages', en: 'Sync failed: extension not found or not listed in settings.packages', zh: '无法同步：未找到扩展或未列入 settings.packages' }) }
     }
     const { setPiExtensionEnabled } = await import('../../pi-package-resource-toggle.js')
     const r = setPiExtensionEnabled(cwd, ext.toggleTarget, enabled)

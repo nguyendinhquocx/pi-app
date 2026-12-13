@@ -1,5 +1,6 @@
 import { errorMessage } from '@shared/error-message'
 import type { SdkKind, SdkSelection } from './sdk-loader'
+import { uiText } from './ui-language'
 
 export type ConfirmedSdkSelection = {
   kind: SdkKind
@@ -16,7 +17,11 @@ type SelectionTransactionInput = {
 }
 
 function mismatchError(expected: SdkKind, actual: SdkKind): Error {
-  return new Error(`预期 ${expected}，实际 ${actual}`)
+  return new Error(uiText({
+    vi: `Kỳ vọng ${expected}, thực tế ${actual}`,
+    en: `Expected ${expected}, actual ${actual}`,
+    zh: `预期 ${expected}，实际 ${actual}`,
+  }))
 }
 
 async function verifyTarget(input: SelectionTransactionInput): Promise<ConfirmedSdkSelection> {
@@ -42,10 +47,16 @@ export async function confirmSdkSelection(
     try {
       await rollbackTarget(input)
     } catch (rollbackError) {
-      throw new Error(
-        `目标失败: ${errorMessage(targetError)}；回滚失败: ${errorMessage(rollbackError)}`,
-      )
+      throw new Error(uiText({
+        vi: `Mục tiêu thất bại: ${errorMessage(targetError)}; khôi phục cũng thất bại: ${errorMessage(rollbackError)}`,
+        en: `Target failed: ${errorMessage(targetError)}; rollback also failed: ${errorMessage(rollbackError)}`,
+        zh: `目标失败: ${errorMessage(targetError)}；回滚失败: ${errorMessage(rollbackError)}`,
+      }))
     }
-    throw new Error(`目标失败: ${errorMessage(targetError)}；已回滚到 ${input.rollbackTarget.kind}`)
+    throw new Error(uiText({
+      vi: `Mục tiêu thất bại: ${errorMessage(targetError)}; đã khôi phục về ${input.rollbackTarget.kind}`,
+      en: `Target failed: ${errorMessage(targetError)}; rolled back to ${input.rollbackTarget.kind}`,
+      zh: `目标失败: ${errorMessage(targetError)}；已回滚到 ${input.rollbackTarget.kind}`,
+    }))
   }
 }

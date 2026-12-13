@@ -5,6 +5,7 @@
 import { isValidWslDistroName, runWslAsync } from './wsl-exec.js'
 import { resolveWslEnv, type WslEnv } from './wsl-env.js'
 import { resolveWslActiveSdk } from './sdk-resolve.js'
+import { uiText } from '../ui-language'
 
 export interface WslDistroInfo {
   name: string
@@ -102,7 +103,7 @@ export async function probeWslDistro(distro: string, opts?: { refresh?: boolean 
 
   const env = await resolveWslEnv(distro, { force: opts?.refresh })
   if (!env) {
-    result.error = 'WSL 发行版不可用或尚未初始化'
+    result.error = uiText({ vi: 'Distro WSL không sẵn sàng hoặc chưa khởi tạo', en: 'WSL distro unavailable or not initialized yet', zh: 'WSL 发行版不可用或尚未初始化' })
     return result
   }
   const sdk = await resolveWslActiveSdk(distro, { refresh: opts?.refresh }).catch(() => null)
@@ -125,7 +126,7 @@ export async function probeWslDistro(distro: string, opts?: { refresh?: boolean 
     .filter((entry) => entry && !DEFAULT_WSL_PATH.has(entry) && !entry.startsWith('/mnt/'))
 
   result.ok = result.node && result.sdk
-  if (!result.node) result.error = 'WSL 内未检测到 Node.js'
-  else if (!result.sdk) result.error = '未检测到 pi-coding-agent'
+  if (!result.node) result.error = uiText({ vi: 'Không tìm thấy Node.js trong WSL', en: 'Node.js not found in WSL', zh: 'WSL 内未检测到 Node.js' })
+  else if (!result.sdk) result.error = uiText({ vi: 'Không tìm thấy pi-coding-agent', en: 'pi-coding-agent not found', zh: '未检测到 pi-coding-agent' })
   return result
 }

@@ -47,7 +47,9 @@ type ActiveModelSdk = {
   }
 }
 
-export const UNSUPPORTED_MODEL_SDK_ERROR = '当前 Pi SDK 不支持模型配置校验，请切换或升级 SDK'
+// English on purpose: this core module also runs in the preview process (no Electron/
+// ui-language available there); the main-process UI surfaces the message as-is.
+export const UNSUPPORTED_MODEL_SDK_ERROR = 'The current Pi SDK does not support model config validation — switch or upgrade the SDK'
 
 function hasModernRuntime(sdk: ActiveModelSdk): boolean {
   return typeof sdk.ModelRuntime?.create === 'function'

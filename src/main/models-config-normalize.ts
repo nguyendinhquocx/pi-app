@@ -1,4 +1,5 @@
 import type { PiModelDefinition, PiModelsConfig, PiProviderConfig } from './pi-models-json'
+import { uiText } from './ui-language'
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
@@ -12,11 +13,11 @@ function cloneRecord<T>(value: T): T {
 function normalizeModel(raw: unknown, warnings: string[], context: string): PiModelDefinition | null {
   const model = asRecord(raw)
   if (!model) {
-    warnings.push(`${context}: 模型项不是对象`)
+    warnings.push(`${context}: ${uiText({ vi: 'mục model không phải đối tượng', en: 'model entry is not an object', zh: '模型项不是对象' })}`)
     return cloneRecord(raw) as PiModelDefinition
   }
   if (typeof model.id !== 'string' || !model.id.trim()) {
-    warnings.push(`${context}: 缺少 id`)
+    warnings.push(`${context}: ${uiText({ vi: 'thiếu id', en: 'missing id', zh: '缺少 id' })}`)
   }
   return cloneRecord(model) as PiModelDefinition
 }
@@ -24,11 +25,11 @@ function normalizeModel(raw: unknown, warnings: string[], context: string): PiMo
 function normalizeProvider(raw: unknown, warnings: string[], key: string): PiProviderConfig | null {
   const provider = asRecord(raw)
   if (!provider) {
-    warnings.push(`供应商「${key}」不是对象`)
+    warnings.push(`${uiText({ vi: `Nhà cung cấp “${key}” không phải đối tượng`, en: `Provider "${key}" is not an object`, zh: `供应商「${key}」不是对象` })}`)
     return cloneRecord(raw) as PiProviderConfig
   }
   if (provider.models !== undefined && !Array.isArray(provider.models)) {
-    warnings.push(`供应商「${key}」: models 应为数组`)
+    warnings.push(`${uiText({ vi: `Nhà cung cấp “${key}”: models phải là mảng`, en: `Provider "${key}": models should be an array`, zh: `供应商「${key}」: models 应为数组` })}`)
     return cloneRecord(provider) as PiProviderConfig
   }
 
@@ -41,18 +42,20 @@ function normalizeProvider(raw: unknown, warnings: string[], key: string): PiPro
   return normalized
 }
 
-/** 保留上游文档原值；结构告警只用于 UI，合法性由 active SDK 决定。 */
+/** Keep upstream values verbatim; structural warnings are UI-only, validity is the active SDK's call. */
 export function normalizeModelsConfig(raw: unknown): { config: PiModelsConfig; warnings: string[] } {
   const warnings: string[] = []
   const root = asRecord(raw)
   if (!root) {
-    return { config: { providers: {} }, warnings: ['根对象无效'] }
+    return { config: { providers: {} }, warnings: [uiText({ vi: 'Đối tượng gốc không hợp lệ', en: 'Invalid root object', zh: '根对象无效' })] }
   }
   const providersSource = asRecord(root.providers)
   if (!providersSource) {
     return {
       config: { ...cloneRecord(root), providers: {} } as PiModelsConfig,
-      warnings: [root.providers === undefined ? '缺少 providers' : 'providers 不是对象'],
+      warnings: [root.providers === undefined
+        ? uiText({ vi: 'Thiếu providers', en: 'Missing providers', zh: '缺少 providers' })
+        : uiText({ vi: 'providers không phải đối tượng', en: 'providers is not an object', zh: 'providers 不是对象' })],
     }
   }
 

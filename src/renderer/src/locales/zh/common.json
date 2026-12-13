@@ -80,6 +80,16 @@
     "openFolderHint": "选择一个文件夹作为项目",
     "openFolderEmpty": "打开文件夹，开始一个项目"
   },
+  "extensionUi": {
+    "imageReviewTitle": "图片审查",
+    "imageReviewQuestion": "这张图片是否可用？",
+    "imageReviewApprove": "通过",
+    "imageReviewNeedsChanges": "需要修改",
+    "imageReviewRedo": "重做",
+    "extensionQuestion": "扩展问答",
+    "needsYourAction": "需要你的操作",
+    "waitingTitle": "LiX · 等待操作"
+  },
   "attention": {
     "needsYou": "等你",
     "done": "刚做完"

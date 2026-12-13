@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from '
 import { join } from 'path'
 import { createHash } from 'crypto'
 import { resolveActiveAgentDir } from './agent-dir'
+import { uiText } from './ui-language'
 
 export type RevisionEntry = {
   id: string
@@ -38,7 +39,7 @@ export function listRevisions(filePath: string): RevisionEntry[] {
   }
 }
 
-export function pushRevision(filePath: string, label = '保存前'): RevisionEntry | null {
+export function pushRevision(filePath: string, label = uiText({ vi: 'Trước khi lưu', en: 'Before save', zh: '保存前' })): RevisionEntry | null {
   if (!existsSync(filePath)) return null
   const content = readFileSync(filePath, 'utf-8')
   const hash = createHash('sha256').update(content).digest('hex').slice(0, 12)
@@ -54,13 +55,13 @@ export function pushRevision(filePath: string, label = '保存前'): RevisionEnt
 
 export function readRevision(filePath: string, revisionId: string): string {
   const p = snapPath(filePath, revisionId)
-  if (!existsSync(p)) throw new Error('版本不存在')
+  if (!existsSync(p)) throw new Error(uiText({ vi: 'Phiên bản không tồn tại', en: 'Revision does not exist', zh: '版本不存在' }))
   return readFileSync(p, 'utf-8')
 }
 
 export function restoreRevision(filePath: string, revisionId: string): void {
   const content = readRevision(filePath, revisionId)
-  pushRevision(filePath, '回退前')
+  pushRevision(filePath, uiText({ vi: 'Trước khi khôi phục', en: 'Before restore', zh: '回退前' }))
   writeFileSync(filePath, content, 'utf-8')
 }
 

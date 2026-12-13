@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'fs'
 import { join, basename, dirname, resolve } from 'path'
 import { resolveActiveAgentDir } from './agent-dir'
+import { uiText } from './ui-language'
 
 export type ResourceSource = 'project' | 'global' | 'settings' | 'package' | 'unknown'
 
@@ -139,7 +140,7 @@ export function listPromptsOnDisk(cwd: string): PromptListItem[] {
 
 export function readTextFileSafe(path: string): { content: string; path: string } {
   const resolved = resolve(path)
-  if (!existsSync(resolved)) throw new Error('文件不存在')
+  if (!existsSync(resolved)) throw new Error(uiText({ vi: 'Tệp không tồn tại', en: 'File does not exist', zh: '文件不存在' }))
   return { content: readFileSync(resolved, 'utf-8'), path: resolved }
 }
 

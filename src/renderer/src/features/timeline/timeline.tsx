@@ -179,9 +179,7 @@ const TimelineItemBase = memo(function TimelineItem({
                 {/* A failed request (retries exhausted) keeps its reason when read back from history. */}
                 {typeof item.errorMessage === 'string' && item.errorMessage.trim()
                   ? t('timeline:interruptedError', { error: item.errorMessage.trim() })
-                  : t('timeline:interruptedEmpty', {
-                      defaultValue: '回复未完成（程序关闭或中断）。可点回退到上一条后继续。',
-                    })}
+                  : t('timeline:interruptedEmpty'))}
               </div>
             </MessageHoverShell>
           </div>
@@ -230,7 +228,7 @@ const TimelineItemBase = memo(function TimelineItem({
           </div>
         ) : isInterrupted && !hasText ? (
           <div className="text-[12px] timeline-text-quiet">
-            {t('timeline:interruptedPartial', { defaultValue: '回复未完成（已中断）' })}
+            {t('timeline:interruptedPartial')}
           </div>
         ) : null}
       </>

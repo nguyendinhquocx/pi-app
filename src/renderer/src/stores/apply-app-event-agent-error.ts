@@ -1,3 +1,4 @@
+import i18n from '@renderer/lib/i18n'
 import { agentErrorKind, formatAgentErrorForTimeline } from '@renderer/lib/agent-error-text'
 import { markStreamingAssistantIncomplete } from '@renderer/lib/mark-streaming-incomplete'
 import type { UIState } from '@renderer/stores/ui-store-types'
@@ -7,7 +8,7 @@ import { flushStreamPendingSync } from '@renderer/stores/ui-store-stream'
 export function handleAgentError(event: AgentErrorEvent, api: StoreApi): void {
   flushStreamPendingSync(api.get, api.set)
   const state = api.get()
-  const raw = event.text || '未知错误'
+  const raw = event.text || i18n.t('common:errorBoundary.unknown')
   const kind = event.kind || agentErrorKind(raw)
   const stopReason = kind === 'aborted' ? 'aborted' : kind === 'retry' ? 'error' : 'error'
   // Mark incomplete before clearing stream id / pruning empty bubbles.

@@ -1,4 +1,5 @@
 import { toast } from 'sonner'
+import i18n from '@renderer/lib/i18n'
 import { onExtensionUIRequest, onExtensionUIDismiss } from '@renderer/lib/ipc-client'
 import { useExtensionUIStore, type ExtensionUIPending } from '@renderer/stores/extension-ui-store'
 import { useUIStore } from '@renderer/stores/ui-store'
@@ -45,10 +46,15 @@ function rawToPending(raw: Record<string, unknown>): ExtensionUIPending | null {
       method: 'image_review',
       payload: {
         image: (raw.image as string) || '',
-        title: (raw.title as string) || '图片审查',
-        question: (raw.question as string) || '这张图片是否可用？',
+        title: (raw.title as string) || i18n.t('common:extensionUi.imageReviewTitle'),
+        question: (raw.question as string) || i18n.t('common:extensionUi.imageReviewQuestion'),
         context: raw.context as string | undefined,
-        options: (raw.options as string[]) || ['通过', '需要修改', '重做', '取消'],
+        options: (raw.options as string[]) || [
+          i18n.t('common:extensionUi.imageReviewApprove'),
+          i18n.t('common:extensionUi.imageReviewNeedsChanges'),
+          i18n.t('common:extensionUi.imageReviewRedo'),
+          i18n.t('common:cancel'),
+        ],
         allowFeedback: raw.allowFeedback !== false,
       },
       sessionFile,
@@ -136,7 +142,7 @@ export function ensureExtensionUIChannel(): void {
         alertTrace('skip notify toast (not running)', { notifyType: t })
         return
       }
-      alertTrace('sonner toast（Windows 常伴系统提示音，≠ 设置里的「提示音」）', { notifyType: t })
+      alertTrace('sonner toast (Windows may also play a system sound, != the settings sound)', { notifyType: t })
       traceAudioRenderer('extension-ui.toast', { notifyType: t, msg: msg?.slice(0, 120) })
       if (t === 'error') toast.error(msg)
       else if (t === 'warning') toast.warning(msg)
@@ -169,16 +175,16 @@ export function ensureExtensionUIChannel(): void {
 
     const body =
       p.method === 'image_review'
-        ? p.payload.title || '图片审查'
+        ? p.payload.title || i18n.t('common:extensionUi.imageReviewTitle')
         : p.method === 'ask_user_question'
-          ? '扩展问答'
+          ? i18n.t('common:extensionUi.extensionQuestion')
           : p.method === 'confirm' || p.method === 'select' || p.method === 'input'
-            ? p.title || '需要你的操作'
-            : '需要你的操作'
+            ? p.title || i18n.t('common:extensionUi.needsYourAction')
+            : i18n.t('common:extensionUi.needsYourAction')
     // Desktop alert only when running (idle dialog doesn't need system notification)
     if (useUIStore.getState().runState.status === 'running') {
       void signalDesktopAlert('extension_ui', {
-        title: 'LiX · 等待操作',
+        title: i18n.t('common:extensionUi.waitingTitle'),
         body,
       })
     }

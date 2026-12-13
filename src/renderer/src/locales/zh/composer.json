@@ -85,7 +85,13 @@
     "tuiStopSent": "已向 TUI 发送停止请求 — 在 TUI 停止前该轮次可能仍在运行",
     "tuiDequeueNotSupported": "无法取回队列 — TUI 拥有的会话中队列属于 TUI",
     "tuiUnknownConfirm": "上一条消息无法确认是否已到达 TUI — 重新发送可能重复。仍然发送?",
-    "tuiUnknownConfirmAction": "仍然发送"
+    "tuiUnknownConfirmAction": "仍然发送",
+    "forkSelectorFailed": "无法打开 Fork 选择器",
+    "switchedPanel": "已切换到 {{panel}} 面板",
+    "openSettingsFromSidebar": "请从左侧栏打开设置",
+    "queueRestored": "已拉回 {{count}} 条排队消息到输入框",
+    "queueEmptyRestore": "没有可拉回的排队消息",
+    "queueRestoreFailed": "拉回队列失败"
   },
   "voice": {
     "start": "开始录音",

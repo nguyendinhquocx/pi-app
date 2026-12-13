@@ -202,11 +202,11 @@ function StreamingMarkdownBlocks({ source, components }: { source: string; compo
 function tailHasBlockSyntax(text: string): boolean {
   if (!text) return false
   return (
-    /(^|\n)\s{0,3}#{1,6}\s/.test(text) || // 标题
-    /(^|\n)\s{0,3}>/.test(text) || // 引用
-    /(^|\n)\s{0,3}([-*+]\s|\d+[.)]\s)/.test(text) || // 列表
-    /(^|\n)\s{0,3}```/.test(text) || // 代码块
-    /(^|\n)\s{0,3}\|/.test(text) // 表格行（含分隔行，行首以 | 开头）
+    /(^|\n)\s{0,3}#{1,6}\s/.test(text) || // heading
+    /(^|\n)\s{0,3}>/.test(text) || // blockquote
+    /(^|\n)\s{0,3}([-*+]\s|\d+[.)]\s)/.test(text) || // list
+    /(^|\n)\s{0,3}```/.test(text) || // fenced code
+    /(^|\n)\s{0,3}\|/.test(text) // table row (line-start | incl. separator)
   )
 }
 

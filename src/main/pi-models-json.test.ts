@@ -198,7 +198,7 @@ describe('active SDK model config persistence', () => {
 
     await expect(
       writeModelsConfigWithSdk({ providers: { custom: { models: [{ id: 'new' }] } } }, sdk, agentDir),
-    ).resolves.toMatchObject({ ok: false, path, error: expect.stringContaining('原 models.json 无法解析，未写入') })
+    ).resolves.toMatchObject({ ok: false, path, error: expect.stringContaining('models.json gốc không phân tích được, chưa ghi') })
 
     expect(readFileSync(path, 'utf8')).toBe('{ broken json')
     expect(sdk.ModelRuntime.create).not.toHaveBeenCalled()

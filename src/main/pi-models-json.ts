@@ -6,6 +6,7 @@ import { resolveActiveSdk } from './sdk-loader'
 import { normalizeModelsConfig } from './models-config-normalize'
 import { validateModelsConfigWithSdk } from './active-sdk-models'
 import { resolveActiveAgentDir } from './agent-dir'
+import { uiText } from './ui-language'
 
 export type PiModelDefinition = {
   id: string
@@ -69,7 +70,7 @@ export function readModelsConfigRaw(modelsPath = getModelsJsonPath()): {
     const { config, warnings } = normalizeModelsConfig(parsed)
     return { path, config, raw, warnings: warnings.length ? warnings : undefined }
   } catch (e: unknown) {
-    return { path, config: { providers: {} }, raw, parseError: (e as { message?: string })?.message || 'JSON 解析失败' }
+    return { path, config: { providers: {} }, raw, parseError: (e as { message?: string })?.message || uiText({ vi: 'Phân tích JSON thất bại', en: 'JSON parse failed', zh: 'JSON 解析失败' }) }
   }
 }
 
@@ -83,7 +84,7 @@ async function validateWithPiSdk(sdk: unknown, agentDir: string, config: unknown
   try {
     return await validateModelsConfigWithSdk(sdk, agentDir, config)
   } catch (e: unknown) {
-    return (e as { message?: string })?.message || '校验失败'
+    return (e as { message?: string })?.message || uiText({ vi: 'Kiểm tra thất bại', en: 'Validation failed', zh: '校验失败' })
   }
 }
 
@@ -226,7 +227,11 @@ export async function writeModelsConfigWithSdk(
   } catch (error: unknown) {
     return {
       ok: false,
-      error: `原 models.json 无法解析，未写入: ${(error as { message?: string })?.message || 'JSON 解析失败'}`,
+      error: uiText({
+        vi: `models.json gốc không phân tích được, chưa ghi: ${(error as { message?: string })?.message || 'JSON parse failed'}`,
+        en: `Original models.json could not be parsed; nothing written: ${(error as { message?: string })?.message || 'JSON parse failed'}`,
+        zh: `原 models.json 无法解析，未写入: ${(error as { message?: string })?.message || 'JSON 解析失败'}`,
+      }),
       path,
     }
   }
@@ -278,7 +283,7 @@ export async function fetchRemoteModelIds(input: {
   authHeader?: boolean
 }): Promise<{ ok: true; ids: string[] } | { ok: false; error: string }> {
   const baseUrl = input.baseUrl?.trim()
-  if (!baseUrl) return { ok: false, error: '缺少 baseUrl' }
+  if (!baseUrl) return { ok: false, error: uiText({ vi: 'Thiếu baseUrl', en: 'Missing baseUrl', zh: '缺少 baseUrl' }) }
   const key = resolveApiKeyForFetch(input.apiKey)
   const url = modelsListUrl(baseUrl)
   const headers: Record<string, string> = { Accept: 'application/json' }
@@ -296,9 +301,9 @@ export async function fetchRemoteModelIds(input: {
     const fromData = (data.data || []).map((m) => m.id).filter(Boolean) as string[]
     const fromModels = (data.models || []).map((m) => m.id || m.name).filter(Boolean) as string[]
     const ids = [...new Set([...fromData, ...fromModels])].sort((a, b) => a.localeCompare(b))
-    if (ids.length === 0) return { ok: false, error: '响应中未找到模型列表（需 OpenAI 兼容 /v1/models）' }
+    if (ids.length === 0) return { ok: false, error: uiText({ vi: 'Phản hồi không có danh sách model (cần /v1/models tương thích OpenAI)', en: 'No model list found in the response (needs an OpenAI-compatible /v1/models)', zh: '响应中未找到模型列表（需 OpenAI 兼容 /v1/models）' }) }
     return { ok: true, ids }
   } catch (e: unknown) {
-    return { ok: false, error: (e as { message?: string })?.message || '请求失败' }
+    return { ok: false, error: (e as { message?: string })?.message || uiText({ vi: 'Yêu cầu thất bại', en: 'Request failed', zh: '请求失败' }) }
   }
 }

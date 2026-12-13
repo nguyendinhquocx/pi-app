@@ -296,7 +296,7 @@ export function stageHunks(
         if (!patch || (!patch.startsWith('diff --git') && !patch.startsWith('@@'))) continue
         const r = await gitExec(cwd, ['apply', '--cached', '--recount'], { timeout: 10000, input: patch })
         if (r.status !== 0) {
-          return { ok: false, error: (r.stderr || 'git apply 失败').trim().slice(0, 500) }
+          return { ok: false, error: (r.stderr || uiText({ vi: 'git apply thất bại', en: 'git apply failed', zh: 'git apply 失败' })).trim().slice(0, 500) }
         }
       }
     }
@@ -315,7 +315,7 @@ export function unstageHunks(
         if (!patch) continue
         const r = await gitExec(cwd, ['apply', '-R', '--cached'], { timeout: 10000, input: patch })
         if (r.status !== 0) {
-          return { ok: false, error: (r.stderr || 'git apply -R 失败').trim().slice(0, 500) }
+          return { ok: false, error: (r.stderr || uiText({ vi: 'git apply -R thất bại', en: 'git apply -R failed', zh: 'git apply -R 失败' })).trim().slice(0, 500) }
         }
       }
     }

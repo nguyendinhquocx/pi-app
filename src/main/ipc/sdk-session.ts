@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url'
 import { resolveActiveSdk, type SdkKind } from '../sdk-loader'
+import { uiText } from '../ui-language'
 import { listSessionsIncremental } from '../session-list-incremental'
 
 export type SessionOnDiskRow = {
@@ -83,10 +84,10 @@ export function warmSdkModules(userDataDir: string): void {
 type ProbedSdkModule = Record<string, unknown>
 
 export function validateSelectedSdkModule(sdk: ProbedSdkModule): void {
-  if (typeof sdk.getAgentDir !== 'function') throw new Error('SDK 缺少 getAgentDir export')
+  if (typeof sdk.getAgentDir !== 'function') throw new Error(uiText({ vi: 'SDK thiếu export getAgentDir', en: 'SDK is missing the getAgentDir export', zh: 'SDK 缺少 getAgentDir export' }))
   const sessionManager = sdk.SessionManager as Record<string, unknown> | undefined
   if (!sessionManager || typeof sessionManager.create !== 'function') {
-    throw new Error('SDK 缺少 SessionManager.create export')
+    throw new Error(uiText({ vi: 'SDK thiếu export SessionManager.create', en: 'SDK is missing the SessionManager.create export', zh: 'SDK 缺少 SessionManager.create export' }))
   }
   const hasRuntimeSessionFactory =
     typeof sdk.ModelRuntime === 'function' &&
@@ -94,7 +95,7 @@ export function validateSelectedSdkModule(sdk: ProbedSdkModule): void {
     typeof sdk.createAgentSessionServices === 'function' &&
     typeof sdk.createAgentSessionFromServices === 'function'
   if (!hasRuntimeSessionFactory) {
-    throw new Error('SDK 缺少 ModelRuntime session services，请切换到 Pi 0.83.0 或更高版本')
+    throw new Error(uiText({ vi: 'SDK thiếu dịch vụ phiên ModelRuntime; hãy chuyển sang Pi 0.83.0 hoặc mới hơn', en: 'SDK is missing ModelRuntime session services; switch to Pi 0.83.0 or newer', zh: 'SDK 缺少 ModelRuntime session services，请切换到 Pi 0.83.0 或更高版本' }))
   }
 }
 
@@ -104,7 +105,7 @@ export async function probeSelectedSdk(target: SdkKind, userDataDir: string): Pr
   fallbackReason?: string
 }> {
   const active = resolveActiveSdk(userDataDir)
-  if (active.kind !== target) throw new Error(`预期 ${target}，实际 ${active.kind}`)
+  if (active.kind !== target) throw new Error(uiText({ vi: `Kỳ vọng ${target}, thực tế ${active.kind}`, en: `Expected ${target}, actual ${active.kind}`, zh: `预期 ${target}，实际 ${active.kind}` }))
   const sdk = await getActiveSdkModule(userDataDir)
   validateSelectedSdkModule(sdk as unknown as ProbedSdkModule)
   return { kind: active.kind, version: active.version, fallbackReason: active.fallbackReason }

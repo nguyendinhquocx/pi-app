@@ -20,6 +20,7 @@ import {
   invalidateSdkManagerCaches,
 } from '../../sdk-manager'
 import { errorMessage } from '@shared/error-message'
+import { uiText } from '../../ui-language'
 import { confirmSdkSelection } from '../../sdk-selection-transaction'
 import { probeSelectedSdk } from '../sdk-session'
 import { getAgentRuntimeConfig } from '../../wsl/runtime-config'
@@ -42,7 +43,7 @@ async function restartWorkers(): Promise<void> {
 }
 
 function rejectActiveTurns(): string | null {
-  return workerManager.hasActiveTurns ? '当前有 Agent 正在运行，无法切换 SDK' : null
+  return workerManager.hasActiveTurns ? uiText({ vi: 'Đang có Agent chạy, không chuyển SDK được', en: 'An agent is running; cannot switch SDK', zh: '当前有 Agent 正在运行，无法切换 SDK' }) : null
 }
 
 async function verifySelectedSdk(target: 'builtin' | 'global' | 'user') {
@@ -53,10 +54,10 @@ async function verifySelectedSdk(target: 'builtin' | 'global' | 'user') {
       const sdk = await assertWslSdkAvailable(runtime.distro)
       return { kind: 'global' as const, version: sdk.version || '' }
     }
-    throw new Error('WSL 模式下仅支持全局版本，无法切换到其他环境')
+    throw new Error(uiText({ vi: 'Chế độ WSL chỉ hỗ trợ bản toàn cục; không chuyển sang môi trường khác được', en: 'WSL mode only supports the global version; cannot switch to another environment', zh: 'WSL 模式下仅支持全局版本，无法切换到其他环境' }))
   }
   const active = await probeSelectedSdk(target, app.getPath('userData'))
-  if (workerManager.lastSdkFallback) throw new Error('Worker 加载目标 SDK 失败并回退到内置环境')
+  if (workerManager.lastSdkFallback) throw new Error(uiText({ vi: 'Worker tải SDK đích thất bại và đã lùi về môi trường tích hợp', en: 'Worker failed to load the target SDK and fell back to the built-in environment', zh: 'Worker 加载目标 SDK 失败并回退到内置环境' }))
   return active
 }
 
@@ -77,7 +78,7 @@ export function registerPiSdkHandlers(): void {
   registerHandler('ipc:pi.models.set', async (req) => {
     const config = req?.config
     if (!config?.providers || typeof config.providers !== 'object') {
-      return { ok: false, path: '', error: '无效 config' }
+      return { ok: false, path: '', error: uiText({ vi: 'config không hợp lệ', en: 'Invalid config', zh: '无效 config' }) }
     }
     const r = await writeModelsConfig(config)
     if (!r.ok || !workerManager.isRunning) return r
@@ -85,7 +86,7 @@ export function registerPiSdkHandlers(): void {
       await workerManager.reloadModels()
       return r
     } catch (e) {
-      return { ...r, ok: false, error: `模型配置已写入，但重载失败: ${errorMessage(e)}` }
+      return { ...r, ok: false, error: uiText({ vi: `Cấu hình model đã ghi nhưng tải lại thất bại: ${errorMessage(e)}`, en: `Model config written, but reload failed: ${errorMessage(e)}`, zh: `模型配置已写入，但重载失败: ${errorMessage(e)}` }) }
     }
   })
 
@@ -123,7 +124,7 @@ export function registerPiSdkHandlers(): void {
     if (activeTurnError) return { ok: false, error: activeTurnError }
     const runtime = getAgentRuntimeConfig()
     if (runtime.mode === 'wsl' && runtime.distro) {
-      return { ok: false, error: 'WSL 模式下不支持独立环境安装；请在发行版内直接 npm i -g 管理 SDK 版本' }
+      return { ok: false, error: uiText({ vi: 'Chế độ WSL không hỗ trợ cài môi trường độc lập; hãy dùng npm i -g trực tiếp trong distro để quản lý SDK', en: 'WSL mode does not support standalone installs; manage the SDK with npm i -g inside the distro', zh: 'WSL 模式下不支持独立环境安装；请在发行版内直接 npm i -g 管理 SDK 版本' }) }
     }
     const registry = await listRegistryVersions()
     if (!isAllowedSdkVersion(version, registry)) {

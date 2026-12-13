@@ -85,7 +85,13 @@
     "tuiStopSent": "Đã gửi yêu cầu dừng tới TUI — lượt chạy có thể vẫn tiếp tục cho tới khi TUI dừng",
     "tuiDequeueNotSupported": "Không lấy lại được hàng đợi — hàng đợi thuộc về TUI khi phiên do TUI sở hữu",
     "tuiUnknownConfirm": "Tin trước chưa xác minh được đã tới TUI — gửi lại có thể bị trùng. Vẫn gửi?",
-    "tuiUnknownConfirmAction": "Vẫn gửi lại"
+    "tuiUnknownConfirmAction": "Vẫn gửi lại",
+    "forkSelectorFailed": "Không mở được trình chọn Fork",
+    "switchedPanel": "Đã chuyển sang panel {{panel}}",
+    "openSettingsFromSidebar": "Hãy mở Cài đặt từ thanh bên trái",
+    "queueRestored": "Đã kéo {{count}} tin nhắn xếp hàng về ô nhập",
+    "queueEmptyRestore": "Không có tin nhắn xếp hàng nào để kéo về",
+    "queueRestoreFailed": "Kéo tin nhắn xếp hàng về thất bại"
   },
   "voice": {
     "start": "Bắt đầu ghi âm",

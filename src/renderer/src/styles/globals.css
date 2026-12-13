@@ -593,8 +593,8 @@
     overflow: hidden;
     min-height: 0;
   }
-  /* 侧栏折叠：height 由组件精确测量，避免 max-height 过大导致视觉上瞬间展开。
-     240ms 对齐 files-tree / adapter-widget，原 520ms 在会话树上明显拖沓。 */
+  /* Sidebar collapse: height is measured precisely by the component so a huge max-height
+     cannot make it visibly snap open. 240ms matches files-tree / adapter-widget. */
   .sidebar-collapse {
     overflow: hidden;
     height: 0;

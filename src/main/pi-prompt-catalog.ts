@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'fs'
 import { join, resolve, basename, dirname } from 'path'
 import { readGlobalSettingsJson } from './pi-skill-overrides'
 import { resolveActiveAgentDir } from './agent-dir'
+import { uiText } from './ui-language'
 
 export type PromptCategory = 'plugin_inject' | 'agents_context' | 'pi_builtin' | 'prompt_template'
 
@@ -42,7 +43,7 @@ function loadContextFileFromDir(dir: string): { path: string; content: string } 
   return null
 }
 
-/** 与 pi loadProjectContextFiles 一致：全局 agentDir + cwd 祖先链 */
+/** Same discovery as pi loadProjectContextFiles: global agentDir + cwd ancestor chain. */
 export function listAgentsContextFiles(cwd: string): PromptCatalogItem[] {
   const resolvedCwd = resolve(cwd)
   const items: PromptCatalogItem[] = []
@@ -55,7 +56,11 @@ export function listAgentsContextFiles(cwd: string): PromptCatalogItem[] {
       id: `agents:${global.path}`,
       category: 'agents_context',
       name: basename(global.path),
-      description: '全局 agent 目录下的项目上下文（进入 <project_context>）',
+      description: uiText({
+        vi: 'Ngữ cảnh dự án trong thư mục agent toàn cục (đi vào <project_context>)',
+        en: 'Project context from the global agent directory (enters <project_context>)',
+        zh: '全局 agent 目录下的项目上下文（进入 <project_context>）',
+      }),
       path: global.path,
       command: '',
       source: 'global',
@@ -85,7 +90,7 @@ export function listAgentsContextFiles(cwd: string): PromptCatalogItem[] {
       id: `agents:${ctx.path}`,
       category: 'agents_context',
       name: basename(ctx.path),
-      description: rel ? `工作区路径：${rel}` : ctx.path,
+      description: rel ? uiText({ vi: `Đường dẫn workspace: ${rel}`, en: `Workspace path: ${rel}`, zh: `工作区路径：${rel}` }) : ctx.path,
       path: ctx.path,
       command: '',
       source: 'project',
@@ -107,8 +112,12 @@ export function listPiBuiltinPromptFiles(cwd: string, projectTrusted = true): Pr
     out.push({
       id: `builtin:system:project`,
       category: 'pi_builtin',
-      name: 'SYSTEM.md（项目）',
-      description: '替换默认 harness 系统提示词（优先于全局 SYSTEM.md）',
+      name: uiText({ vi: 'SYSTEM.md (dự án)', en: 'SYSTEM.md (project)', zh: 'SYSTEM.md（项目）' }),
+      description: uiText({
+        vi: 'Thay thế system prompt harness mặc định (ưu tiên hơn SYSTEM.md toàn cục)',
+        en: 'Replaces the default harness system prompt (takes precedence over the global SYSTEM.md)',
+        zh: '替换默认 harness 系统提示词（优先于全局 SYSTEM.md）',
+      }),
       path: projectSystem,
       command: '',
       source: 'project',
@@ -121,10 +130,16 @@ export function listPiBuiltinPromptFiles(cwd: string, projectTrusted = true): Pr
   out.push({
     id: 'builtin:system:global',
     category: 'pi_builtin',
-    name: globalExists ? 'SYSTEM.md（全局）' : 'SYSTEM.md（全局 · 可编辑）',
+    name: globalExists
+      ? uiText({ vi: 'SYSTEM.md (toàn cục)', en: 'SYSTEM.md (global)', zh: 'SYSTEM.md（全局）' })
+      : uiText({ vi: 'SYSTEM.md (toàn cục · có thể chỉnh sửa)', en: 'SYSTEM.md (global · editable)', zh: 'SYSTEM.md（全局 · 可编辑）' }),
     description: globalExists
-      ? '替换默认 harness 系统提示词'
-      : '尚未创建；保存后将写入 ~/.pi/agent/SYSTEM.md，并替换内置默认文案',
+      ? uiText({ vi: 'Thay thế system prompt harness mặc định', en: 'Replaces the default harness system prompt', zh: '替换默认 harness 系统提示词' })
+      : uiText({
+          vi: 'Chưa được tạo; lưu sẽ ghi vào ~/.pi/agent/SYSTEM.md và thay văn bản mặc định tích hợp sẵn',
+          en: 'Not created yet; saving writes ~/.pi/agent/SYSTEM.md and replaces the built-in default',
+          zh: '尚未创建；保存后将写入 ~/.pi/agent/SYSTEM.md，并替换内置默认文案',
+        }),
     path: globalSystem,
     command: '',
     source: 'global',
@@ -136,8 +151,12 @@ export function listPiBuiltinPromptFiles(cwd: string, projectTrusted = true): Pr
     out.push({
       id: 'builtin:system:default',
       category: 'pi_builtin',
-      name: '当前内置 system（只读预览）',
-      description: '未配置 SYSTEM.md 时 Worker 实际使用的组装结果；要修改请编辑上方全局 SYSTEM.md',
+      name: uiText({ vi: 'System tích hợp hiện tại (xem trước, chỉ đọc)', en: 'Current built-in system (read-only preview)', zh: '当前内置 system（只读预览）' }),
+      description: uiText({
+        vi: 'Kết quả tổ hợp mà Worker thực sự dùng khi chưa cấu hình SYSTEM.md; muốn sửa hãy sửa SYSTEM.md toàn cục ở trên',
+        en: 'The assembled result the Worker actually uses when no SYSTEM.md is configured; edit the global SYSTEM.md above to change it',
+        zh: '未配置 SYSTEM.md 时 Worker 实际使用的组装结果；要修改请编辑上方全局 SYSTEM.md',
+      }),
       path: null,
       command: '',
       source: 'builtin',
@@ -151,8 +170,8 @@ export function listPiBuiltinPromptFiles(cwd: string, projectTrusted = true): Pr
     out.push({
       id: `builtin:append:project`,
       category: 'pi_builtin',
-      name: 'APPEND_SYSTEM.md（项目）',
-      description: '追加到系统提示词末尾',
+      name: uiText({ vi: 'APPEND_SYSTEM.md (dự án)', en: 'APPEND_SYSTEM.md (project)', zh: 'APPEND_SYSTEM.md（项目）' }),
+      description: uiText({ vi: 'Thêm vào cuối system prompt', en: 'Appends to the end of the system prompt', zh: '追加到系统提示词末尾' }),
       path: projectAppend,
       command: '',
       source: 'project',
@@ -166,8 +185,8 @@ export function listPiBuiltinPromptFiles(cwd: string, projectTrusted = true): Pr
       out.push({
         id: `builtin:append:global`,
         category: 'pi_builtin',
-        name: 'APPEND_SYSTEM.md（全局）',
-        description: '追加到系统提示词末尾',
+        name: uiText({ vi: 'APPEND_SYSTEM.md (toàn cục)', en: 'APPEND_SYSTEM.md (global)', zh: 'APPEND_SYSTEM.md（全局）' }),
+        description: uiText({ vi: 'Thêm vào cuối system prompt', en: 'Appends to the end of the system prompt', zh: '追加到系统提示词末尾' }),
         path: globalAppend,
         command: '',
         source: 'global',
@@ -194,7 +213,7 @@ function walkMdFiles(dir: string, maxDepth: number, depth: number, out: string[]
   }
 }
 
-/** 扩展包内 prompts/ 或 pi 声明的注入型说明（非标准 .pi/prompts 模板目录） */
+/** Injected prompt files from extension packages (prompts/ dirs or pi-declared), not the standard .pi/prompts template dir. */
 export function listPluginInjectedPromptFiles(cwd: string): PromptCatalogItem[] {
   const settings = readGlobalSettingsJson()
   const packages = Array.isArray(settings.packages) ? settings.packages : []
@@ -215,7 +234,7 @@ export function listPluginInjectedPromptFiles(cwd: string): PromptCatalogItem[] 
       id: `plugin:${full}`,
       category: 'plugin_inject',
       name: base,
-      description: `扩展包资源 · ${pkgLabel}`,
+      description: uiText({ vi: `Tài nguyên gói mở rộng · ${pkgLabel}`, en: `Extension package resource · ${pkgLabel}`, zh: `扩展包资源 · ${pkgLabel}` }),
       path: full,
       command: '',
       source: 'package',
@@ -275,10 +294,10 @@ export function listPluginInjectedPromptFiles(cwd: string): PromptCatalogItem[] 
 }
 
 export const PROMPT_GROUP_LABELS: Record<PromptCategory, string> = {
-  plugin_inject: '插件注入',
-  agents_context: '项目上下文（AGENTS.md 等）',
-  pi_builtin: 'pi 内置 / SYSTEM',
-  prompt_template: '提示词模板（/name）',
+  get plugin_inject() { return uiText({ vi: 'Tiêm bởi plugin', en: 'Plugin injection', zh: '插件注入' }) },
+  get agents_context() { return uiText({ vi: 'Ngữ cảnh dự án (AGENTS.md, ...)', en: 'Project context (AGENTS.md, etc.)', zh: '项目上下文（AGENTS.md 等）' }) },
+  get pi_builtin() { return uiText({ vi: 'pi tích hợp / SYSTEM', en: 'pi built-in / SYSTEM', zh: 'pi 内置 / SYSTEM' }) },
+  get prompt_template() { return uiText({ vi: 'Mẫu prompt (/name)', en: 'Prompt templates (/name)', zh: '提示词模板（/name）' }) },
 }
 
 export function groupPromptCatalog(items: PromptCatalogItem[]): { category: PromptCategory; label: string; items: PromptCatalogItem[] }[] {
