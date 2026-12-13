@@ -87,6 +87,68 @@ describe('useComposerGlobalKeys (batch 4D)', () => {
     expect(editor.textContent).toBe('a')
   })
 
+  it('a stale selection anchor in the blurred composer does not block re-typing (batch 4D review)', () => {
+    editor.textContent = 'hi'
+    editor.focus()
+    const range = document.createRange()
+    range.selectNodeContents(editor)
+    range.collapse(false)
+    const sel = window.getSelection()
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    editor.blur() // focus moved on; some browsers keep the anchor inside the editor
+    renderHook(() => useComposerGlobalKeys(true))
+    fireEvent.keyDown(document.body, { key: 'a' })
+    // The key landed in the composer (caret position after blur+refocus is browser-defined).
+    expect(editor.textContent).toHaveLength(3)
+    expect(editor.textContent).toContain('a')
+    expect(document.activeElement).toBe(editor)
+  })
+
+  it('Space on a focused button still activates the button; letters on a button type into the composer', () => {
+    const btn = document.createElement('button')
+    btn.textContent = 'Go'
+    document.body.appendChild(btn)
+    btn.focus()
+    renderHook(() => useComposerGlobalKeys(true))
+    fireEvent.keyDown(btn, { key: ' ' })
+    expect(editor.textContent).toBe('')
+    fireEvent.keyDown(btn, { key: 'a' })
+    expect(editor.textContent).toBe('a')
+  })
+
+  it('does not steal keys while a menu/listbox overlay is open', () => {
+    renderHook(() => useComposerGlobalKeys(true))
+    const menu = document.createElement('div')
+    menu.setAttribute('role', 'menu')
+    document.body.appendChild(menu)
+    fireEvent.keyDown(document.body, { key: 'a' })
+    expect(editor.textContent).toBe('')
+    menu.remove()
+    fireEvent.keyDown(document.body, { key: 'a' })
+    expect(editor.textContent).toBe('a')
+  })
+
+  it('respects an earlier handler that already claimed the key (defaultPrevented)', () => {
+    const claim = (e: KeyboardEvent) => { if (e.key === 'q') e.preventDefault() }
+    window.addEventListener('keydown', claim)
+    try {
+      renderHook(() => useComposerGlobalKeys(true))
+      fireEvent.keyDown(document.body, { key: 'q' })
+      expect(editor.textContent).toBe('')
+      fireEvent.keyDown(document.body, { key: 'w' })
+      expect(editor.textContent).toBe('w')
+    } finally {
+      window.removeEventListener('keydown', claim)
+    }
+  })
+
+  it('accepts astral-plane printable keys (one code point, two UTF-16 units)', () => {
+    renderHook(() => useComposerGlobalKeys(true))
+    fireEvent.keyDown(document.body, { key: '😀' })
+    expect(editor.textContent).toBe('😀')
+  })
+
   it('stays inert when disabled, and never types into a disabled (contentEditable=false) composer', () => {
     const off = renderHook(() => useComposerGlobalKeys(false))
     fireEvent.keyDown(document.body, { key: 'a' })
