@@ -212,4 +212,71 @@ describe('stream end + session switch-back follow behavior', () => {
     // 1500 + growth(6600 - 6000). The old snapshot formula would land on 700.
     expect(pane.scrollTop).toBe(1500 + 600)
   })
+
+  it('re-attaches the follow ResizeObserver to the remounted content node after a session switch (batch 4B)', async () => {
+    // Capturing ResizeObserver: stream growth pins ONLY through this observer, so the
+    // observer must watch the LIVE content node. The content div remounts per session
+    // (`key={historySessionFile}`); before the fix the observer stayed glued to the
+    // detached node from the first mount and never fired again after a switch.
+    interface Capture { cb: ResizeObserverCallback; observed: Element[]; fire: () => void }
+    const captures: Capture[] = []
+    class CapturingRO {
+      observed: Element[] = []
+      constructor(private cb: ResizeObserverCallback) {
+        captures.push(this as unknown as Capture)
+      }
+      observe(el: Element) { this.observed.push(el) }
+      unobserve() {}
+      disconnect() {}
+      fire() { this.cb([], this as unknown as ResizeObserver) }
+    }
+    // `fire` projection: CapturingRO instances double as Capture via the cast above.
+    // Plain assignment (the setup mock is writable but non-configurable, so stubGlobal throws).
+    const PrevRO = window.ResizeObserver
+    window.ResizeObserver = CapturingRO as unknown as typeof ResizeObserver
+    try {
+      useUIStore.setState(
+        baseState({
+          timelineItems: diskChunk(TAIL_START, TOTAL),
+          historyLoadedCount: TOTAL - TAIL_START + 1,
+          streamingAssistantId: 'item-60',
+        }),
+      )
+      render(<Timeline />)
+      const pane = mockScrollPane(6000, 800)
+      const observing = () => captures.flatMap((c) => c.observed)
+      const firstContent = document.querySelector('.chat-content-column')
+      expect(firstContent).toBeTruthy()
+      expect(observing()).toContain(firstContent)
+      await flushRaf()
+
+      // Session switch completes: React remounts the content div under its new key
+      // (fresh items for the destination session, as after a switch-back reload).
+      act(() => {
+        useUIStore.setState({
+          historySessionFile: '/tmp/proj/other.jsonl',
+          timelineItems: diskChunk(TAIL_START, TOTAL),
+          historyLoadedCount: TOTAL - TAIL_START + 1,
+          streamingAssistantId: 'item-60',
+        })
+      })
+      await flushRaf()
+      const secondContent = document.querySelector('.chat-content-column')
+      expect(secondContent).toBeTruthy()
+      expect(secondContent).not.toBe(firstContent)
+      // The bug: no observer ever attaches to the new node.
+      expect(observing()).toContain(secondContent)
+
+      // Functional pin: stream growth on the NEW content node scrolls the pane to the
+      // new bottom while following (followLive was reset true by the session switch).
+      const owner = captures.find((c) => c.observed.includes(secondContent as Element)) as unknown as CapturingRO
+      pane.scrollTop = 5200 // at the old bottom (6000 - 800)
+      Object.defineProperty(pane, 'scrollHeight', { configurable: true, get: () => 7000 })
+      act(() => owner.fire())
+      await flushRaf()
+      expect(pane.scrollTop).toBe(7000)
+    } finally {
+      window.ResizeObserver = PrevRO
+    }
+  })
 })

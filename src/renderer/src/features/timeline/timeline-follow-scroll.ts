@@ -72,6 +72,14 @@ export function useTimelineLiveFollow(
     streamingTailLen: number
     contentEpoch: string | number
     agentRunning?: boolean
+    /**
+     * The actual content DOM node, tracked by the caller (state, not just a ref): the
+     * timeline content div remounts on every session switch (`key={historySessionFile}`),
+     * so a ResizeObserver attached off the stable ref object keeps watching the DETACHED
+     * node and stream growth never pins again after the first switch (batch 4B UAT).
+     * When provided, the observer re-attaches whenever the node identity changes.
+     */
+    contentNode?: HTMLElement | null
   },
 ): {
   followLiveRef: MutableRefObject<boolean>
@@ -128,9 +136,11 @@ export function useTimelineLiveFollow(
   }, [opts.lastTailId, opts.streamingAssistantId, opts.agentRunning, opts.contentEpoch, pinIfFollowing, scrollRef])
 
   // Content height changes (tool expand, markdown layout, stream reflow) while following.
-  // Observe the stable content root once — do NOT recreate ResizeObserver on every token.
+  // Observe the content root once PER NODE IDENTITY — the node remounts on session switch,
+  // so re-attach then; token growth within a node never recreates the observer.
+  const contentNode = opts.contentNode
   useEffect(() => {
-    const content = contentRef.current
+    const content = contentNode ?? contentRef.current
     if (!content) return
     const ro = new ResizeObserver(() => {
       if (!followLiveRef.current) return
@@ -140,7 +150,7 @@ export function useTimelineLiveFollow(
     })
     ro.observe(content)
     return () => ro.disconnect()
-  }, [scrollRef, contentRef])
+  }, [scrollRef, contentRef, contentNode])
 
   // Keep opts.streamingTailLen in the type for call-site compat; intentionally unused for effects.
   void opts.streamingTailLen

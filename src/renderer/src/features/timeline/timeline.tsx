@@ -385,6 +385,15 @@ export function Timeline() {
   const renderCount = useMemo(() => rowsForTurns(segments.history, windowTurns), [segments, windowTurns])
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
+  // The content div REMOUNTS on every session switch (key={historySessionFile} below), so
+  // the follow hook's ResizeObserver must re-attach per node identity, not per ref object:
+  // track the node itself in state (same pattern as scrollNode further down) and hand it
+  // to the hook. Without this, stream growth after the first session switch never pins
+  // the viewport to the bottom (batch 4B UAT: desktop stuck-scroll while streaming).
+  const [contentNode, setContentNode] = useState<HTMLDivElement | null>(null)
+  useLayoutEffect(() => {
+    if (contentRef.current !== contentNode) setContentNode(contentRef.current)
+  })
 
   // ---- Non-destructive view jumps from the session tree (click = view, dblclick = rewind) ----
   const viewSeqRef = useRef(0)
@@ -404,6 +413,7 @@ export function Timeline() {
       streamingTailLen: streamingTailBucket,
       contentEpoch,
       agentRunning,
+      contentNode,
     },
   )
   useTimelineBottomAnchorController(scrollRef, followLiveRef, historySessionFile)
