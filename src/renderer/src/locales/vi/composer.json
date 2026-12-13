@@ -166,6 +166,8 @@
   "firstMsgIsTitle": "Tin nhắn đầu tiên trở thành tiêu đề",
   "switchedModel": "Đã chuyển sang {{key}}",
   "switchFailed": "Chuyển đổi không thành công",
+  "switchingModel": "Đang chuyển mô hình sang {{name}}…",
+  "switchModelTimeout": "Chuyển sang {{key}} quá lâu — vẫn ở mô hình trước",
   "selectModelTitle": "Chọn mô hình",
   "current": "Hiện tại: ",
   "searchModelPlaceholder": "Tìm mô hình",

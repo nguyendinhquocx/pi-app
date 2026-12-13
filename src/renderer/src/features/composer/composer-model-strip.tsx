@@ -1,8 +1,11 @@
-import { memo } from 'react'
+import { memo, useSyncExternalStore } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ChevronDown } from '@renderer/components/icons'
+import { ChevronDown, Loader2 } from '@renderer/components/icons'
 import { cn } from '@renderer/lib/utils'
 import { formatModelChip, formatThinkingChip } from '@renderer/lib/format-run-display'
+import { useUIStore } from '@renderer/stores/ui-store'
+import { sessionFilesEqual } from '@renderer/lib/session-file-key'
+import { peekPendingModelSwitch, subscribePendingModelSwitch } from './model-picker'
 
 /** Bottom-right of the composer: model and thinking level, each opening its own menu upwards. */
 function ComposerModelStripImpl({
@@ -21,7 +24,17 @@ function ComposerModelStripImpl({
   onThinkingClick: () => void
 }) {
   const { t } = useTranslation()
-  const modelLabel = formatModelChip(model)
+  // Batch 4C: while a model switch is in flight (picker already closed), the chip shows
+  // the requested model + a spinner until the runtime acks; on error/timeout the pending
+  // record clears and this falls back to the confirmed store model. Only shown for the
+  // session the switch belongs to — a switch for another session never relabels this chip.
+  const pendingSwitch = useSyncExternalStore(subscribePendingModelSwitch, peekPendingModelSwitch)
+  const historySessionFile = useUIStore((s) => s.historySessionFile)
+  const switching =
+    pendingSwitch && historySessionFile && sessionFilesEqual(pendingSwitch.sessionFile, historySessionFile)
+      ? pendingSwitch
+      : null
+  const modelLabel = formatModelChip(switching ? switching.requestedModel : model)
   const thinkLabel = formatThinkingChip(thinkingLevel)
 
   const chip = cn(
@@ -38,9 +51,11 @@ function ComposerModelStripImpl({
         onClick={onModelClick}
         aria-haspopup="dialog"
         aria-expanded={!!modelPickerOpen}
-        title={modelLabel === t('composer:selectModel') ? t('composer:selectModelHint') : t('composer:modelLabel', { name: model ?? modelLabel })}
+        aria-busy={switching !== null || undefined}
+        title={switching ? t('composer:switchingModel', { name: switching.requestedModel }) : modelLabel === t('composer:selectModel') ? t('composer:selectModelHint') : t('composer:modelLabel', { name: model ?? modelLabel })}
         className={cn(chip, 'min-w-[3.5rem] max-w-[min(180px,34vw)]', modelPickerOpen && 'bg-[var(--bg-active)] text-foreground')}
       >
+        {switching && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden />}
         <span className="truncate">{modelLabel}</span>
         <ChevronDown className="h-3 w-3 shrink-0 opacity-50" />
       </button>

@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ModelPicker } from './model-picker'
+import { ModelPicker, MODEL_SWITCH_TIMEOUT_MS, peekPendingModelSwitch } from './model-picker'
+import { ComposerModelStrip } from './composer-model-strip'
 import {
   clearAvailableModelsCacheForTests,
   refreshAvailableModels,
@@ -155,7 +156,7 @@ describe('ModelPicker runtime confirmation', () => {
     expect(invoke.mock.calls.filter(([m]) => m === 'model.list')).toHaveLength(1)
   })
 
-  it('keeps the confirmed model selected while switching and applies the returned runtime model', async () => {
+  it('closes the picker immediately, exposes the pending switch, and applies the returned runtime model (batch 4C)', async () => {
     let confirmSwitch: ((value: { modelId: string }) => void) | undefined
     invoke.mockImplementation(async (method) => {
       if (method === 'model.list') {
@@ -170,11 +171,17 @@ describe('ModelPicker runtime confirmation', () => {
     render(<ModelPicker />)
     fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
 
+    // Picker đóng NGAY khi chọn (không treo spinner trong picker); runState chưa đổi
+    // tới khi runtime ack, chip đọc pending record qua peekPendingModelSwitch.
+    expect(useUIStore.getState().modelPickerOpen).toBe(false)
+    expect(screen.queryByRole('button', { name: /gpt\/new/i })).toBeNull()
     expect(useUIStore.getState().runState.model).toBe('anthropic/old')
-    expect(screen.getByRole('button', { name: /gpt\/new/i })).toBeDisabled()
+    expect(peekPendingModelSwitch()?.requestedModel).toBe('openai/gpt/new')
+    expect(peekPendingModelSwitch()?.sessionFile).toBe('C:/sessions/one.jsonl')
 
     confirmSwitch?.({ modelId: 'openai/gpt/new' })
     await waitFor(() => expect(useUIStore.getState().runState.model).toBe('openai/gpt/new'))
+    await waitFor(() => expect(peekPendingModelSwitch()).toBeNull())
   })
 
   it('stores a new-session preselection without touching a running Worker', async () => {
@@ -207,7 +214,75 @@ describe('ModelPicker runtime confirmation', () => {
     fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
 
     await waitFor(() => expect(useUIStore.getState().runState.model).toBe('anthropic/old'))
-    expect(useUIStore.getState().modelPickerOpen).toBe(true)
+    // Picker đã đóng ngay từ lúc chọn và KHÔNG mở lại khi lỗi: pending clear → chip
+    // revert về mô hình cũ (store chưa từng bị ghi đè), lỗi báo qua toast.
+    expect(useUIStore.getState().modelPickerOpen).toBe(false)
+    expect(peekPendingModelSwitch()).toBeNull()
+    expect(toastSpies.error).toHaveBeenCalledWith('provider rejected model')
+  })
+
+  it('times out a hung ack: pending clears, chip reverts, error is reported (batch 4C)', async () => {
+    invoke.mockImplementation(async (method) => {
+      if (method === 'model.list') {
+        return { models: [{ provider: 'openai', id: 'gpt/new', available: true }] }
+      }
+      if (method === 'model.set') return new Promise(() => {}) // never acks
+      throw new Error(`unexpected ${method}`)
+    })
+
+    render(<ModelPicker />)
+    const row = await screen.findByRole('button', { name: /gpt\/new/i })
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(row)
+      expect(useUIStore.getState().modelPickerOpen).toBe(false)
+      expect(peekPendingModelSwitch()?.requestedModel).toBe('openai/gpt/new')
+      await act(async () => {
+        vi.advanceTimersByTime(MODEL_SWITCH_TIMEOUT_MS + 1)
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    await waitFor(() => expect(peekPendingModelSwitch()).toBeNull())
+    expect(useUIStore.getState().runState.model).toBe('anthropic/old')
+    expect(toastSpies.error).toHaveBeenCalled()
+  })
+
+  it('composer chip shows the requested model + busy while switching, then settles (batch 4C)', async () => {
+    let confirmSwitch: ((value: { modelId: string }) => void) | undefined
+    invoke.mockImplementation(async (method) => {
+      if (method === 'model.list') {
+        return { models: [{ provider: 'openai', id: 'gpt/new', available: true }] }
+      }
+      if (method === 'model.set') {
+        return await new Promise<{ modelId: string }>((resolve) => { confirmSwitch = resolve })
+      }
+      throw new Error(`unexpected ${method}`)
+    })
+    const StripHarness = () => {
+      const model = useUIStore((s) => s.runState.model)
+      return <ComposerModelStrip model={model} thinkingLevel="medium" onModelClick={() => {}} onThinkingClick={() => {}} />
+    }
+    const { container } = render(
+      <>
+        <StripHarness />
+        <ModelPicker />
+      </>,
+    )
+    const chip = container.querySelector('[data-composer-model-chip]') as HTMLElement
+    expect(chip.textContent).toContain('old')
+    expect(chip.getAttribute('aria-busy')).toBeNull()
+
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
+    // Picker đã đóng; chip chuyển sang mô hình được chọn + trạng thái đang chuyển.
+    expect(useUIStore.getState().modelPickerOpen).toBe(false)
+    expect(chip.textContent).toContain('gpt/new')
+    expect(chip.getAttribute('aria-busy')).toBe('true')
+
+    confirmSwitch?.({ modelId: 'openai/gpt/new' })
+    await waitFor(() => expect(useUIStore.getState().runState.model).toBe('openai/gpt/new'))
+    await waitFor(() => expect(chip.getAttribute('aria-busy')).toBeNull())
+    expect(chip.textContent).toContain('gpt/new')
   })
 
   it('does not pollute the current session when the request was issued for another session', async () => {

@@ -166,6 +166,8 @@
   "firstMsgIsTitle": "首条消息即对话标题",
   "switchedModel": "已切换到 {{key}}",
   "switchFailed": "切换失败",
+  "switchingModel": "正在切换模型到 {{name}}…",
+  "switchModelTimeout": "切换到 {{key}} 超时 — 仍使用之前的模型",
   "selectModelTitle": "选择模型",
   "current": "当前：",
   "searchModelPlaceholder": "搜索模型",
