@@ -705,13 +705,7 @@
   .nav-row:active {
     background-color: var(--sidebar-row-press);
   }
-  /* 选中 = 无描边的中性填充，比 hover 深一档；文字加一级字重 */
-  .nav-row-active {
-    background-color: var(--list-row-selected) !important;
-  }
-  .shell-track-left .nav-row-active {
-    background-color: var(--sidebar-row-selected) !important;
-  }
+  /* Đang chọn = chỉ đậm chữ, không nền (owner UAT vòng 3: nền tím gây rối mắt). */
   .nav-row-active .sidebar-session-hit,
   .nav-row-active.nav-row {
     font-weight: 500;

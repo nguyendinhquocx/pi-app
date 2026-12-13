@@ -5,13 +5,6 @@ import { __resetRefreshWorkspaceSessionListsForTests } from '@renderer/lib/refre
 import { ProjectSidebar } from './project-sidebar'
 import type { GitWorktreeList } from '@shared/git-worktree'
 
-/** Collapsed subagent children stay mounted for the height transition but are hidden from AT and focus. */
-function expectCollapsedChild(text: string): void {
-  const element = screen.queryByText(text)
-  if (element) expect(element.closest('[aria-hidden="true"][inert]')).not.toBeNull()
-}
-
-
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), activate: vi.fn() }))
 vi.mock('@renderer/lib/ipc-client', () => ({ ipcClient: { invoke: mocks.invoke } }))
 vi.mock('@renderer/lib/activate-workspace', () => ({ activateWorkspace: mocks.activate, switchSessionInPlace: vi.fn(), previewSessionInPlace: vi.fn() }))
@@ -50,7 +43,7 @@ function sidebar() {
 }
 
 describe('repository / checkout / session sidebar', () => {
-  it('nests valid checkouts once and reads only the active checkout on startup', async () => {
+  it('nests valid checkouts once and reads every visible checkout on startup (projects expanded by default)', async () => {
     const { container } = sidebar()
     const repository = await screen.findByRole('group', { name: 'repo' })
     await screen.findByText('/copies/feature question')
@@ -60,9 +53,10 @@ describe('repository / checkout / session sidebar', () => {
     const feature = container.querySelector('[data-workspace="/copies/feature"]')!
     expect(feature.textContent).toContain('/copies/feature question')
     expect(feature.textContent).not.toContain('/repo question')
-    expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.list')).toEqual([
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.list')).toHaveLength(3))
+    expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.list')).toEqual(expect.arrayContaining([
       ['session.list', { workspaceId: '/copies/feature', refresh: true }],
-    ])
+    ]))
     expect(mocks.invoke.mock.calls.filter(([method]) => method === 'desktop.gitWorktrees').every(([, req]) => !!req.workspaceId)).toBe(true)
   })
 
@@ -94,7 +88,7 @@ describe('repository / checkout / session sidebar', () => {
     await screen.findByText('/copies/feature question')
     fireEvent.focus(screen.getByRole('searchbox'))
     fireEvent.click(screen.getByRole('switch', { name: 'All projects' }))
-    expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.list')).toHaveLength(1)
+    await waitFor(() => expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.list')).toHaveLength(3))
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'lookup' } })
     await screen.findByText('/repo question')
     await screen.findByText('/notes question')
@@ -109,7 +103,7 @@ describe('repository / checkout / session sidebar', () => {
   it('searches a child without stripping its parent from the project tree', async () => {
     const invoke = mocks.invoke.getMockImplementation()!
     mocks.invoke.mockImplementation(async (method, req) => {
-      if (method === 'session.list') return { sessions: [
+      if (method === 'session.list' && req?.workspaceId === '/copies/feature') return { sessions: [
         { sessionId: 'root', sessionFile: '/sessions/root.jsonl', title: 'Build sidebar', updatedAt: 1, modelId: '' },
         { sessionId: 'child', sessionFile: '/sessions/child.jsonl', parentSessionFile: '/sessions/root.jsonl', title: 'Review findings', firstMessage: 'needle', updatedAt: 2, modelId: '' },
       ] }
@@ -117,24 +111,27 @@ describe('repository / checkout / session sidebar', () => {
     })
     const { container } = sidebar()
     await screen.findByText('Build sidebar')
-    expectCollapsedChild('Review findings')
+    // Projects and session children are expanded by default now; searching must not
+    // strip the parent even though the match is only on the child.
+    expect(screen.getByText('Review findings')).toBeInTheDocument()
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'needle' } })
     expect(screen.getByText('Build sidebar')).toBeInTheDocument()
     expect(screen.getByText('Review findings')).toBeInTheDocument()
     expect(container.querySelectorAll('.sidebar-session-tree > [data-session-file]')).toHaveLength(1)
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: '' } })
-    expectCollapsedChild('Review findings')
+    expect(screen.getByText('Review findings')).toBeInTheDocument()
   })
 
   it('shows a retryable read error instead of claiming an unread directory has no sessions', async () => {
     failSessions = true
     const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    sidebar()
-    await screen.findByText('Sessions could not be loaded. Please try again.')
+    const { container } = sidebar()
+    await screen.findAllByText('Sessions could not be loaded. Please try again.')
     failSessions = false
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    const feature = container.querySelector('[data-workspace="/copies/feature"]')!
+    fireEvent.click(within(feature as HTMLElement).getByRole('button', { name: 'Retry' }))
     await screen.findByText('/copies/feature question')
-    expect(screen.queryByText('Sessions could not be loaded. Please try again.')).toBeNull()
+    expect(within(feature as HTMLElement).queryByText('Sessions could not be loaded. Please try again.')).toBeNull()
     log.mockRestore()
   })
 

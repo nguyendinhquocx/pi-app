@@ -69,7 +69,12 @@ export function ProjectSidebar({
   const [sessionErrors, setSessionErrors] = useState<Record<string, string>>({})
   const [repositoryOpen, setRepositoryOpen] = useState<Record<string, boolean>>({})
   const [sandboxes, setSandboxes] = useState<SandboxEntry[]>([])
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set())
+  // Projects start expanded (owner UAT): this set only records projects the user manually
+  // collapsed during this mount — same collapsed-set pattern as session children.
+  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(() => new Set())
+  // Session lists load once per project per mount (expanded projects need their rows);
+  // the ref also stops a failing load from retry-looping through the expand effect.
+  const attemptedSessionLoadRef = useRef<Set<string>>(new Set())
   const [recentProjectsFixedOrder, setRecentProjectsFixedOrder] = useState(false)
   const fixedOrderRef = useRef(false)
   // Temporary chats start collapsed (remembered); they open by themselves when the active
@@ -114,6 +119,7 @@ export function ProjectSidebar({
   const loadWorkspaceSessions = useCallback(async (workspaceId: string) => {
     if (!workspaceId || isSandboxPath(workspaceId)) return
     const key = workspacePathKey(workspaceId)
+    attemptedSessionLoadRef.current.add(key)
     setLoadingSessionPaths((previous) => new Set(previous).add(key))
     try {
       await refreshWorkspaceSessionLists({ workspaceIds: [workspaceId] })
@@ -301,7 +307,7 @@ export function ProjectSidebar({
     worktrees.refresh()
     reloadSidebarSettings()
     refreshSandboxes()
-    const visible = diskPaths.filter((path) => expandedPaths.has(workspacePathKey(path)))
+    const visible = diskPaths.filter((path) => !collapsedPaths.has(workspacePathKey(path)))
     void refreshWorkspaceSessionLists({ workspaceIds: visible })
   }
   useEffect(() => {
@@ -310,18 +316,37 @@ export function ProjectSidebar({
     return () => window.removeEventListener(SIDEBAR_RELOAD_EVENT, onReload)
   }, [])
 
-  // Current project only on startup / workspace switch — never every recent project.
+  // Workspace switch opens its project (a manual collapse from earlier this mount must not
+  // hide the conversation the user just switched to) and refreshes its session list. On
+  // mount the expanded-projects effect below already loads the current workspace, so the
+  // refresh only fires on an actual switch — otherwise the same list loads twice.
+  const previousWorkspaceRef = useRef(currentWorkspace)
   useEffect(() => {
     if (!currentWorkspace || isSandboxPath(currentWorkspace)) return
+    const switched = !workspacePathsEqual(previousWorkspaceRef.current, currentWorkspace)
+    previousWorkspaceRef.current = currentWorkspace
     const frame = requestAnimationFrame(() => {
-      setExpandedPaths((previous) => {
-        if (previous.has(currentKey)) return previous
-        return new Set(previous).add(currentKey)
+      setCollapsedPaths((previous) => {
+        if (!previous.has(currentKey)) return previous
+        const next = new Set(previous)
+        next.delete(currentKey)
+        return next
       })
-      void loadWorkspaceSessions(currentWorkspace)
+      if (switched) void loadWorkspaceSessions(currentWorkspace)
     })
     return () => cancelAnimationFrame(frame)
   }, [currentWorkspace, currentKey, loadWorkspaceSessions])
+
+  // Expanded projects show their sessions, so load each expanded project's list once on
+  // mount (and when a project expands or appears via worktree discovery).
+  useEffect(() => {
+    for (const path of diskPaths) {
+      const key = workspacePathKey(path)
+      if (collapsedPaths.has(key) || attemptedSessionLoadRef.current.has(key)) continue
+      if (key in sessionsByWorkspace) continue
+      void loadWorkspaceSessions(path)
+    }
+  }, [diskPaths, collapsedPaths, sessionsByWorkspace, loadWorkspaceSessions])
 
   useEffect(() => {
     const onWorkspaceSessions = (event: Event) => {
@@ -394,7 +419,11 @@ export function ProjectSidebar({
         enterBlankSession('pending-project')
         void import('@renderer/lib/composer-run-display').then((m) => m.refreshComposerRunDisplay())
       }
-      setExpandedPaths((prev) => new Set(prev).add(workspacePathKey(workspacePath)))
+      setCollapsedPaths((prev) => {
+        const next = new Set(prev)
+        next.delete(workspacePathKey(workspacePath))
+        return next
+      })
     } catch (e) {
       console.error('New session (home) failed:', e)
     }
@@ -428,7 +457,7 @@ export function ProjectSidebar({
   const renderProject = (project: GitWorktree, grouped: boolean, repositoryPath?: string | null, siblingPaths?: string[]) => {
     const { path } = project
     const key = workspacePathKey(path)
-    const open = searchActive || expandedPaths.has(key)
+    const open = searchActive || !collapsedPaths.has(key)
     const rows = mergedSessionsByWorkspace[key] || []
     const fallbackName = grouped && project.isMain ? t('common:sidebar.mainWorktree') : diskProjectName(path)
     const displayName = resolveProjectDisplayName(projectDisplayNames, path, fallbackName, { grouped })
@@ -441,12 +470,16 @@ export function ProjectSidebar({
       active={workspacePathsEqual(path, currentWorkspace)}
       open={open}
       onOpenProject={() => {
-        setExpandedPaths((previous) => new Set(previous).add(key))
+        setCollapsedPaths((previous) => {
+          const next = new Set(previous)
+          next.delete(key)
+          return next
+        })
         void switchDiskProject(path)
       }}
       onToggleOpen={() => {
-        const willExpand = !expandedPaths.has(key)
-        setExpandedPaths((previous) => {
+        const willExpand = collapsedPaths.has(key)
+        setCollapsedPaths((previous) => {
           const next = new Set(previous)
           if (next.has(key)) next.delete(key)
           else next.add(key)
