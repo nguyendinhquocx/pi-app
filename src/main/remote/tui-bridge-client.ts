@@ -60,7 +60,14 @@ import { resolveActiveAgentDir } from '../agent-dir'
 /** Bridge wire protocol this client speaks (spec A1 bumps the bridge 1 → 2). */
 export const OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION = 2
 /** Total probe budget: identity + connect + auth + status (spec B0: ≤2s). */
-export const PROBE_DEADLINE_MS = 2_000
+/**
+ * Probe budget (connect+auth+status after identity). Raised from the spec's
+ * 2s after T10 UAT (2026-12-13): under machine load the identity CIM spawn
+ * alone takes 0.5-1.7s and probes timed out before connect, silently
+ * demoting TUI-owned sends to the legacy worker path. Internal latency
+ * budget only — wire contract unchanged.
+ */
+export const PROBE_DEADLINE_MS = 4_000
 /** Per-request ack budget; exceeding it is `unknown_state`, never a retryguess. */
 export const ACK_DEADLINE_MS = 5_000
 /** How long a verified connection is trusted without live identity re-query. */
@@ -479,9 +486,44 @@ const nullProvider: ProcessIdentityProvider = {
   getStartIdentity: () => Promise.resolve(null),
 }
 
+export const IDENTITY_CACHE_TTL_MS = 15_000
+
+/**
+ * Memoizes positive identity reads per pid for a short TTL. A pid's start
+ * identity is immutable while it lives, so repeated probes (pre-probe +
+ * inside-fence revalidation on every mutation) skip the CIM spawn. Safety:
+ * a reused pid returns the stale identity, which then mismatches any fresh
+ * discovery (fail-closed unverified) and, against a stale discovery, still
+ * funnels into the live connect/auth/status proof. Nulls (dead/unprovable)
+ * are never cached. Concurrent reads for one pid share one inner call.
+ */
+export function createCachingIdentityProvider(
+  inner: ProcessIdentityProvider,
+  ttlMs: number = IDENTITY_CACHE_TTL_MS,
+  now: () => number = Date.now,
+): ProcessIdentityProvider {
+  const cache = new Map<number, { identity: string; expiresAt: number }>()
+  const inFlight = new Map<number, Promise<string | null>>()
+  return {
+    getStartIdentity(pid: number): Promise<string | null> {
+      const hit = cache.get(pid)
+      if (hit && now() < hit.expiresAt) return Promise.resolve(hit.identity)
+      const pending = inFlight.get(pid)
+      if (pending) return pending
+      const flight = inner.getStartIdentity(pid).then((identity) => {
+        inFlight.delete(pid)
+        if (identity !== null) cache.set(pid, { identity, expiresAt: now() + ttlMs })
+        return identity
+      }, () => { inFlight.delete(pid); return null })
+      inFlight.set(pid, flight)
+      return flight
+    },
+  }
+}
+
 export function createPlatformIdentityProvider(): ProcessIdentityProvider {
-  if (process.platform === 'win32') return win32CimProvider
-  if (process.platform === 'linux') return linuxProcProvider
+  if (process.platform === 'win32') return createCachingIdentityProvider(win32CimProvider)
+  if (process.platform === 'linux') return createCachingIdentityProvider(linuxProcProvider)
   return nullProvider
 }
 

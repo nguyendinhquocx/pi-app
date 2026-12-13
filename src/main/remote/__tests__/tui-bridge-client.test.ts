@@ -15,6 +15,7 @@ import {
   normalizeWindowsProcessStartUtc,
   parseLinuxStartTicks,
   processIdentitiesMatch,
+  createCachingIdentityProvider,
   PROBE_DEADLINE_MS,
   ACK_DEADLINE_MS,
   type OwnerPromptRequest,
@@ -309,9 +310,31 @@ afterEach(async () => {
 })
 
 describe('exported constants', () => {
-  it('probe deadline is 2s and ack deadline is 5s (spec B0)', () => {
-    expect(PROBE_DEADLINE_MS).toBe(2_000)
+  it('probe deadline is 4s and ack deadline is 5s (spec B0; probe raised after T10 UAT load timeouts)', () => {
+    expect(PROBE_DEADLINE_MS).toBe(4_000)
     expect(ACK_DEADLINE_MS).toBe(5_000)
+  })
+
+  it('identity cache memoizes positive reads per pid within TTL and never caches nulls', async () => {
+    let calls = 0
+    let clock = 1_000_000
+    let next: string | null = '2026-01-01T00:00:00.000000Z'
+    const inner: ProcessIdentityProvider = {
+      getStartIdentity: async () => { calls++; return next },
+    }
+    const provider = createCachingIdentityProvider(inner, 15_000, () => clock)
+    await expect(provider.getStartIdentity(4242)).resolves.toBe('2026-01-01T00:00:00.000000Z')
+    await expect(provider.getStartIdentity(4242)).resolves.toBe('2026-01-01T00:00:00.000000Z')
+    expect(calls).toBe(1)
+    clock += 15_001
+    next = '2026-01-02T00:00:00.000000Z'
+    await expect(provider.getStartIdentity(4242)).resolves.toBe('2026-01-02T00:00:00.000000Z')
+    expect(calls).toBe(2)
+    clock += 15_001
+    next = null
+    await expect(provider.getStartIdentity(4242)).resolves.toBeNull()
+    await expect(provider.getStartIdentity(4242)).resolves.toBeNull()
+    expect(calls).toBe(4)
   })
 })
 
