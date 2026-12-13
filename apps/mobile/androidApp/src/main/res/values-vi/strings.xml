@@ -65,7 +65,7 @@
     <string name="more_steps">Còn %1$d bước nữa</string>
     <string name="step_ok">đạt</string>
     <string name="step_failed">thất bại</string>
-    <string name="composer_hint_idle">Goin nhan</string>
+    <string name="composer_hint_idle">Gõ tin nhắn</string>
     <string name="composer_hint_running">Thêm ghi chú — gửi để điều hướng phiên đang chạy</string>
     <string name="composer_label">Tin nhắn cho pi</string>
     <string name="queued">Đang xếp hàng: %1$s</string>
