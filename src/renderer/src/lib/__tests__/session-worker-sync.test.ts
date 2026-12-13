@@ -103,6 +103,7 @@ describe('session-worker-sync', () => {
       sessionId: null,
       sessionFile: '/b.jsonl',
       status: 'idle',
+      bound: false,
     })
   })
 
@@ -266,6 +267,27 @@ describe('session-worker-sync', () => {
     )
 
     expect(reconcileSessionRuntimeIdle).toHaveBeenCalledWith('/b.jsonl')
+  })
+
+  it('does not clear runtime on a vacuous bound:false idle (TUI-owned session has no desktop slot)', () => {
+    const reconcileSessionRuntimeIdle = vi.fn()
+    const setWorkerLiveSnapshot = vi.fn()
+    applyLiveSnapshotToView(
+      '/tui.jsonl',
+      { sessionId: null, sessionFile: '/tui.jsonl', status: 'idle', bound: false },
+      {
+        historySessionFile: '/tui.jsonl',
+        runState: { status: 'running', toolCount: 0, errorCount: 0 },
+        setWorkerLiveSnapshot,
+        setRunState: vi.fn(),
+        reconcileSessionRuntimeIdle,
+      } as Parameters<typeof applyLiveSnapshotToView>[2],
+    )
+    // The watcher's running state survives; only the bound idle path may reconcile it away.
+    expect(reconcileSessionRuntimeIdle).not.toHaveBeenCalled()
+    expect(setWorkerLiveSnapshot).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionFile: '/tui.jsonl', status: 'idle', bound: false }),
+    )
   })
 
   it('ignores an idle poll that races ahead of the first run event', () => {

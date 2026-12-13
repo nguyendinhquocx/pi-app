@@ -47,7 +47,9 @@ export function ProjectSessionTree({
   const historySessionFile = useUIStore((st) => st.historySessionFile)
   const subagentSessionGroup = useUIStore((st) => st.subagentSessionGroup)
   const catalogReady = useToolCardCatalogReady()
-  const [expandedSessionFiles, setExpandedSessionFiles] = useState<Set<string>>(() => new Set())
+  // Children are expanded by default (owner UAT: no click-to-reveal on every entry);
+  // this set only records parents the user manually collapsed during this mount.
+  const [collapsedSessionFiles, setCollapsedSessionFiles] = useState<Set<string>>(() => new Set())
   const isCurrentProject = workspacePathsEqual(currentWorkspace, workspacePath)
   // Only the viewed project has live subagents; the memoized selector keeps the same array
   // across streaming tokens so this tree does not re-render on every delta.
@@ -110,11 +112,15 @@ export function ProjectSessionTree({
       ancestors.push(parentKey)
       parentKey = tree.byKey.get(parentKey)?.parentKey
     }
-    if (ancestors.length) setExpandedSessionFiles((previous) => new Set([...previous, ...ancestors]))
+    if (ancestors.length) setCollapsedSessionFiles((previous) => {
+      const next = new Set(previous)
+      for (const key of ancestors) next.delete(key)
+      return next.size === previous.size ? previous : next
+    })
   }, [selectedKey, tree])
 
   useEffect(() => {
-    setExpandedSessionFiles((previous) => {
+    setCollapsedSessionFiles((previous) => {
       const next = new Set([...previous].filter((key) => {
         const node = tree.byKey.get(key)
         return node && (node.children.length > 0 || node.liveChildren.length > 0)
@@ -144,7 +150,7 @@ export function ProjectSessionTree({
     const { children, liveChildren: transientChildren } = node
     const childCount = children.length + transientChildren.length
     const childrenId = `session-children-${encodeURIComponent(node.key)}`
-    const expanded = !!searchQuery.trim() || expandedSessionFiles.has(node.key)
+    const expanded = !!searchQuery.trim() || !collapsedSessionFiles.has(node.key)
     const ownAttention = selectSessionAttention(sessionFile, sessionAttention)
     const attention = node.liveChild?.state === 'running' && ownAttention === 'idle' ? 'working' : ownAttention
     const forkSource = s.forkedFromSessionFile ? sessionsByFile.get(workspacePathKey(s.forkedFromSessionFile)) : undefined
@@ -260,7 +266,7 @@ export function ProjectSessionTree({
               aria-controls={childrenId}
               title={t('common:sidebar.childSessionCount', { count: childCount })}
               onClick={() => {
-                setExpandedSessionFiles((previous) => {
+                setCollapsedSessionFiles((previous) => {
                   const next = new Set(previous)
                   if (next.has(node.key)) next.delete(node.key)
                   else next.add(node.key)
@@ -272,7 +278,6 @@ export function ProjectSessionTree({
                 isChild ? 'h-[30px] min-w-[30px]' : 'h-11 min-w-11',
               )}
             >
-              <span className="sidebar-child-count">{childCount}</span>
               <ChevronRight
                 className="chevron-expand h-3 w-3 text-foreground-secondary/75"
                 data-open={expanded ? 'true' : 'false'}

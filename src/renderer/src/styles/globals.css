@@ -2917,17 +2917,6 @@
 .sidebar-children-guide > * + * {
   margin-top: 1px;
 }
-.sidebar-child-count {
-  min-width: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  line-height: 16px;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-  color: var(--text-secondary);
-  background: color-mix(in srgb, var(--text-secondary) 10%, transparent);
-}
 .sidebar-child-state {
   width: 8px;
   height: 8px;

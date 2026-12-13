@@ -7,6 +7,10 @@ export type WorkerLiveSnapshot = {
   sessionId: string | null
   sessionFile: string | null
   status: 'idle' | 'running' | 'failed' | 'unknown'
+  /** Desktop pool slot binding for the answered session. `false` = vacuous idle (no
+   * desktop slot, e.g. TUI-owned session): such a snap must never clear a running
+   * state owned by the file watcher. Undefined keeps legacy behaviour. */
+  bound?: boolean
 }
 
 function runtimeRunningForSession(
@@ -40,7 +44,7 @@ export async function fetchWorkerLiveSnapshot(
     .invoke('runtime.getState', Object.keys(payload).length ? payload : undefined)
     .catch(() => null)
   const st = r?.state as
-    | { sessionId?: string; sessionFile?: string; isStreaming?: boolean }
+    | { sessionId?: string; sessionFile?: string; isStreaming?: boolean; bound?: boolean }
     | null
     | undefined
 
@@ -55,12 +59,13 @@ export async function fetchWorkerLiveSnapshot(
 
   if (requested) {
     if (repliedFile && !sessionFilesEqual(repliedFile, requested)) {
-      return { sessionId: null, sessionFile: requested, status: 'idle' }
+      return { sessionId: null, sessionFile: requested, status: 'idle', bound: false }
     }
     return {
       sessionId: st.sessionId ?? null,
       sessionFile: requested,
       status: streaming ? 'running' : 'idle',
+      bound: st.bound,
     }
   }
 
@@ -68,6 +73,7 @@ export async function fetchWorkerLiveSnapshot(
     sessionId: st.sessionId ?? null,
     sessionFile: repliedFile,
     status: streaming ? 'running' : 'idle',
+    bound: st.bound,
   }
 }
 
@@ -240,7 +246,9 @@ export function applyLiveSnapshotToView(
     return
   }
 
-  if (boundSnap.status !== 'running' && viewSessionFile) {
+  // A vacuous idle (bound:false — no desktop pool slot for this session) must not clear
+  // the watcher's running state; same principle as the `unknown` early-return above.
+  if (boundSnap.status !== 'running' && viewSessionFile && boundSnap.bound !== false) {
     store.reconcileSessionRuntimeIdle?.(viewSessionFile)
   }
   store.setWorkerLiveSnapshot(boundSnap)

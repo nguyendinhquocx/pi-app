@@ -69,7 +69,7 @@ describe('ProjectSessionTree subagent rows', () => {
     })
   })
 
-  it('nests persisted children under their parent and keeps them collapsed by default', () => {
+  it('nests persisted children under their parent and keeps them expanded by default', () => {
     useUIStore.setState({ currentSessionId: 'parent-session', historySessionFile: '/sessions/parent.jsonl', subagentSessionGroup: null })
     const { container } = render(<ProjectSessionTree
       workspacePath="/workspace"
@@ -79,15 +79,15 @@ describe('ProjectSessionTree subagent rows', () => {
       ]}
       loading={false} currentWorkspace="/workspace" currentSessionId="parent-session" onSessionContextMenu={vi.fn()}
     />)
-    expectCollapsedChild('Finished review')
-    const toggle = screen.getByRole('button', { name: 'Toggle subagents for Parent conversation' })
-    expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    expect(toggle).toHaveTextContent('1')
-    fireEvent.click(toggle)
     expect(screen.getByText('Finished review')).toBeInTheDocument()
+    const toggle = screen.getByRole('button', { name: 'Toggle subagents for Parent conversation' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(toggle.querySelector('.sidebar-child-count')).toBeNull()
     expect(container.querySelectorAll('.sidebar-session-tree > [data-session-file]')).toHaveLength(1)
     fireEvent.click(toggle)
     expectCollapsedChild('Finished review')
+    fireEvent.click(toggle)
+    expect(screen.getByText('Finished review')).toBeInTheDocument()
   })
 
   it('lists forks flat with their source instead of nesting them like subagents', () => {
@@ -126,7 +126,8 @@ describe('ProjectSessionTree subagent rows', () => {
     expect(screen.queryByText('Unrelated')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Toggle subagents for Parent' })).toHaveAttribute('aria-expanded', 'true')
     rerender(<ProjectSessionTree {...props} searchQuery="" />)
-    expectCollapsedChild('Child')
+    // Clearing search falls back to the default (expanded), not to collapsed.
+    expect(screen.getByText('Child')).toBeInTheDocument()
     expect(screen.getByText('Unrelated')).toBeInTheDocument()
   })
 
@@ -159,7 +160,7 @@ describe('ProjectSessionTree subagent rows', () => {
         { sessionId: 'child-session', sessionFile: file, parentSessionFile: '/sessions/parent.jsonl', title: 'Recorded scout', updatedAt: 2, modelId: '' },
       ]}
     />)
-    expect(screen.getByRole('button', { name: 'Toggle subagents for Parent' })).toHaveTextContent('1')
+    expect(screen.getByRole('button', { name: 'Toggle subagents for Parent' }).querySelector('.sidebar-child-count')).toBeNull()
     expect(container.querySelectorAll(`[data-session-file="${file}"]`)).toHaveLength(1)
     expect(container.querySelectorAll('.sidebar-subagent-row')).toHaveLength(0)
     fireEvent.click(screen.getByRole('button', { name: /^Recorded scout/ }))
@@ -226,7 +227,7 @@ describe('ProjectSessionTree subagent rows', () => {
 
     expect(screen.getByRole('button', {
       name: 'Toggle subagents for Parent conversation',
-    })).toHaveAttribute('aria-expanded', 'false')
+    })).toHaveAttribute('aria-expanded', 'true')
   })
 
   it('should_show_only_running_children_and_keep_the_title_before_the_right_toggle', () => {
@@ -367,7 +368,7 @@ describe('ProjectSessionTree subagent rows', () => {
 
     expect(await screen.findByRole('button', {
       name: 'Toggle subagents for Parent conversation',
-    })).toHaveAttribute('aria-expanded', 'false')
+    })).toHaveAttribute('aria-expanded', 'true')
   })
 
   it('should_use_the_current_parent_timeline_instead_of_stale_retained_children', () => {
