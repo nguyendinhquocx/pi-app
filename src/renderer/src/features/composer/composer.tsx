@@ -41,6 +41,7 @@ import { useExtensionUIStore } from '@renderer/stores/extension-ui-store'
 import { insertTextAtCursor } from './composer-editor-caret'
 import { makeComposerEditorAdapter } from './composer-editor-adapter'
 import { useComposerSlash } from './use-composer-slash'
+import { useComposerGlobalKeys } from './use-composer-global-keys'
 import { ComposerSlashPopover } from './composer-slash-popover'
 import { useComposerSend } from './use-composer-send'
 import { ComposerCompactionBanner } from './composer-compaction-banner'
@@ -144,6 +145,10 @@ export function Composer() {
   const composerPrefillMode = useUIStore((s) => s.composerPrefillMode)
   const setComposerPrefill = useUIStore((s) => s.setComposerPrefill)
   const metrics = useComposerMetrics()
+  // Batch 4D: printable keys typed outside any editable surface land in the composer
+  // (Telegram-style). Off while the composer is locked (session preview) or an
+  // extension dialog owns the screen.
+  useComposerGlobalKeys(canSendMessages && !extensionDialogOpen)
   const { voiceState, toggle: toggleVoice, holdStart, holdEnd, disabled: voiceDisabled } = useVoiceInput(canSendMessages, (spoken) => {
     const el = editorRef.current
     if (el) insertTextAtCursor(el, spoken)
