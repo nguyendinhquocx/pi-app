@@ -41,6 +41,8 @@ import { workspacePathsEqual } from '@shared/workspace-path'
 import { uiText } from '../../ui-language'
 import { wslPathToWindows } from '@shared/wsl-path'
 import { getAgentRuntimeConfig } from '../../wsl/runtime-config'
+import { dirname } from 'node:path'
+import { defaultSessionDirFor } from '../../session-list-incremental'
 
 /** Rows from the WSL preview arrive over JSON stdio, so dates may be ISO strings (or numbers). */
 function timeMs(value: unknown): number {
@@ -58,8 +60,14 @@ export function registerSessionHandlers(): void {
     }
     const sessions = workspaceId ? await sessionPreviewProcess.listSessions(workspaceId) : []
     const runtime = getAgentRuntimeConfig()
+    const workspaceDir = workspaceId ? defaultSessionDirFor(workspaceId) : ''
     const ownedSessions = sessions.filter((s) => {
       if (!s.cwd || workspacePathsEqual(s.cwd, workspaceId)) return true
+      // Rows come from scanning this workspace's session dir, and dir ownership is the SDK's
+      // own listing semantics (listSessionsFromDir ignores header cwd): a session spawned
+      // from another cwd (e.g. an EP child whose header cwd is the repo) but filed in this
+      // dir still belongs to this workspace's list.
+      if (workspaceDir && workspacePathsEqual(dirname(s.path), workspaceDir)) return true
       return runtime.mode === 'wsl' && !!runtime.distro
         && workspacePathsEqual(wslPathToWindows(runtime.distro, s.cwd), workspaceId)
     })
