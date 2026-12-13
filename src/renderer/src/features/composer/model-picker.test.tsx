@@ -63,8 +63,6 @@ describe('ModelPicker runtime confirmation', () => {
 
     render(<ModelPicker />)
 
-    expect(screen.getByRole('button', { name: /openai/i })).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: /openai/i }))
     expect(screen.getByRole('button', { name: /cached/i })).toBeTruthy()
     expect(invoke.mock.calls.filter(([method]) => method === 'model.list')).toHaveLength(2)
 
@@ -78,7 +76,6 @@ describe('ModelPicker runtime confirmation', () => {
     invoke.mockRejectedValueOnce(new Error('offline'))
 
     render(<ModelPicker />)
-    fireEvent.click(screen.getByRole('button', { name: /openai/i }))
 
     expect(screen.getByRole('button', { name: /cached/i })).toBeTruthy()
     await waitFor(() => expect(invoke.mock.calls.filter(([method]) => method === 'model.list')).toHaveLength(2))
@@ -104,20 +101,24 @@ describe('ModelPicker runtime confirmation', () => {
     )
 
     await waitFor(() => expect(invoke.mock.calls.filter(([m]) => m === 'model.list')).toHaveLength(2))
-    // Collapsed providers do not render their rows; open the group to see the reloaded model.
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
+    // Flat picker: reloaded rows are visible without expanding any group.
     expect(await screen.findByRole('button', { name: /gpt-4/i })).toBeTruthy()
   })
 
-  it('lists recently used models first and picks them in one click', async () => {
-    localStorage.setItem('pi-desktop:recent-models', JSON.stringify(['openai/gpt-4']))
-    invoke.mockResolvedValue({ models: [{ provider: 'openai', id: 'gpt-4', available: true }, { provider: 'xai', id: 'grok', available: true }] })
+  it('shows only curated rows flat and pins the current model outside the list', async () => {
+    invoke.mockResolvedValue({ models: [
+      { provider: 'openai-codex', id: 'gpt-6-luna', available: true },
+      { provider: 'xai', id: 'grok', available: true },
+      { provider: 'deepseek', id: 'deepseek-flash', available: true },
+    ] })
 
     render(<ModelPicker />)
 
-    expect(await screen.findByText(/Recent|最近使用|recentModels/)).toBeTruthy()
-    expect(await screen.findByRole('button', { name: /gpt-4/i })).toBeTruthy()
+    expect(await screen.findByRole('button', { name: /gpt-6-luna \[openai-codex\]/i })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /deepseek-flash \[deepseek\]/i })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /grok/i })).toBeNull()
+    // Current model (anthropic/old) is outside the curated list → pinned row on top.
+    expect(screen.getByRole('button', { name: /old \[anthropic\]/i })).toBeTruthy()
   })
 
   it('does not reload on non-run events', async () => {
@@ -146,8 +147,7 @@ describe('ModelPicker runtime confirmation', () => {
     })
 
     render(<ModelPicker />)
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
-    fireEvent.click(screen.getByRole('button', { name: /gpt\/new/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
 
     expect(useUIStore.getState().runState.model).toBe('anthropic/old')
     expect(screen.getByRole('button', { name: /gpt\/new/i })).toBeDisabled()
@@ -166,8 +166,7 @@ describe('ModelPicker runtime confirmation', () => {
     })
 
     render(<ModelPicker />)
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
-    fireEvent.click(screen.getByRole('button', { name: /gpt\/new/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
 
     expect(useUIStore.getState().runState.model).toBe('openai/gpt/new')
     expect(useUIStore.getState().modelPickerOpen).toBe(false)
@@ -184,8 +183,7 @@ describe('ModelPicker runtime confirmation', () => {
     })
 
     render(<ModelPicker />)
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
-    fireEvent.click(screen.getByRole('button', { name: /gpt\/new/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
 
     await waitFor(() => expect(useUIStore.getState().runState.model).toBe('anthropic/old'))
     expect(useUIStore.getState().modelPickerOpen).toBe(true)
@@ -204,8 +202,7 @@ describe('ModelPicker runtime confirmation', () => {
     })
 
     render(<ModelPicker />)
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
-    fireEvent.click(screen.getByRole('button', { name: /gpt\/new/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
     // 非乐观：runtime 确认前 runState 保持原值
     expect(useUIStore.getState().runState.model).toBe('anthropic/old')
 
@@ -238,14 +235,12 @@ describe('ModelPicker runtime confirmation', () => {
     })
 
     const first = render(<ModelPicker />)
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
-    fireEvent.click(screen.getByRole('button', { name: /gpt\/new/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /gpt\/new/i }))
     // 模拟 App 条件卸载：关闭 picker 后组件卸载（局部 pending 重置），再重新打开选第二个
     useUIStore.setState({ modelPickerOpen: false })
     first.unmount()
     useUIStore.setState({ modelPickerOpen: true })
     render(<ModelPicker />)
-    fireEvent.click(await screen.findByRole('button', { name: /openai/i }))
     fireEvent.click(await screen.findByRole('button', { name: /gpt-next/i }))
     expect(resolvers).toHaveLength(2)
 

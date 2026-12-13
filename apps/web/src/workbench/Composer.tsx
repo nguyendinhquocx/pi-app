@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ArrowUp, ChevronDown, Paperclip } from 'lucide-react'
 import type { CommandInfo } from '@shared/remote'
 import type { ContextStats, SessionUsage } from '@shared/remote'
+import { curatedModelRows } from '@shared/remote/model-curation'
 import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
 import {
   countTextOccurrences,
@@ -46,32 +47,8 @@ function messageId(): string {
 
 const MODE_LABEL: Record<'prompt' | 'steer' | 'followUp', string> = { prompt: 'Gửi', steer: 'Steer', followUp: 'Follow-up' }
 
-/**
- * Models the owner actually runs — the picker shows exactly these flat rows when the
- * host catalog reports them (add an id here when a new model joins the rotation).
- * Hosts without any curated model fall back to the full catalog, still flat.
- */
-const CURATED_MODEL_IDS = [
-  'openai-codex/gpt-6-luna',
-  'openai-codex/gpt-6.1-terra',
-  'openai-codex/gpt-6.2-sol',
-  'zai/glm-5.3-flash',
-  'meta/muse-ember-1.1',
-  'deepseek/deepseek-flash',
-] as const
-
-/** `gpt-6.2-sol [openai-codex]` — short id plus provider, mirroring the Li TUI picker. */
-function modelRowLabel(m: ModelOption): string {
-  const slash = m.id.indexOf('/')
-  const short = slash > 0 ? m.id.slice(slash + 1) : m.id
-  const provider = m.provider || (slash > 0 ? m.id.slice(0, slash) : '')
-  return provider ? `${short} [${provider}]` : short
-}
-
-function syntheticModel(id: string): ModelOption {
-  const slash = id.indexOf('/')
-  return { id, name: id, provider: slash > 0 ? id.slice(0, slash) : undefined }
-}
+// Curated rows come from the shared source (@shared/remote/model-curation), also used by
+// the desktop picker; Android mirrors the same list in Sheets.kt (parity-tested).
 
 function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   models: ModelOption[]
@@ -109,16 +86,10 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
   }, [open])
 
   const effective = pending ?? current
-  const rows = useMemo(() => {
-    const byId = new Map(models.map((m) => [m.id, m]))
-    const curated = CURATED_MODEL_IDS.filter((id) => byId.has(id))
-    const baseIds = curated.length > 0 ? [...curated] : models.map((m) => m.id)
-    const list = baseIds.map((id) => byId.get(id) ?? syntheticModel(id))
-    if (effective && !list.some((m) => m.id === effective)) {
-      list.unshift(byId.get(effective) ?? syntheticModel(effective))
-    }
-    return list
-  }, [models, effective])
+  const rows = useMemo(
+    () => curatedModelRows(models, effective).map((r) => ({ id: r.fullId, name: r.model.name ?? r.fullId, provider: r.model.provider, label: r.label })),
+    [models, effective],
+  )
   const currentName = models.find((m) => m.id === effective)?.name ?? effective
 
   const close = (): void => {
@@ -212,7 +183,7 @@ function ModelPicker({ models, current, sessionKey, onSetModel, onError }: {
                       onFocus={() => setActive(index)}
                       onClick={() => void pick(m.id)}
                     >
-                      <span className="model-option-name">{modelRowLabel(m)}</span>
+                      <span className="model-option-name">{m.label}</span>
                       {selected && <span className="sr-only">đang dùng</span>}
                     </button>
                   </li>

@@ -210,7 +210,9 @@ private fun ModelRow(m: ModelInfo, primary: String, secondary: String?, on: Bool
 
 private fun bareId(m: ModelInfo): String = m.id.substringAfter('/')
 
-/** Models the owner actually runs — the picker shows exactly these flat rows when the host catalog reports them. */
+/** Models the owner actually runs — the picker shows exactly these flat rows when the host catalog reports them.
+ *  Kotlin mirror of packages/shared/remote/model-curation.ts (web/desktop source of truth);
+ *  UiBatchTest.curatedModelIdsMirrorSharedTsSource guards the parity. */
 val CURATED_MODEL_IDS = listOf(
     "openai-codex/gpt-6-luna",
     "openai-codex/gpt-6.1-terra",

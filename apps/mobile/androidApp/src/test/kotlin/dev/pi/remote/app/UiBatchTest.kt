@@ -2,6 +2,7 @@ package dev.pi.remote.app
 
 import dev.pi.remote.app.ui.inbox.normalizeSearchText
 import dev.pi.remote.app.ui.inbox.sessionMatchesQuery
+import dev.pi.remote.app.ui.session.CURATED_MODEL_IDS
 import dev.pi.remote.app.ui.session.effectiveComposerModel
 import dev.pi.remote.app.ui.session.effectiveComposerThinking
 import dev.pi.remote.app.ui.session.latestTurnMeta
@@ -20,6 +21,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class UiBatchTest {
     private fun summary(title: String, preview: String? = null) =
@@ -90,6 +92,22 @@ class UiBatchTest {
         assertEquals("gpt-6-luna [openai-codex]", modelRowLabel(ModelInfo("openai-codex/gpt-6-luna", provider = "openai-codex")))
         assertEquals("glm-5.3-flash [zai]", modelRowLabel(ModelInfo("zai/glm-5.3-flash")))
         assertEquals("plain", modelRowLabel(ModelInfo("plain")))
+    }
+
+    @Test fun curatedModelIdsMirrorSharedTsSource() {
+        // Parity guard: web/desktop read packages/shared/remote/model-curation.ts; the Kotlin
+        // mirror in Sheets.kt must carry the identical ordered list.
+        val ts = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
+            .map { it.resolve("packages/shared/remote/model-curation.ts") }
+            .firstOrNull { it.isFile }
+            ?: error("model-curation.ts not found walking up from ${System.getProperty("user.dir")}")
+        val text = ts.readText()
+        val start = text.indexOf("CURATED_MODEL_IDS")
+        assertTrue("CURATED_MODEL_IDS not found in $ts", start >= 0)
+        val end = text.indexOf("] as const", start)
+        assertTrue("CURATED_MODEL_IDS terminator not found in $ts", end > start)
+        val ids = Regex("""'([^']+)'""").findAll(text.substring(start, end)).map { it.groupValues[1] }.toList()
+        assertEquals(CURATED_MODEL_IDS, ids)
     }
 
     @Test fun composerModelChainPickedBeatsStaleTurnMeta() {
