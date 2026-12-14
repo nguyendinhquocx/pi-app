@@ -9,6 +9,7 @@ import {
   readTransientComposerImages,
 } from './composer-transient-draft'
 import { beginSessionNavigation } from '@renderer/lib/session-navigation'
+import { slimReloadExternalUpdate } from '@renderer/lib/session-timeline-sync'
 import { trackingsFor, unknownResendFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
 type WarningOpts = { action?: { label: string; onClick: () => void }; onDismiss?: () => void }
@@ -557,6 +558,198 @@ describe('useComposerSend submission arbitration', () => {
     expect(notice?.live).toBe(true)
   })
 
+  it('reloads a TUI reply that reached disk before the prompt acknowledgement without duplicating the prompt', async () => {
+    vi.useFakeTimers()
+    try {
+      useUIStore.setState({
+        historyTotalCount: 1,
+        historyLoadedCount: 1,
+        timelineItems: [{ id: 'history-user', type: 'user-message', text: 'before', sessionEntryId: 'entry-1', timestamp: 1 }],
+      })
+      mocks.appendOptimistic.mockImplementation((text) => {
+        const state = useUIStore.getState()
+        useUIStore.setState({
+          timelineItems: [
+            ...state.timelineItems,
+            { id: 'opt-user-race', type: 'user-message', text, timestamp: 2 },
+            { id: 'opt-asst-race', type: 'assistant-message', text: '', thinkingText: '', timestamp: 3 },
+          ],
+          optimisticPendingUserText: text,
+          agentTurnBootstrapping: true,
+          streamingAssistantId: 'opt-asst-race',
+        })
+        return { sessionFile: 'C:/sessions/current.jsonl', assistantId: 'opt-asst-race' }
+      })
+      const ack = deferred<{ tuiOwned: true; disposition: 'scheduled' }>()
+      const persistedAt = Date.now() + 1000
+      mocks.invoke.mockImplementation(async (method) => {
+        if (method === 'prompt.send') return ack.promise
+        if (method === 'session.getMessages') return {
+          items: [
+            { id: 'history-user', type: 'user-message', text: 'before', sessionEntryId: 'entry-1', timestamp: 1 },
+            { id: 'disk-user', type: 'user-message', text: 'into the tui', sessionEntryId: 'entry-2', timestamp: persistedAt },
+            { id: 'disk-answer', type: 'assistant-message', text: 'TUI answer', thinkingText: '', sessionEntryId: 'entry-3', timestamp: persistedAt + 1 },
+          ],
+          sourceCount: 3,
+          totalCount: 3,
+        }
+        return {}
+      })
+      const { result } = renderSender('into the tui')
+      let sending!: Promise<void>
+      await act(async () => {
+        sending = result.current.sendCurrent()
+        for (let i = 0; i < 20 && !mocks.invoke.mock.calls.some(([method]) => method === 'prompt.send'); i++) {
+          await Promise.resolve()
+        }
+      })
+      expect(mocks.invoke).toHaveBeenCalledWith('prompt.send', expect.anything())
+
+      // The watcher event can race ahead of IPC acknowledgement. Its first reload is correctly
+      // suppressed because the local-looking optimistic turn has not yet been identified as TUI-owned.
+      const earlyReload = await slimReloadExternalUpdate('C:/sessions/current.jsonl')
+      expect(earlyReload.reason).toBe('local-turn-active')
+      expect(mocks.invoke).not.toHaveBeenCalledWith('session.getMessages', expect.anything())
+
+      await act(async () => {
+        ack.resolve({ tuiOwned: true, disposition: 'scheduled' })
+        await sending
+      })
+      expect(trackingsFor('C:/sessions/current.jsonl')[0]?.kind).toBe('scheduled')
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+
+      const timeline = useUIStore.getState().timelineItems
+      expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.getMessages')).toHaveLength(1)
+      expect(timeline.filter((item) => item.type === 'user-message').map((item) => item.text)).toEqual([
+        'before',
+        'into the tui',
+      ])
+      expect(timeline.some((item) => item.text === 'TUI answer')).toBe(true)
+      expect(timeline.some((item) => item.id === 'opt-user-race' || item.id === 'opt-asst-race')).toBe(false)
+      expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+      expect(useUIStore.getState().streamingAssistantId).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears the optimistic placeholder without restoring the draft when the TUI handles the send (F2)', async () => {
+    mocks.invoke.mockImplementation(async (method) =>
+      method === 'prompt.send' ? { tuiOwned: true, disposition: 'handled' } : {},
+    )
+    const editor = createEditor('extension handled this')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent())
+
+    expect(mocks.clearOptimistic).toHaveBeenCalledTimes(1)
+    expect(serializeRichInput(editor).displayText).toBe('')
+    const notice = trackingsFor('C:/sessions/current.jsonl')[0]
+    expect(notice?.kind).toBe('handled')
+    expect(notice?.live).toBe(false)
+  })
+
+  it('binds a steered disposition returned on the placeholder lane so reload is not suppressed (F2)', async () => {
+    useUIStore.setState({
+      historyTotalCount: 1,
+      historyLoadedCount: 1,
+      timelineItems: [{ id: 'history-user', type: 'user-message', text: 'before', sessionEntryId: 'entry-1', timestamp: 1 }],
+    })
+    mocks.appendOptimistic.mockImplementation((text) => {
+      const state = useUIStore.getState()
+      useUIStore.setState({
+        timelineItems: [
+          ...state.timelineItems,
+          { id: 'opt-user-steer', type: 'user-message', text, timestamp: 2 },
+          { id: 'opt-asst-steer', type: 'assistant-message', text: '', thinkingText: '', timestamp: 3 },
+        ],
+        optimisticPendingUserText: text,
+        agentTurnBootstrapping: true,
+        streamingAssistantId: 'opt-asst-steer',
+      })
+      return { sessionFile: 'C:/sessions/current.jsonl', assistantId: 'opt-asst-steer' }
+    })
+    const persistedAt = Date.now() + 1000
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method === 'prompt.send') return { tuiOwned: true, disposition: 'steered' }
+      if (method === 'session.getMessages') return {
+        items: [
+          { id: 'history-user', type: 'user-message', text: 'before', sessionEntryId: 'entry-1', timestamp: 1 },
+          { id: 'disk-user', type: 'user-message', text: 'steer this', sessionEntryId: 'entry-2', timestamp: persistedAt },
+          { id: 'disk-answer', type: 'assistant-message', text: 'steered answer', thinkingText: '', sessionEntryId: 'entry-3', timestamp: persistedAt + 1 },
+        ],
+        sourceCount: 3,
+        totalCount: 3,
+      }
+      return {}
+    })
+    const { result } = renderSender('steer this')
+    await act(() => result.current.sendCurrent())
+
+    const reload = await slimReloadExternalUpdate('C:/sessions/current.jsonl')
+    expect(reload.applied).toBe(true)
+    const timeline = useUIStore.getState().timelineItems
+    expect(timeline.filter((item) => item.type === 'user-message').map((item) => item.text)).toEqual([
+      'before',
+      'steer this',
+    ])
+    expect(timeline.some((item) => item.text === 'steered answer')).toBe(true)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+  })
+
+  it('matches the persisted attachment payload on the scheduled lane without duplicating the prompt (F1)', async () => {
+    useUIStore.setState({
+      historyTotalCount: 1,
+      historyLoadedCount: 1,
+      timelineItems: [{ id: 'history-user', type: 'user-message', text: 'before', sessionEntryId: 'entry-1', timestamp: 1 }],
+    })
+    mocks.appendOptimistic.mockImplementation((text) => {
+      const state = useUIStore.getState()
+      useUIStore.setState({
+        timelineItems: [
+          ...state.timelineItems,
+          { id: 'opt-user-att', type: 'user-message', text, timestamp: 2 },
+          { id: 'opt-asst-att', type: 'assistant-message', text: '', thinkingText: '', timestamp: 3 },
+        ],
+        optimisticPendingUserText: text,
+        agentTurnBootstrapping: true,
+        streamingAssistantId: 'opt-asst-att',
+      })
+      return { sessionFile: 'C:/sessions/current.jsonl', assistantId: 'opt-asst-att' }
+    })
+    const persistedAt = Date.now() + 1000
+    const payload = 'look @C:/tmp/shot.png'
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method === 'prompt.send') return { tuiOwned: true, disposition: 'scheduled' }
+      if (method === 'session.getMessages') return {
+        items: [
+          { id: 'history-user', type: 'user-message', text: 'before', sessionEntryId: 'entry-1', timestamp: 1 },
+          { id: 'disk-user', type: 'user-message', text: payload, sessionEntryId: 'entry-2', timestamp: persistedAt },
+          { id: 'disk-answer', type: 'assistant-message', text: 'attachment answer', thinkingText: '', sessionEntryId: 'entry-3', timestamp: persistedAt + 1 },
+        ],
+        sourceCount: 3,
+        totalCount: 3,
+      }
+      return {}
+    })
+    const staged: StagedImage = { path: 'C:/tmp/shot.png', name: 'shot.png', mimeType: 'image/png' }
+    const { result } = renderSender(createEditor('look'), [staged])
+    await act(() => result.current.sendCurrent())
+
+    const sendCall = mocks.invoke.mock.calls.find(([method]) => method === 'prompt.send')
+    expect(String((sendCall?.[1] as { text: string }).text)).toBe(payload)
+    const reload = await slimReloadExternalUpdate('C:/sessions/current.jsonl')
+    expect(reload.applied).toBe(true)
+    const timeline = useUIStore.getState().timelineItems
+    expect(timeline.filter((item) => item.type === 'user-message').map((item) => item.text)).toEqual([
+      'before',
+      payload,
+    ])
+    expect(timeline.some((item) => item.text === 'attachment answer')).toBe(true)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+  })
+
   it('restores the draft when the TUI disposition is aborted_before_start (spec §D)', async () => {
     mocks.invoke.mockImplementation(async (method) =>
       method === 'prompt.send' ? { tuiOwned: true, disposition: 'aborted_before_start' } : {},
@@ -664,6 +857,81 @@ describe('useComposerSend submission arbitration', () => {
     })
     expect(sendCount).toBe(2)
     expect(unknownResendFor('C:/sessions/current.jsonl')).toBeNull()
+  })
+
+  it('an unrelated successful send does not clear the unknown-resend guard for another text (#3)', async () => {
+    useTuiSendNoticeStore.getState().setUnknownResend('C:/sessions/current.jsonl', {
+      requestId: 'req-unknown-ok',
+      snapshot: { text: 'ok', payloadText: 'ok', segments: [{ type: 'text', text: 'ok' }], stagedImages: [] },
+      at: Date.now(),
+    })
+    let sendCount = 0
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method !== 'prompt.send') return {}
+      sendCount += 1
+      return { tuiOwned: true, disposition: 'scheduled' }
+    })
+    const editor = createEditor('different text')
+    const { result } = renderSender(editor)
+    await act(() => result.current.sendCurrent())
+    expect(sendCount).toBe(1)
+    // The successful bind for OTHER text must not disarm the guard protecting 'ok'.
+    expect(unknownResendFor('C:/sessions/current.jsonl')?.snapshot.text).toBe('ok')
+
+    // Sending the guarded text afterwards still hits the explicit duplicate confirm.
+    editor.textContent = 'ok'
+    let done: Promise<void> | undefined
+    await act(async () => { done = result.current.sendCurrent() })
+    expect(mocks.toastWarning).toHaveBeenCalled()
+    expect(sendCount).toBe(1)
+    const opts = mocks.lastWarningOpts as { onDismiss?: () => void }
+    await act(async () => { opts.onDismiss?.(); await done })
+    expect(sendCount).toBe(1)
+    expect(unknownResendFor('C:/sessions/current.jsonl')).not.toBeNull()
+  })
+
+  it('captures sentAt and baselines after the duplicate confirm, not before (#6)', async () => {
+    vi.useFakeTimers()
+    try {
+      useTuiSendNoticeStore.getState().setUnknownResend('C:/sessions/current.jsonl', {
+        requestId: 'req-unknown-again',
+        snapshot: { text: 'maybe arrived', payloadText: 'maybe arrived', segments: [{ type: 'text', text: 'maybe arrived' }], stagedImages: [] },
+        at: Date.now(),
+      })
+      let sendCount = 0
+      mocks.invoke.mockImplementation(async (method) => {
+        if (method !== 'prompt.send') return {}
+        sendCount += 1
+        return { tuiOwned: true, disposition: 'scheduled' }
+      })
+      const editor = createEditor('maybe arrived')
+      const { result } = renderSender(editor)
+      let done: Promise<void> | undefined
+      await act(async () => { done = result.current.sendCurrent() })
+      expect(mocks.toastWarning).toHaveBeenCalled()
+      expect(sendCount).toBe(0)
+      const confirmWaitStart = Date.now()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000) })
+      // A same-text row from another client lands while the user is still deciding.
+      act(() => {
+        useUIStore.setState({
+          timelineItems: [
+            ...useUIStore.getState().timelineItems,
+            { id: 'foreign-user', type: 'user-message' as const, text: 'maybe arrived', timestamp: confirmWaitStart + 1_000 },
+          ],
+        })
+      })
+      const opts = mocks.lastWarningOpts as { action: { onClick: () => void } }
+      await act(async () => { opts.action.onClick(); await done })
+      expect(sendCount).toBe(1)
+      const tr = trackingsFor('C:/sessions/current.jsonl')[0]
+      // sentAt is the moment the user actually confirmed and sent — not 10 min earlier.
+      expect(tr.sentAt).toBeGreaterThanOrEqual(confirmWaitStart + 10 * 60_000 - 1_000)
+      // Baseline recaptured after the wait, so the foreign row is pre-send evidence.
+      expect(tr.userTextCountAtSend).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('cancelling the unknown_state confirm keeps the draft and sends nothing (D-P1c)', async () => {

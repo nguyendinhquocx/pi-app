@@ -30,6 +30,8 @@ import {
   hydrateSessionView,
 } from '@renderer/lib/session-shell'
 import { clearStreamPending, flushStreamPendingSync } from '@renderer/stores/ui-store-stream'
+import { bindOptimisticSendToTui } from '@renderer/lib/tui-optimistic-send'
+import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import { useUIStore } from '@renderer/stores/ui-store'
 import type { TimelineItem } from '@renderer/stores/ui-store-types'
 
@@ -144,6 +146,7 @@ describe('just-sent user message survives session switch during streaming', () =
     })
     clearStreamPending()
     clearSessionShellForTests()
+    useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
     useUIStore.setState({
       currentWorkspace: '/workspace',
       currentSessionId: 'session-a',
@@ -174,6 +177,55 @@ describe('just-sent user message survives session switch during streaming', () =
     expect(useUIStore.getState().runState.status).toBe('idle')
     expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
     expect(userTexts()).toEqual(['first question'])
+  })
+
+  it('should_clear_tui_optimistic_markers_when_switch_back_hydrate_proves_prompt_persisted', async () => {
+    const token = appendOptimisticOutgoingMessage('second question')
+    expect(token).not.toBeNull()
+    useTuiSendNoticeStore.getState().addTracking(sessionA, {
+      requestId: 'tui-hydrate-1',
+      kind: 'scheduled',
+      snapshot: { text: 'second question', payloadText: 'second question', segments: [], stagedImages: [] },
+      sentAt: 1,
+      lastAssistantIdAtSend: 'asst-1',
+      userTextCountAtSend: 0,
+      warned: false,
+      noticeVisible: true,
+      live: true,
+    })
+    bindOptimisticSendToTui(sessionA, 'tui-hydrate-1', token!.assistantId, {
+      payloadText: 'second question',
+      lastAssistantEntryIdAtSend: 'a1',
+      lastEntryIdAtSend: 'a1',
+      userPayloadCountAtSend: 0,
+    })
+    switchToB()
+
+    await switchBackToA([
+      ...priorHistory.map((item) => ({ ...item })),
+      {
+        id: 'user-2-disk',
+        type: 'user-message',
+        text: 'second question',
+        sessionEntryId: 'u2',
+        timestamp: 11,
+      },
+      {
+        id: 'asst-2-disk',
+        type: 'assistant-message',
+        text: 'second answer',
+        thinkingText: '',
+        sessionEntryId: 'a2',
+        timestamp: 12,
+      },
+    ])
+
+    expect(userTexts()).toEqual(['first question', 'second question'])
+    expect(useUIStore.getState().timelineItems.some((item) => item.text === 'second answer')).toBe(true)
+    expect(useUIStore.getState().timelineItems.some((item) => item.id.startsWith('opt-'))).toBe(false)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(false)
+    expect(useUIStore.getState().streamingAssistantId).toBeNull()
   })
 
   it('should_keep_user_message_when_disk_tail_lags_behind_send', async () => {

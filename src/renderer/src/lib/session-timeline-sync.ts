@@ -15,6 +15,11 @@ import { getSessionNavigationToken, isSessionNavigationCurrent } from '@renderer
 import { isTimelineNearBottom } from '@renderer/features/timeline/timeline-follow-scroll'
 import { getTimelineScrollEl } from '@renderer/features/timeline/timeline-scroll-bridge'
 import { requestTimelineBottomAnchor } from '@renderer/features/timeline/timeline-bottom-anchor'
+import {
+  clearOptimisticTuiSend,
+  findTuiPersistedPrompt,
+  liveTuiOptimisticSendFor,
+} from '@renderer/lib/tui-optimistic-send'
 
 export type HistoryPage = {
   items: TimelineItem[]
@@ -150,7 +155,7 @@ export type ExternalSlimReloadResult = {
 }
 
 /**
- * A local/slot turn owns the timeline tail: an external merge would flash/duplicate it.
+ * Local slot turns own the timeline tail; only an exact live TUI optimistic request may bypass it.
  */
 function externalReloadSuppressed(store: {
   historySessionFile: string | null
@@ -160,13 +165,21 @@ function externalReloadSuppressed(store: {
   sessionRuntimeRunning: Record<string, boolean>
   workerLiveSnapshot: { sessionFile: string | null; status: string }
 }): boolean {
-  if (store.streamingAssistantId != null || store.optimisticPendingUserText != null || store.agentTurnBootstrapping) return true
   const file = store.historySessionFile
   if (!file) return true
-  // `sessionRuntimeRunning` is also set from this external event for the UI label, so it cannot
-  // distinguish an external TUI turn from a local slot. Use slot-specific activity signals below.
+  // A local slot always wins, even if this session also has an old/live TUI notice.
   const snap = store.workerLiveSnapshot
-  return !!(snap.sessionFile && snap.status === 'running' && sessionFilesEqual(snap.sessionFile, file))
+  if (snap.sessionFile && snap.status === 'running' && sessionFilesEqual(snap.sessionFile, file)) return true
+
+  const hasOptimisticLocalActivity =
+    store.streamingAssistantId != null || store.optimisticPendingUserText != null || store.agentTurnBootstrapping
+  // Only the exact optimistic assistant row tied to a live TUI request can be bypassed. A
+  // notice for another request/session must not make a local optimistic send reloadable.
+  return hasOptimisticLocalActivity && !liveTuiOptimisticSendFor(
+    file,
+    store.streamingAssistantId,
+    store.optimisticPendingUserText,
+  )
 }
 
 /**
@@ -195,25 +208,102 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
     if (!isSessionNavigationCurrent(navToken) || !sessionFilesEqual(now.historySessionFile, sessionFile)) {
       return { applied: false, followed: false, reason: 'not-visible' }
     }
+    // The user may start a real desktop worker while the disk read is in flight. Recheck before
+    // applying so an external TUI snapshot cannot overwrite that worker's live timeline.
+    if (externalReloadSuppressed(now)) return { applied: false, followed: false, reason: 'local-turn-active' }
     if (!tail.length) return { applied: false, followed: false }
 
     const scrollEl = getTimelineScrollEl()
     const nearBottom = scrollEl ? isTimelineNearBottom(scrollEl) : true
     const merged = spliceFreshDiskTail(now.timelineItems, tail)
+    const tuiOptimisticSend = liveTuiOptimisticSendFor(
+      sessionFile,
+      now.streamingAssistantId,
+      now.optimisticPendingUserText,
+    )
+    // Only this request's matched persisted prompt may clear/replace the placeholder. A
+    // reply row alone is never attributed to this request (it may belong to another turn).
+    const promptMatch = tuiOptimisticSend ? findTuiPersistedPrompt(merged.items, tuiOptimisticSend) : null
+    let timelineItems = merged.items
+    if (tuiOptimisticSend) {
+      const assistantIndex = now.timelineItems.findIndex((item) => item.id === tuiOptimisticSend.assistantId)
+      // Exact token user id first (F5): when hydrate remapped/replaced the assistant
+      // row, adjacency to `assistantId` finds nothing and the orphan opt-user would
+      // survive next to the persisted prompt as an exact duplicate.
+      const exactOptimisticUser = tuiOptimisticSend.optUserId?.startsWith('opt-user-')
+        ? now.timelineItems.find(
+            (item) => item.id === tuiOptimisticSend.optUserId && item.type === 'user-message',
+          )
+        : undefined
+      const optimisticUser =
+        exactOptimisticUser ??
+        (assistantIndex > 0 && now.timelineItems[assistantIndex - 1]?.type === 'user-message' &&
+        now.timelineItems[assistantIndex - 1]?.id.startsWith('opt-user-')
+          ? now.timelineItems[assistantIndex - 1]
+          : undefined)
+      const optimisticAssistant =
+        assistantIndex >= 0 && now.timelineItems[assistantIndex]?.type === 'assistant-message'
+          ? now.timelineItems[assistantIndex]
+          : undefined
+      if (promptMatch) {
+        // The persisted prompt replaces the optimistic echo wherever splice kept it —
+        // by exact token id even when that row is no longer adjacent to (or near) the
+        // possibly-remapped assistant row in the pre-merge timeline.
+        const exactOptUserId = tuiOptimisticSend.optUserId?.startsWith('opt-user-')
+          ? tuiOptimisticSend.optUserId
+          : null
+        timelineItems = merged.items.filter(
+          (item) =>
+            item.id !== optimisticUser?.id &&
+            item.id !== exactOptUserId &&
+            item.id !== tuiOptimisticSend.assistantId,
+        )
+      } else {
+        // Disk predates/corresponds to another turn: keep the responsive echo + shell at the
+        // tail (append only rows splice dropped) and keep the placeholder pending.
+        const missing = [optimisticUser, optimisticAssistant].filter(
+          (item): item is TimelineItem =>
+            item != null && !timelineItems.some((existing) => existing.id === item.id),
+        )
+        if (missing.length) timelineItems = [...timelineItems, ...missing]
+      }
+    }
     // A structural change (TUI rewind/branch switch) has no shared anchor: the merged list IS the
     // whole loaded history now — carrying the old loadedCount would make items.length diverge.
     const structural = merged.prefixCount === 0
     const delta = Math.max(0, cursor.totalCount - now.historyTotalCount)
-    useUIStore.setState({
-      timelineItems: merged.items,
-      historyTotalCount: Math.max(now.historyTotalCount, cursor.totalCount),
-      historyLoadedCount: structural
-        ? merged.items.length
-        : Math.min(
-          Math.max(now.historyTotalCount, cursor.totalCount),
-          now.historyLoadedCount + delta,
-        ),
+    let clearedTuiPlaceholder = false
+    useUIStore.setState((state) => {
+      const foreignOptimisticStreaming =
+        state.streamingAssistantId?.startsWith('opt-asst-') === true &&
+        state.streamingAssistantId !== tuiOptimisticSend?.assistantId
+      const clearTuiPlaceholder = promptMatch != null && tuiOptimisticSend != null &&
+        sessionFilesEqual(state.historySessionFile, sessionFile) &&
+        state.optimisticPendingUserText === tuiOptimisticSend.tracking.snapshot.text &&
+        !foreignOptimisticStreaming
+      clearedTuiPlaceholder = clearTuiPlaceholder
+      return {
+        timelineItems,
+        historyTotalCount: Math.max(now.historyTotalCount, cursor.totalCount),
+        historyLoadedCount: structural
+          ? merged.items.length
+          : Math.min(
+            Math.max(now.historyTotalCount, cursor.totalCount),
+            now.historyLoadedCount + delta,
+          ),
+        ...(clearTuiPlaceholder
+          ? {
+            streamingAssistantId: null,
+            optimisticPendingUserText: null,
+            agentTurnBootstrapping: false,
+            pendingTurnStage: null,
+          }
+          : {}),
+      }
     })
+    if (clearedTuiPlaceholder && tuiOptimisticSend) {
+      clearOptimisticTuiSend(tuiOptimisticSend, sessionFile)
+    }
     if (nearBottom) requestTimelineBottomAnchor('resume-stream')
     return { applied: true, followed: nearBottom }
   } catch (e: unknown) {

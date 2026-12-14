@@ -269,12 +269,12 @@
   "thinkingShort": "Suy nghĩ {{level}}",
   "thinkingPrefix": "Suy nghĩ",
   "tuiNotice": {
-    "scheduled": "Đã gửi vào TUI, đang xử lý",
-    "steered": "Đã chen vào lượt đang chạy trong TUI",
-    "followUp-queued": "Đã xếp hàng sau lượt hiện tại trong TUI",
+    "scheduled": "TUI đã tiếp nhận tin nhắn — hãy theo dõi timeline để xem phản hồi",
+    "steered": "TUI đã tiếp nhận tin nhắn vào lượt đang chạy — hãy theo dõi timeline",
+    "followUp-queued": "TUI đã tiếp nhận tin nhắn dạng follow-up — hãy theo dõi timeline",
     "handled": "Extension đã xử lý tin nhắn (không vào hội thoại)",
     "aborted_before_start": "Đã dừng trước khi bắt đầu — nội dung được giữ lại để gửi lại",
-    "followUpUnverified": "Chưa xác minh được — tin xếp hàng có thể chưa chạy, kiểm tra timeline trước khi gửi lại",
+    "followUpUnverified": "Chưa thấy phản hồi liên quan trong timeline — TUI đã tiếp nhận tin nhưng chưa xác minh được kết quả; kiểm tra trước khi gửi lại",
     "dismiss": "Đóng thông báo"
   }
 }

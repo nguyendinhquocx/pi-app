@@ -3,9 +3,12 @@ import { normalizeSessionFileKey } from '@renderer/lib/session-file-key'
 import type { TuiDisposition } from '@renderer/lib/tui-send-notice'
 import type { Segment, StagedImage } from '@renderer/features/composer/attachments'
 
-/** Full pre-send snapshot kept with every send until it settles (text + rich segments + images). */
+/** Full pre-send snapshot kept while the tracking lives (text + rich segments + images). */
 export interface TuiSendSnapshot {
+  /** Display text (attachment chips omitted) — used for notices and unknown-resend matching. */
   text: string
+  /** Canonical prompt payload actually sent/persisted (attachment refs included) — attribution text. */
+  payloadText?: string
   segments: Segment[]
   stagedImages: StagedImage[]
 }
@@ -14,18 +17,28 @@ export interface TuiSendSnapshot {
  * One in-flight or notice-bearing TUI send. Multiple sends can be outstanding for the same
  * session (a second scheduled send must not overwrite the first one's snapshot/notice).
  * `live` means the turn may still be running inside the TUI (Stop tracking); dismissing a
- * notice only hides it — live tracking settles on turn completion/consumption, not on
- * dismiss and not on the first streamed text (spec §D lifecycle).
+ * notice only hides it. A live tracking retires quietly on heuristic timeline activity
+ * (attributed row + following completion — never proof this send ran, and no guard is
+ * armed), escalates to the missing-activity warning when no related activity appears
+ * (dismissing that warning ends it and arms the unknown-resend guard), or ends via
+ * dismiss for terminal kinds (spec §D lifecycle).
  */
 export interface TuiSendTracking {
   requestId: string
   kind: TuiDisposition
   snapshot: TuiSendSnapshot
   sentAt: number
-  /** Id of the last assistant item at send time; identity (not count) anchors settle. */
+  /** Id of the last assistant item at send time (diagnostic anchor; never settles — see header). */
   lastAssistantIdAtSend: string | null
-  /** Occurrences of the snapshot text as a user item at send time; growth proves consumption. */
+  /** Occurrences of the snapshot text as a user item at send time; growth feeds FIFO attribution. */
   userTextCountAtSend: number
+  /**
+   * sessionEntryId of the very last timeline item at send time (branch-order anchor).
+   * Persisted rows at/before it predate this send; rows after it may be attributed to
+   * this send — subject to FIFO attribution against earlier concurrent sends (F3).
+   * Optional for trackings minted before this field existed.
+   */
+  lastEntryIdAtSend?: string | null
   warned: boolean
   noticeVisible: boolean
   live: boolean
@@ -38,6 +51,9 @@ export interface TuiUnknownResend {
   at: number
 }
 
+/** Upper bound of retained claimed-row keys per session (FIFO eviction). */
+const MAX_CLAIMED_PERSISTED_USERS = 1_000
+
 /**
  * Per-session TUI-inject send tracking (SPEC-2026-12-07 §D), keyed like `retryingSessions`.
  * Renderer-memory only: an app restart loses trackings/notices — documented Phase-1
@@ -46,7 +62,16 @@ export interface TuiUnknownResend {
 interface TuiSendNoticeState {
   trackings: Record<string, TuiSendTracking[]>
   unknownResends: Record<string, TuiUnknownResend>
+  /**
+   * Persisted user-row keys already consumed for TIMELINE RENDERING by an earlier send
+   * that has since left `trackings` (F3 retention) — accounting only, never delivery
+   * proof. Without this, a queued identical followUp could re-claim the earlier send's
+   * row the moment that send leaves and have its placeholder replaced by that row.
+   * Keyed by session like trackings.
+   */
+  claimedPersistedUsers: Record<string, string[]>
   addTracking: (sessionFile: string, tracking: TuiSendTracking) => void
+  claimPersistedUser: (sessionFile: string, itemKey: string) => void
   settleTracking: (sessionFile: string, requestId: string) => void
   dismissNotice: (sessionFile: string, requestId: string) => void
   markWarned: (sessionFile: string, requestId: string) => void
@@ -61,11 +86,27 @@ export function tuiNoticeKey(sessionFile: string): string {
 export const useTuiSendNoticeStore = create<TuiSendNoticeState>()((set) => ({
   trackings: {},
   unknownResends: {},
+  claimedPersistedUsers: {},
   addTracking: (sessionFile, tracking) =>
     set((s) => {
       const key = tuiNoticeKey(sessionFile)
       const list = (s.trackings[key] ?? []).filter((t) => t.requestId !== tracking.requestId)
       return { trackings: { ...s.trackings, [key]: [...list, tracking] } }
+    }),
+  claimPersistedUser: (sessionFile, itemKey) =>
+    set((s) => {
+      const key = tuiNoticeKey(sessionFile)
+      const existing = s.claimedPersistedUsers[key] ?? []
+      // `index:` keys are positional fallbacks for id-less rows — retaining one could
+      // block an unrelated row that later lands at the same index, so never retain it.
+      if (!itemKey || itemKey.startsWith('index:') || existing.includes(itemKey)) return s
+      const next = [...existing, itemKey]
+      return {
+        claimedPersistedUsers: {
+          ...s.claimedPersistedUsers,
+          [key]: next.length > MAX_CLAIMED_PERSISTED_USERS ? next.slice(-MAX_CLAIMED_PERSISTED_USERS) : next,
+        },
+      }
     }),
   settleTracking: (sessionFile, requestId) =>
     set((s) => {
@@ -86,7 +127,12 @@ export const useTuiSendNoticeStore = create<TuiSendNoticeState>()((set) => ({
   markWarned: (sessionFile, requestId) =>
     set((s) => {
       const key = tuiNoticeKey(sessionFile)
-      const list = (s.trackings[key] ?? []).map((t) => (t.requestId === requestId && !t.warned ? { ...t, warned: true } : t))
+      // Resurface the notice: a send the user early-dismissed must still be able to
+      // report "cannot verify" when the bounded warn window expires — never a silent
+      // zombie (hidden notice, live Stop, no path to acknowledge).
+      const list = (s.trackings[key] ?? []).map((t) =>
+        t.requestId === requestId && !t.warned ? { ...t, warned: true, noticeVisible: true } : t,
+      )
       return { trackings: { ...s.trackings, [key]: list } }
     }),
   setUnknownResend: (sessionFile, unknown) =>
@@ -105,6 +151,12 @@ export const useTuiSendNoticeStore = create<TuiSendNoticeState>()((set) => ({
 export function trackingsFor(sessionFile: string | null | undefined): TuiSendTracking[] {
   if (!sessionFile) return []
   return useTuiSendNoticeStore.getState().trackings[tuiNoticeKey(sessionFile)] ?? []
+}
+
+/** Persisted user-row keys already consumed for timeline rendering by earlier sends of this session. */
+export function claimedPersistedUsersFor(sessionFile: string | null | undefined): string[] {
+  if (!sessionFile) return []
+  return useTuiSendNoticeStore.getState().claimedPersistedUsers[tuiNoticeKey(sessionFile)] ?? []
 }
 
 /** True while any send for the session may still be running inside the TUI. */

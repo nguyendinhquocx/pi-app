@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerTimelineScrollEl } from '@renderer/features/timeline/timeline-scroll-bridge'
 import { TIMELINE_NEAR_BOTTOM_PX } from '@renderer/features/timeline/timeline-follow-scroll'
+import { beginSessionNavigation } from '@renderer/lib/session-navigation'
 import { useUIStore } from '@renderer/stores/ui-store'
+import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import type { TimelineItem } from '@renderer/stores/ui-store-types'
+import { bindOptimisticSendToTui, clearOptimisticTuiSend } from '../tui-optimistic-send'
+import { lastAssistantId, type TuiDisposition } from '../tui-send-notice'
 import { scheduleExternalSlimReload, slimReloadExternalUpdate } from '../session-timeline-sync'
 
 /**
@@ -31,12 +35,69 @@ const diskTail = (): TimelineItem[] => [
   ...Array.from({ length: 5 }, (_, i) => row(`d${i + 41}`, i % 2 === 0 ? 'user-message' : 'assistant-message', `e${i + 41}`)),
 ]
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
 function scrollEl(distanceFromBottom: number): HTMLDivElement {
   const el = document.createElement('div')
   Object.defineProperty(el, 'scrollHeight', { value: 2000, configurable: true })
   Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true })
   Object.defineProperty(el, 'scrollTop', { value: 2000 - 400 - distanceFromBottom, configurable: true, writable: true })
   return el
+}
+
+type BindLiveOpts = {
+  kind?: TuiDisposition
+  payloadText?: string
+  sentAt?: number
+  userTextCountAtSend?: number
+}
+
+function bindLiveTuiOptimisticSend(text = 'prompt sent to TUI', opts: BindLiveOpts = {}): void {
+  const itemsAtSend = useUIStore.getState().timelineItems
+  const lastAssistantIdAtSend = lastAssistantId(itemsAtSend)
+  const lastAssistantEntryIdAtSend =
+    [...itemsAtSend].reverse().find((item) => item.type === 'assistant-message')?.sessionEntryId ?? null
+  const lastEntryIdAtSend = [...itemsAtSend].reverse().find((item) => item.sessionEntryId)?.sessionEntryId ?? null
+  const payloadText = opts.payloadText ?? text
+  const userPayloadCountAtSend =
+    opts.userTextCountAtSend ??
+    itemsAtSend.filter(
+      (item) =>
+        item.type === 'user-message' && !item.id.startsWith('opt-user-') && item.text?.trim() === payloadText.trim(),
+    ).length
+  const kind = opts.kind ?? 'scheduled'
+  useTuiSendNoticeStore.getState().addTracking(FILE, {
+    requestId: 'tui-request-1',
+    kind,
+    snapshot: { text, payloadText, segments: [], stagedImages: [] },
+    sentAt: opts.sentAt ?? 1,
+    lastAssistantIdAtSend,
+    userTextCountAtSend: userPayloadCountAtSend,
+    warned: false,
+    noticeVisible: true,
+    live: kind === 'scheduled' || kind === 'steered' || kind === 'followUp-queued',
+  })
+  bindOptimisticSendToTui(FILE, 'tui-request-1', 'opt-asst-tui', {
+    payloadText,
+    lastAssistantEntryIdAtSend,
+    lastEntryIdAtSend,
+    userPayloadCountAtSend,
+    optUserId: 'opt-user-tui',
+  })
+  useUIStore.setState({
+    timelineItems: [
+      ...useUIStore.getState().timelineItems,
+      { id: 'opt-user-tui', type: 'user-message', text, timestamp: 100 },
+      { id: 'opt-asst-tui', type: 'assistant-message', text: '', thinkingText: '', timestamp: 101 },
+    ],
+    streamingAssistantId: 'opt-asst-tui',
+    optimisticPendingUserText: text,
+    agentTurnBootstrapping: true,
+  })
 }
 
 function visibleSession(): void {
@@ -68,12 +129,15 @@ beforeEach(() => {
   }))
   anchorEvents = []
   window.addEventListener('pi-desktop:timeline-anchor', onAnchor)
+  useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
   visibleSession()
 })
 
 afterEach(() => {
   window.removeEventListener('pi-desktop:timeline-anchor', onAnchor)
   registerTimelineScrollEl(null)
+  clearOptimisticTuiSend({ requestId: 'tui-request-1', assistantId: 'opt-asst-tui' }, FILE)
+  useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
   useUIStore.setState({
     historySessionFile: null,
     timelineItems: [],
@@ -109,6 +173,306 @@ describe('slimReloadExternalUpdate', () => {
     const res = await slimReloadExternalUpdate(FILE)
     expect(res.reason).toBe('local-turn-active')
     expect(invokeMock).not.toHaveBeenCalled()
+  })
+
+  it('preserves the optimistic TUI turn while disk is stale, then replaces it once persisted', async () => {
+    const prompt = 'prompt sent to TUI'
+    bindLiveTuiOptimisticSend(prompt)
+    const stale = await slimReloadExternalUpdate(FILE)
+    expect(stale.applied).toBe(true)
+    expect(useUIStore.getState().timelineItems.slice(-2).map((item) => item.id)).toEqual([
+      'opt-user-tui',
+      'opt-asst-tui',
+    ])
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(prompt)
+
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+    const persisted = await slimReloadExternalUpdate(FILE)
+    expect(persisted.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.filter((item) => item.type === 'user-message' && item.text === prompt)).toHaveLength(1)
+    expect(items.some((item) => item.text === 'answer from TUI')).toBe(true)
+    expect(items.some((item) => item.id === 'opt-user-tui' || item.id === 'opt-asst-tui')).toBe(false)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+    expect(useUIStore.getState().streamingAssistantId).toBeNull()
+  })
+
+  it('does not attribute a reply to this request when its prompt row is not in the disk tail', async () => {
+    const prompt = 'prompt sent to TUI'
+    bindLiveTuiOptimisticSend(prompt, { sentAt: 200 })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-answer', 'assistant-message', 'e46', 'answer after many tools'), timestamp: 300 },
+      ],
+      sourceCount: 21,
+      totalCount: 46,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    // The reply belongs to the transcript, but without the matched prompt row it must not
+    // clear this request's placeholder or be reordered behind our optimistic prompt.
+    expect(items.some((item) => item.text === 'answer after many tools')).toBe(true)
+    expect(items.some((item) => item.id === 'opt-asst-tui')).toBe(true)
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(prompt)
+    expect(useUIStore.getState().streamingAssistantId).toBe('opt-asst-tui')
+  })
+
+  it('matches the persisted attachment payload instead of the display text (F1)', async () => {
+    const display = 'look'
+    const payload = 'look @C:/tmp/shot.png'
+    bindLiveTuiOptimisticSend(display, { payloadText: payload, sentAt: 1 })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', payload), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'TUI answer'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.filter((item) => item.type === 'user-message' && item.text === payload)).toHaveLength(1)
+    expect(items.some((item) => item.id === 'opt-user-tui' || item.id === 'opt-asst-tui')).toBe(false)
+    expect(items.some((item) => item.text === 'TUI answer')).toBe(true)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+  })
+
+  it('still recognizes a repeated prompt when only some matching rows carry timestamps (F3)', async () => {
+    useUIStore.setState({
+      timelineItems: [
+        { ...row('old-user', 'user-message', 'e-old', 'ok'), timestamp: 100 },
+        { ...row('old-asst', 'assistant-message', 'e-old-asst', 'prev'), timestamp: 101 },
+      ],
+      historyTotalCount: 2,
+      historyLoadedCount: 2,
+    })
+    bindLiveTuiOptimisticSend('ok', { sentAt: 200, userTextCountAtSend: 1 })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        { ...row('old-user', 'user-message', 'e-old', 'ok'), timestamp: 100 },
+        { ...row('old-asst', 'assistant-message', 'e-old-asst', 'prev'), timestamp: 101 },
+        { ...row('new-user', 'user-message', 'e-new', 'ok'), timestamp: undefined as unknown as number },
+        { ...row('new-asst', 'assistant-message', 'e-new-asst', 'answer'), timestamp: 300 },
+      ],
+      sourceCount: 4,
+      totalCount: 4,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.filter((item) => item.type === 'user-message' && item.text === 'ok')).toHaveLength(2)
+    expect(items.some((item) => item.id === 'opt-user-tui' || item.id === 'opt-asst-tui')).toBe(false)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+  })
+
+  it('does not clear this placeholder for an unrelated assistant reply before its prompt persists (F4)', async () => {
+    const prompt = 'our prompt'
+    bindLiveTuiOptimisticSend(prompt, { sentAt: 200 })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('unrelated', 'assistant-message', 'e46', 'unrelated answer'), timestamp: 300 },
+      ],
+      sourceCount: 21,
+      totalCount: 46,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    const promptIndex = items.findIndex((item) => item.id === 'opt-user-tui')
+    const answerIndex = items.findIndex((item) => item.text === 'unrelated answer')
+    expect(answerIndex).toBeGreaterThanOrEqual(0)
+    expect(promptIndex).toBeGreaterThan(answerIndex)
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(prompt)
+  })
+
+  it('reconciles the same TUI request after switching away and back to its session', async () => {
+    const prompt = 'prompt sent to TUI'
+    bindLiveTuiOptimisticSend(prompt)
+    const sessionRows = useUIStore.getState().timelineItems
+    beginSessionNavigation()
+    useUIStore.setState({
+      historySessionFile: 'C:/work/proj/.pi/sessions/other.jsonl',
+      currentSessionId: 's2',
+      timelineItems: [row('other-user', 'user-message')],
+      streamingAssistantId: null,
+      optimisticPendingUserText: null,
+      agentTurnBootstrapping: false,
+    })
+
+    const whileAway = await slimReloadExternalUpdate(FILE)
+    expect(whileAway.reason).toBe('not-visible')
+    expect(invokeMock).not.toHaveBeenCalled()
+
+    beginSessionNavigation()
+    useUIStore.setState({
+      historySessionFile: FILE,
+      currentSessionId: 's1',
+      timelineItems: sessionRows,
+      historyTotalCount: 40,
+      historyLoadedCount: 40,
+      streamingAssistantId: null,
+      optimisticPendingUserText: prompt,
+      agentTurnBootstrapping: true,
+    })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer after returning'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const afterReturn = await slimReloadExternalUpdate(FILE)
+    expect(afterReturn.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.filter((item) => item.type === 'user-message' && item.text === prompt)).toHaveLength(1)
+    expect(items.some((item) => item.text === 'answer after returning')).toBe(true)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+  })
+
+  it('reconciles after switch-back even when hydrate remapped the streaming assistant id (F5)', async () => {
+    const prompt = 'prompt sent to TUI'
+    bindLiveTuiOptimisticSend(prompt)
+    const sessionRows = useUIStore.getState().timelineItems
+    beginSessionNavigation()
+    useUIStore.setState({
+      historySessionFile: 'C:/work/proj/.pi/sessions/other.jsonl',
+      currentSessionId: 's2',
+      timelineItems: [row('other-user', 'user-message')],
+      streamingAssistantId: null,
+      optimisticPendingUserText: null,
+      agentTurnBootstrapping: false,
+    })
+    expect((await slimReloadExternalUpdate(FILE)).reason).toBe('not-visible')
+    expect(invokeMock).not.toHaveBeenCalled()
+
+    beginSessionNavigation()
+    useUIStore.setState({
+      historySessionFile: FILE,
+      currentSessionId: 's1',
+      timelineItems: sessionRows,
+      historyTotalCount: 40,
+      historyLoadedCount: 40,
+      streamingAssistantId: 'remapped-asst',
+      optimisticPendingUserText: prompt,
+      agentTurnBootstrapping: true,
+    })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer after returning'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.filter((item) => item.type === 'user-message' && item.text === prompt)).toHaveLength(1)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+    expect(useUIStore.getState().streamingAssistantId).toBeNull()
+  })
+
+  it('removes the exact orphan opt-user when the assistant row was remapped (F5)', async () => {
+    const prompt = 'prompt sent to TUI'
+    bindLiveTuiOptimisticSend(prompt, { sentAt: 200 })
+    // Hydrate remapped the optimistic assistant to its persisted row but kept the
+    // optimistic user echo: no row carries the binding's opt-asst id anymore, so
+    // adjacency to that id cannot find the orphan. The tail window starts at the
+    // remapped entry (e46), making the orphan part of the splice prefix.
+    beginSessionNavigation()
+    useUIStore.setState({
+      timelineItems: [
+        ...loadedPages(),
+        { id: 'opt-user-tui', type: 'user-message', text: prompt, timestamp: 201 },
+        { ...row('remapped-asst', 'assistant-message', 'e46', 'answer after returning'), timestamp: 300 },
+      ],
+      historyTotalCount: 40,
+      historyLoadedCount: 40,
+      streamingAssistantId: 'remapped-asst',
+      optimisticPendingUserText: prompt,
+      agentTurnBootstrapping: true,
+    })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        { ...row('disk-answer', 'assistant-message', 'e46', 'answer after returning'), timestamp: 300 },
+        { ...row('disk-user', 'user-message', 'e47', prompt), timestamp: 400 },
+        { ...row('disk-next', 'assistant-message', 'e48', 'next answer'), timestamp: 500 },
+      ],
+      sourceCount: 3,
+      totalCount: 43,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    // No exact duplicate: the persisted prompt row replaces the orphan opt-user echo.
+    expect(items.filter((item) => item.type === 'user-message' && item.text === prompt)).toHaveLength(1)
+    expect(items.some((item) => item.id === 'opt-user-tui')).toBe(false)
+    expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
+    expect(useUIStore.getState().streamingAssistantId).toBeNull()
+  })
+
+  it('keeps the orphan opt-user and local placeholder when a local worker is running (F5 guard)', async () => {
+    const prompt = 'prompt sent to TUI'
+    bindLiveTuiOptimisticSend(prompt, { sentAt: 200 })
+    useUIStore.setState({
+      timelineItems: [
+        ...loadedPages(),
+        { id: 'opt-user-tui', type: 'user-message', text: prompt, timestamp: 201 },
+        { ...row('remapped-asst', 'assistant-message', 'e46', 'answer after returning'), timestamp: 300 },
+      ],
+      streamingAssistantId: 'remapped-asst',
+      optimisticPendingUserText: prompt,
+      agentTurnBootstrapping: true,
+      workerLiveSnapshot: { sessionId: 's1', sessionFile: FILE, status: 'running' },
+    })
+    const before = useUIStore.getState().timelineItems
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result).toEqual({ applied: false, followed: false, reason: 'local-turn-active' })
+    expect(invokeMock).not.toHaveBeenCalled()
+    // Local worker state is untouched: same timeline reference, placeholder markers kept.
+    expect(useUIStore.getState().timelineItems).toBe(before)
+    expect(useUIStore.getState().timelineItems.some((item) => item.id === 'opt-user-tui')).toBe(true)
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(prompt)
+  })
+
+  it('does not apply an external snapshot if a local worker starts while its read is in flight', async () => {
+    bindLiveTuiOptimisticSend()
+    const originalTimeline = useUIStore.getState().timelineItems
+    const read = deferred<{ items: TimelineItem[]; sourceCount: number; totalCount: number }>()
+    invokeMock.mockReturnValueOnce(read.promise)
+
+    const reload = slimReloadExternalUpdate(FILE)
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    useUIStore.setState({ workerLiveSnapshot: { sessionId: 's1', sessionFile: FILE, status: 'running' } })
+    read.resolve({ items: diskTail(), sourceCount: 20, totalCount: 45 })
+
+    const result = await reload
+    expect(result).toEqual({ applied: false, followed: false, reason: 'local-turn-active' })
+    expect(useUIStore.getState().timelineItems).toBe(originalTimeline)
   })
 
   it('merges the disk tail by anchor and KEEPS the loaded pages', async () => {

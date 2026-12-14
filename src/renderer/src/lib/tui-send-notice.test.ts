@@ -1,14 +1,24 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
+  assistantCompletionAfterIndex,
+  attributeTuiConsumptions,
   countUserTextOccurrences,
+  hasUnfinishedToolCall,
+  timelineProgressSignature,
   lastAssistantId,
+  scheduledTurnSettled,
   shouldWarnFollowUpUnverified,
+  shouldWarnUnverified,
   trackingSettled,
   tuiDispositionOf,
   tuiErrorToastKey,
   TUI_FOLLOWUP_WARN_MS,
+  TUI_UNVERIFIED_WARN_MS,
+  type TuiConsumptionItemLike,
+  type TuiConsumptionTrackingLike,
 } from './tui-send-notice'
 import {
+  claimedPersistedUsersFor,
   hasLiveTracking,
   trackingsFor,
   unknownResendFor,
@@ -57,44 +67,234 @@ describe('countUserTextOccurrences', () => {
   })
 })
 
-describe('trackingSettled (spec §D lifecycle)', () => {
+describe('trackingSettled (spec §D lifecycle, balanced honesty)', () => {
   const base = { lastAssistantIdAtSend: 'a1', lastAssistantIdNow: 'a1', streaming: false, consumed: false }
 
-  it('scheduled settles only on turn completion, not first streamed text', () => {
-    expect(trackingSettled({ ...base, kind: 'scheduled' })).toBe(false)
-    // First text streamed (new item, still streaming) → not settled: Stop must stay.
-    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: 'a2', streaming: true })).toBe(false)
-    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: 'a2', streaming: false })).toBe(true)
-    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: null, streaming: false })).toBe(false)
+  it('attributed row + completion after it retires ANY live kind (heuristic activity, never proof wording)', () => {
+    for (const kind of ['scheduled', 'steered', 'followUp-queued'] as const) {
+      expect(trackingSettled({ ...base, kind, consumed: true, completionAfterClaim: true })).toBe(true)
+    }
+    expect(scheduledTurnSettled({ ...base, kind: 'scheduled', consumed: true, completionAfterClaim: true })).toBe(true)
+    expect(scheduledTurnSettled({ ...base, kind: 'steered', consumed: true, completionAfterClaim: true })).toBe(false)
   })
 
-  it('steered settles on consumption or turn completion', () => {
-    expect(trackingSettled({ ...base, kind: 'steered', consumed: true })).toBe(true)
-    expect(trackingSettled({ ...base, kind: 'steered', lastAssistantIdNow: 'a2' })).toBe(true)
-    expect(trackingSettled({ ...base, kind: 'steered' })).toBe(false)
-  })
-
-  it('followUp settles only on consumption', () => {
+  it('row alone, bare completion, or completion without the row never retire', () => {
+    expect(trackingSettled({ ...base, kind: 'scheduled', consumed: true })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'scheduled', consumed: true, completionAfterClaim: false })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'scheduled', completionAfterClaim: true })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'scheduled', lastAssistantIdNow: 'a2' })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'steered', consumed: true })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'followUp-queued', consumed: true })).toBe(false)
     expect(trackingSettled({ ...base, kind: 'followUp-queued', lastAssistantIdNow: 'a2' })).toBe(false)
-    expect(trackingSettled({ ...base, kind: 'followUp-queued', consumed: true })).toBe(true)
   })
 
-  it('terminal kinds never auto-settle', () => {
-    expect(trackingSettled({ ...base, kind: 'handled', consumed: true, lastAssistantIdNow: 'a2' })).toBe(false)
-    expect(trackingSettled({ ...base, kind: 'aborted_before_start', consumed: true })).toBe(false)
+  it('a finished reply after the row retires even while a LATER turn streams (positional, not streaming-flag)', () => {
+    expect(
+      trackingSettled({ ...base, kind: 'scheduled', consumed: true, completionAfterClaim: true, streaming: true }),
+    ).toBe(true)
+  })
+
+  it('terminal kinds never auto-retire', () => {
+    expect(trackingSettled({ ...base, kind: 'handled', consumed: true, completionAfterClaim: true })).toBe(false)
+    expect(trackingSettled({ ...base, kind: 'aborted_before_start', consumed: true, completionAfterClaim: true })).toBe(false)
   })
 })
 
 describe('followUp unverified warning', () => {
   const base = { kind: 'followUp-queued' as const, sentAt: 1_000_000, warned: false, consumed: false }
 
-  it('warns only after 60s while unconsumed', () => {
+  it('warns after 60s with no following completion; claim+completion never warns (it retires)', () => {
     expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS - 1 })).toBe(false)
     expect(shouldWarnFollowUpUnverified({ ...base, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
-    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+    // Bare row (zombie prompt, no reply) still warns.
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
+    // Row + completion: heuristic activity — retires instead of warning.
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, completionAfterClaim: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
     expect(shouldWarnFollowUpUnverified({ ...base, warned: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+    // An actively streaming turn defers the warning until it ends — unless stale.
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, turnInProgressAfterClaim: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(false)
+    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, turnInProgressAfterClaim: true, streamingStale: true, now: 1_000_000 + TUI_FOLLOWUP_WARN_MS })).toBe(true)
+  })
+
+  it('generalizes to scheduled/steered claimless sends (honest unverified, never silent)', () => {
+    for (const kind of ['scheduled', 'steered'] as const) {
+      expect(shouldWarnUnverified({ ...base, kind, now: 1_000_000 + TUI_UNVERIFIED_WARN_MS - 1 })).toBe(false)
+      expect(shouldWarnUnverified({ ...base, kind, now: 1_000_000 + TUI_UNVERIFIED_WARN_MS })).toBe(true)
+      // Zombie case: row matched (consumed) but no assistant ever arrives — must still warn.
+      expect(shouldWarnUnverified({ ...base, kind, consumed: true, now: 1_000_000 + TUI_UNVERIFIED_WARN_MS })).toBe(true)
+      // Row + completion retires heuristically — never a blanket warning.
+      expect(shouldWarnUnverified({ ...base, kind, consumed: true, completionAfterClaim: true, now: 1_000_000 + TUI_UNVERIFIED_WARN_MS })).toBe(false)
+      expect(shouldWarnUnverified({ ...base, kind, consumed: true, turnInProgressAfterClaim: true, now: 1_000_000 + TUI_UNVERIFIED_WARN_MS })).toBe(false)
+      // Stale streaming evidence (no progress) stops deferring forever.
+      expect(shouldWarnUnverified({ ...base, kind, consumed: true, turnInProgressAfterClaim: true, streamingStale: true, now: 1_000_000 + TUI_UNVERIFIED_WARN_MS })).toBe(true)
+    }
+    expect(shouldWarnUnverified({ ...base, kind: 'handled', now: 1_000_000 + TUI_UNVERIFIED_WARN_MS })).toBe(false)
   })
 })
+
+describe('assistantCompletionAfterIndex', () => {
+  const items = [
+    { type: 'assistant-message', id: 'a0' },
+    { type: 'user-message', id: 'u1' },
+    { type: 'assistant-message', id: 'a1' },
+    { type: 'user-message', id: 'u2' },
+    { type: 'assistant-message', id: 'a2' },
+  ]
+
+  it('returns the first completed assistant after the claim, null while it streams', () => {
+    expect(assistantCompletionAfterIndex(items, 1, null)).toBe('a1')
+    expect(assistantCompletionAfterIndex(items, 1, 'a1')).toBeNull()
+    // a1 precedes u2, so it can never complete the send whose row is u2.
+    expect(assistantCompletionAfterIndex(items, 3, null)).toBe('a2')
+    expect(assistantCompletionAfterIndex(items, 4, null)).toBeNull()
+  })
+})
+
+describe('attributeTuiConsumptions (F3 FIFO attribution)', () => {
+  const anchorItem: TuiConsumptionItemLike = { id: 'a0', type: 'assistant-message', text: 'prev', sessionEntryId: 'e0', timestamp: 10 }
+  const okRow = (entry: string, timestamp?: number): TuiConsumptionItemLike => ({
+    id: `u-${entry}`,
+    type: 'user-message',
+    text: 'ok',
+    sessionEntryId: entry,
+    ...(timestamp != null ? { timestamp } : {}),
+  })
+  const attrTracking = (partial: Partial<TuiConsumptionTrackingLike> & Pick<TuiConsumptionTrackingLike, 'requestId'>): TuiConsumptionTrackingLike => ({
+    kind: 'followUp-queued',
+    snapshot: { text: 'ok', payloadText: 'ok' },
+    sentAt: 1_000,
+    userTextCountAtSend: 0,
+    lastEntryIdAtSend: 'e0',
+    live: true,
+    ...partial,
+  })
+
+  it('attributes the only persisted row to the earlier send, even when its ack landed later (array order B,A)', () => {
+    const claims = attributeTuiConsumptions(
+      [
+        attrTracking({ requestId: 'req-b', sentAt: 2_000 }),
+        attrTracking({ requestId: 'req-a', kind: 'scheduled', sentAt: 1_000 }),
+      ],
+      [anchorItem, okRow('e1', 3_000)],
+    )
+    expect(claims.get('req-a')).toEqual({ itemKey: 'entry:e1', index: 1 })
+    expect(claims.has('req-b')).toBe(false)
+  })
+
+  it('attributes the second identical row to the queued later send', () => {
+    const claims = attributeTuiConsumptions(
+      [
+        attrTracking({ requestId: 'req-a', kind: 'scheduled', sentAt: 1_000 }),
+        attrTracking({ requestId: 'req-b', sentAt: 2_000 }),
+      ],
+      [anchorItem, okRow('e1', 3_000), okRow('e2', 4_000)],
+    )
+    expect(claims.get('req-a')?.itemKey).toBe('entry:e1')
+    expect(claims.get('req-b')).toEqual({ itemKey: 'entry:e2', index: 2 })
+  })
+
+  it('never re-claims a row retained by an already-settled send', () => {
+    const b = attrTracking({ requestId: 'req-b', sentAt: 2_000 })
+    expect(attributeTuiConsumptions([b], [anchorItem, okRow('e1', 3_000)], ['entry:e1']).has('req-b')).toBe(false)
+    expect(
+      attributeTuiConsumptions([b], [anchorItem, okRow('e1', 3_000), okRow('e2', 4_000)], ['entry:e1']).get('req-b')?.itemKey,
+    ).toBe('entry:e2')
+  })
+
+  it('vetoes a row with a finite pre-send timestamp (honest unknown, e.g. another client sent it first)', () => {
+    const b = attrTracking({ requestId: 'req-b', sentAt: 5_000 })
+    expect(attributeTuiConsumptions([b], [anchorItem, okRow('e1', 3_000)]).has('req-b')).toBe(false)
+    expect(attributeTuiConsumptions([b], [anchorItem, okRow('e1', 6_000)]).get('req-b')?.itemKey).toBe('entry:e1')
+  })
+
+  it('skips rows at/before the baseline ordinal and claims only post-anchor growth', () => {
+    const b = attrTracking({ requestId: 'req-b', sentAt: 1_000, userTextCountAtSend: 1, lastEntryIdAtSend: 'e5' })
+    const items: TuiConsumptionItemLike[] = [
+      okRow('e1', 100),
+      { id: 'a5', type: 'assistant-message', text: 'prev', sessionEntryId: 'e5', timestamp: 200 },
+      okRow('e6', 3_000),
+    ]
+    expect(attributeTuiConsumptions([b], items).get('req-b')).toEqual({ itemKey: 'entry:e6', index: 2 })
+  })
+
+  it('falls back to ordinal evidence when the anchor scrolled out or timestamps are missing', () => {
+    const noAnchor = attrTracking({ requestId: 'req-b', sentAt: 1_000, userTextCountAtSend: 1, lastEntryIdAtSend: 'gone' })
+    expect(
+      attributeTuiConsumptions([noAnchor], [okRow('e1', 100), okRow('e2', 3_000)]).get('req-b')?.itemKey,
+    ).toBe('entry:e2')
+    const noTimestamp = attrTracking({ requestId: 'req-b', sentAt: 1_000, lastEntryIdAtSend: null })
+    expect(attributeTuiConsumptions([noTimestamp], [okRow('e1')]).get('req-b')?.itemKey).toBe('entry:e1')
+  })
+
+  it('claims a post-anchor row even when the loaded window shrank below the send-time baseline (#4)', () => {
+    // At send time the FULL timeline already held 5 identical rows (baseline=5). The loaded
+    // window later shrinks to the tail (anchor + new row + reply): the new row's ordinal in
+    // THIS window is 0, but the anchor still in the list is the primary branch evidence.
+    const b = attrTracking({ requestId: 'req-b', sentAt: 5_000, userTextCountAtSend: 5, lastEntryIdAtSend: 'e-anchor' })
+    const items: TuiConsumptionItemLike[] = [
+      { id: 'a-anchor', type: 'assistant-message', text: 'prev', sessionEntryId: 'e-anchor', timestamp: 4_000 },
+      okRow('e-new', 6_000),
+    ]
+    expect(attributeTuiConsumptions([b], items).get('req-b')).toEqual({ itemKey: 'entry:e-new', index: 1 })
+  })
+
+  it('never attributes one keyless row to two trackings in the same pass', () => {
+    const keyless: TuiConsumptionItemLike = { type: 'user-message', text: 'ok', timestamp: 3_000 }
+    const claims = attributeTuiConsumptions(
+      [
+        attrTracking({ requestId: 'req-a', kind: 'scheduled', sentAt: 1_000 }),
+        attrTracking({ requestId: 'req-b', sentAt: 2_000 }),
+      ],
+      [anchorItem, keyless],
+    )
+    expect(claims.get('req-a')?.itemKey).toBe('index:1')
+    expect(claims.has('req-b')).toBe(false)
+  })
+
+  it('does not let non-live terminal trackings reserve a row', () => {
+    const claims = attributeTuiConsumptions(
+      [
+        attrTracking({ requestId: 'req-h', kind: 'handled', sentAt: 500, live: false }),
+        attrTracking({ requestId: 'req-b', sentAt: 1_000 }),
+      ],
+      [anchorItem, okRow('e1', 3_000)],
+    )
+    expect(claims.has('req-h')).toBe(false)
+    expect(claims.get('req-b')?.itemKey).toBe('entry:e1')
+  })
+})
+
+describe('timelineProgressSignature / hasUnfinishedToolCall (#2)', () => {
+    const streamItem = (text: string, thinkingText: string) => ({
+      id: 'a1', type: 'assistant-message', text, thinkingText, timestamp: 10,
+    })
+    const toolItem = (extra: Record<string, unknown>) => ({
+      id: 't1', type: 'tool-call', toolCallId: 'tc1', toolName: 'bash', timestamp: 20, ...extra,
+    })
+
+    it('changes when only thinkingText grows while text stays empty', () => {
+      const a = [streamItem('', 'pondering')]
+      const b = [streamItem('', 'pondering deeply over the problem')]
+      expect(timelineProgressSignature(b, 'a1')).not.toBe(timelineProgressSignature(a, 'a1'))
+      expect(timelineProgressSignature(a, 'a1')).toBe(timelineProgressSignature([streamItem('', 'pondering')], 'a1'))
+    })
+
+    it('changes when a trailing tool-call progresses in place (status/output/phase)', () => {
+      const base = [streamItem('working', '')]
+      const started = [...base, toolItem({ toolPhase: 'start', toolStatusLine: 'bash' })]
+      const progressed = [...base, toolItem({ toolPhase: 'update', toolStatusLine: 'bash — step 2 still running', toolOutput: 'partial output' })]
+      expect(timelineProgressSignature(started, 'a1')).not.toBe(timelineProgressSignature(base, 'a1'))
+      expect(timelineProgressSignature(progressed, 'a1')).not.toBe(timelineProgressSignature(started, 'a1'))
+    })
+
+    it('hasUnfinishedToolCall: start/update tool rows are in flight; end/none are not', () => {
+      expect(hasUnfinishedToolCall([toolItem({ toolPhase: 'start' })])).toBe(true)
+      expect(hasUnfinishedToolCall([toolItem({ toolPhase: 'update' })])).toBe(true)
+      expect(hasUnfinishedToolCall([streamItem('x', ''), toolItem({ toolPhase: 'end' })])).toBe(false)
+      expect(hasUnfinishedToolCall([streamItem('x', '')])).toBe(false)
+      expect(hasUnfinishedToolCall([])).toBe(false)
+    })
+  })
 
 describe('tuiErrorToastKey', () => {
   it('maps routed codes to spec §D copy and leaves the rest generic', () => {
@@ -150,6 +350,29 @@ describe('tui send tracking store', () => {
     store.settleTracking('/tmp/A.jsonl', 'r1')
     expect(trackingsFor('/tmp/A.jsonl')).toEqual([])
     expect(hasLiveTracking('/tmp/A.jsonl')).toBe(false)
+  })
+
+  it('retains claimed persisted-user keys per session without duplicates (F3)', () => {
+    useTuiSendNoticeStore.setState({ claimedPersistedUsers: {} })
+    const store = useTuiSendNoticeStore.getState()
+    store.claimPersistedUser('/tmp/A.jsonl', 'entry:e1')
+    store.claimPersistedUser('/tmp/A.jsonl', 'entry:e1')
+    store.claimPersistedUser('/tmp/A.jsonl', 'index:3')
+    store.claimPersistedUser('/tmp/B.jsonl', 'entry:e2')
+    expect(claimedPersistedUsersFor('/tmp/A.jsonl')).toEqual(['entry:e1'])
+    expect(claimedPersistedUsersFor('/tmp/B.jsonl')).toEqual(['entry:e2'])
+    expect(claimedPersistedUsersFor('/tmp/C.jsonl')).toEqual([])
+  })
+
+  it('markWarned resurfaces an early-dismissed notice so the cannot-verify warning is never a silent zombie', () => {
+    const store = useTuiSendNoticeStore.getState()
+    store.addTracking('/tmp/A.jsonl', tracking({ requestId: 'r1' }))
+    store.dismissNotice('/tmp/A.jsonl', 'r1')
+    expect(trackingsFor('/tmp/A.jsonl')[0].noticeVisible).toBe(false)
+    store.markWarned('/tmp/A.jsonl', 'r1')
+    expect(trackingsFor('/tmp/A.jsonl')[0].warned).toBe(true)
+    expect(trackingsFor('/tmp/A.jsonl')[0].noticeVisible).toBe(true)
+    expect(hasLiveTracking('/tmp/A.jsonl')).toBe(true)
   })
 
   it('warns and guards unknown resends per session', () => {

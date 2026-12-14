@@ -2,7 +2,15 @@ import { ipcClient } from '@renderer/lib/ipc-client'
 import { throwIfIpcError } from '@renderer/lib/ipc-result'
 import { useUIStore } from '@renderer/stores/ui-store'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
-import { countUserTextOccurrences, lastAssistantId, tuiDispositionOf } from '@renderer/lib/tui-send-notice'
+import { countPersistedUserTextOccurrences, lastAssistantId, tuiDispositionOf } from '@renderer/lib/tui-send-notice'
+
+let fallbackIpcRequestSeq = 0
+
+function newIpcRequestId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  fallbackIpcRequestSeq += 1
+  return `ipc-${Date.now()}-${fallbackIpcRequestSeq}-${Math.random().toString(36).slice(2, 10)}`
+}
 import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
 export async function sendComposerPrompt(text: string): Promise<boolean> {
@@ -21,9 +29,15 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
   // switch sessions while IPC is in flight, and a reply landing before the ack must still
   // count for this send (not whichever session is viewed when the ack returns).
   const targetFile = sessionFile
-  const lastAssistantIdAtSend = lastAssistantId(useUIStore.getState().timelineItems ?? [])
-  const userTextCountAtSend = countUserTextOccurrences(useUIStore.getState().timelineItems ?? [], trimmed)
-  const requestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ipc-${Date.now()}`
+  const itemsAtSend = useUIStore.getState().timelineItems ?? []
+  const lastAssistantIdAtSend = lastAssistantId(itemsAtSend)
+  const lastEntryIdAtSend =
+    [...itemsAtSend].reverse().find((item) => item.sessionEntryId)?.sessionEntryId ?? null
+  const userTextCountAtSend = countPersistedUserTextOccurrences(itemsAtSend, trimmed)
+  // Send-initiation time (before IPC): a persisted row timestamped while the ack was
+  // in flight must not be vetoed as pre-send by a post-ack clock reading.
+  const sentAt = Date.now()
+  const requestId = newIpcRequestId()
   const bind = throwIfIpcError(await ipcClient.invoke('prompt.send', {
     sessionId,
     sessionFile,
@@ -37,9 +51,10 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
     useTuiSendNoticeStore.getState().addTracking(targetFile, {
       requestId,
       kind: disposition,
-      snapshot: { text: trimmed, segments: [{ type: 'text', text: trimmed }], stagedImages: [] },
-      sentAt: Date.now(),
+      snapshot: { text: trimmed, payloadText: trimmed, segments: [{ type: 'text', text: trimmed }], stagedImages: [] },
+      sentAt,
       lastAssistantIdAtSend,
+      lastEntryIdAtSend,
       userTextCountAtSend,
       warned: false,
       noticeVisible: true,

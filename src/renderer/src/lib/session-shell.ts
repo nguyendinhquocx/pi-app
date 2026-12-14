@@ -33,6 +33,11 @@ import {
   resolveMergedStreamingAssistantId,
 } from '@renderer/lib/streaming-timeline-preserve'
 import { applyComposerDisplayMeta } from '@renderer/lib/session-display-meta'
+import {
+  clearOptimisticTuiSend,
+  findTuiPersistedPrompt,
+  liveTuiOptimisticSendFor,
+} from '@renderer/lib/tui-optimistic-send'
 import { reportVisibleSession } from '@renderer/lib/visible-session-report'
 import { getSessionComposerWidget } from '@renderer/lib/extension-widget-cache'
 import { useUIStore } from '@renderer/stores/ui-store'
@@ -356,10 +361,28 @@ export async function hydrateSessionView(
 
     // Finished background turn: disk is authoritative for the tail (#99) — splice it in place of
     // whatever the session held, keeping its earlier loaded prefix. A turn that restarted
-    // meanwhile (queued follow-up) keeps its live rows.
+    // meanwhile (queued follow-up) keeps its live rows. A live TUI optimistic send whose
+    // prompt is proven in this disk tail reconciles the same way (switch-back must not leave
+    // the optimistic markers pending forever).
     const turnActive = sessionTurnActive(sessionKey)
-    const reconciled = diskAuthoritative && !turnActive ? spliceFreshDiskTail(rows, projected) : null
-    const merged = reconciled ? reconciled.items : mergeDiskWithSessionRows(projected, entry)
+    const tuiBinding = liveTuiOptimisticSendFor(
+      sessionKey,
+      entry?.streamingAssistantId,
+      entry?.optimisticPendingUserText,
+    )
+    const tuiPrompt = tuiBinding ? findTuiPersistedPrompt(projected, tuiBinding) : null
+    const reconciled =
+      (diskAuthoritative && !turnActive) || tuiPrompt ? spliceFreshDiskTail(rows, projected) : null
+    let merged = reconciled ? reconciled.items : mergeDiskWithSessionRows(projected, entry)
+    if (tuiPrompt && tuiBinding) {
+      // The persisted prompt replaces this send's optimistic echo (F5): splice usually
+      // drops opt rows past the anchor, but an orphan opt-user kept in the prefix
+      // (assistant remapped, echo no longer adjacent) must go by exact token id.
+      const exactOptUserId = tuiBinding.optUserId?.startsWith('opt-user-') ? tuiBinding.optUserId : null
+      merged = merged.filter(
+        (item) => item.id !== tuiBinding.assistantId && item.id !== exactOptUserId,
+      )
+    }
 
     const loadedFromDisk = reconciled
       ? reconciled.prefixCount > 0
@@ -387,7 +410,11 @@ export async function hydrateSessionView(
       streamingAssistantId,
       historyTotalCount: hist.totalCount,
       historyLoadedCount,
+      ...(tuiPrompt
+        ? { optimisticPendingUserText: null, agentTurnBootstrapping: false, pendingTurnStage: null }
+        : {}),
     })
+    if (tuiPrompt && tuiBinding) clearOptimisticTuiSend(tuiBinding, sessionKey)
     if (turnActive) useUIStore.getState().setSessionRuntimeRunning(sessionKey, true)
     if (reconciled) clearSessionDiskAuthoritative(sessionKey)
 

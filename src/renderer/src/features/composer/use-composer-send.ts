@@ -14,7 +14,8 @@ import type { useComposerInputHistory } from './use-composer-input-history'
 import { currentSessionCapabilities } from '@renderer/lib/session-capabilities'
 import { getSessionNavigationToken, isSessionNavigationCurrent } from '@renderer/lib/session-navigation'
 import { sessionFilesEqual } from '@renderer/lib/session-file-key'
-import { countUserTextOccurrences, lastAssistantId, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
+import { bindOptimisticSendToTui } from '@renderer/lib/tui-optimistic-send'
+import { countPersistedUserTextOccurrences, lastAssistantId, tuiDispositionOf, tuiErrorToastKey } from '@renderer/lib/tui-send-notice'
 import { hasLiveTracking, unknownResendFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 import {
   composerDraftContextKey,
@@ -23,6 +24,14 @@ import {
   rememberTransientComposerDraft,
   rememberTransientComposerImages,
 } from './composer-transient-draft'
+
+let fallbackIpcRequestSeq = 0
+
+function newIpcRequestId(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  fallbackIpcRequestSeq += 1
+  return `ipc-${Date.now()}-${fallbackIpcRequestSeq}-${Math.random().toString(36).slice(2, 10)}`
+}
 
 export function useComposerSend(opts: {
   editorRef: React.RefObject<HTMLDivElement | null>
@@ -108,8 +117,15 @@ export function useComposerSend(opts: {
         const draft = store.ephemeralSandboxDraft
         // Baselines for TUI settle/warn (spec §D): last assistant item identity + exact
         // user-text occurrences, both captured BEFORE the editor is cleared / IPC flies.
-        const lastAssistantIdAtSend = lastAssistantId(store.timelineItems)
-        const userTextCountAtSend = countUserTextOccurrences(store.timelineItems, displayText.trim())
+        let lastAssistantIdAtSend = lastAssistantId(store.timelineItems)
+        let lastAssistantEntryIdAtSend = [...store.timelineItems].reverse().find(
+          (item) => item.type === 'assistant-message',
+        )?.sessionEntryId ?? null
+        let lastEntryIdAtSend =
+          [...store.timelineItems].reverse().find((item) => item.sessionEntryId)?.sessionEntryId ?? null
+        const payloadText = promptText.trim()
+        let userPayloadCountAtSend = countPersistedUserTextOccurrences(store.timelineItems, payloadText)
+        let sentAt = Date.now()
         const currentWorkspace = store.currentWorkspace
         if (!currentWorkspace && !draft) return
         let sessionFile = store.historySessionFile ?? undefined
@@ -118,13 +134,35 @@ export function useComposerSend(opts: {
         // The editor is still untouched here; cancelling leaves the draft intact.
         if (sessionFile) {
           const unknown = unknownResendFor(sessionFile)
-          if (unknown && unknown.snapshot.text === displayText.trim()) {
+          if (
+            unknown &&
+            (unknown.snapshot.text === displayText.trim() || unknown.snapshot.payloadText === payloadText)
+          ) {
             const confirmed = await confirmDuplicateResend(
               t('composer:toast.tuiUnknownConfirm'),
               t('composer:toast.tuiUnknownConfirmAction'),
             )
             if (!confirmed) return
             useTuiSendNoticeStore.getState().clearUnknownResend(sessionFile)
+          }
+          // The duplicate confirm may have hung for minutes: recapture sentAt and the
+          // settle baselines NOW (same source view only), so the warn window and the
+          // timestamp veto start at the actual send — a same-text row that landed
+          // while the user was deciding is pre-send evidence, never this send's row.
+          const afterConfirm = useUIStore.getState()
+          if (
+            sessionFilesEqual(afterConfirm.historySessionFile, store.historySessionFile) &&
+            afterConfirm.currentSessionId === store.currentSessionId &&
+            afterConfirm.currentWorkspace === store.currentWorkspace
+          ) {
+            lastAssistantIdAtSend = lastAssistantId(afterConfirm.timelineItems)
+            lastAssistantEntryIdAtSend = [...afterConfirm.timelineItems].reverse().find(
+              (item) => item.type === 'assistant-message',
+            )?.sessionEntryId ?? null
+            lastEntryIdAtSend =
+              [...afterConfirm.timelineItems].reverse().find((item) => item.sessionEntryId)?.sessionEntryId ?? null
+            userPayloadCountAtSend = countPersistedUserTextOccurrences(afterConfirm.timelineItems, payloadText)
+            sentAt = Date.now()
           }
         }
         const { composerTurnActive } = await import('@renderer/lib/session-worker-sync')
@@ -152,7 +190,7 @@ export function useComposerSend(opts: {
         rememberTransientComposerImages(draftKey, [])
         // One stable idempotency id for every send attempt inside this user action
         // (TUI-inject router dedupe, SPEC-2026-12-07 B3); a fresh send gets a fresh id.
-        const ipcRequestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `ipc-${Date.now()}`
+        const ipcRequestId = newIpcRequestId()
         const promptPayload = () => ({
           sessionId: '',
           sessionFile,
@@ -201,20 +239,49 @@ export function useComposerSend(opts: {
         // (text + segments + staged images) keyed by requestId — a later send for the same
         // session must never overwrite an earlier send's snapshot or live tracking.
         const applyTuiBind = async (bind: unknown) => {
-          if (sessionFile) useTuiSendNoticeStore.getState().clearUnknownResend(sessionFile)
+          // NOTE: a successful bind does NOT clear the unknown-resend guard here. The
+          // guard is disarmed only by the explicit same-text duplicate confirm above;
+          // an unrelated successful send (other text, or a non-TUI lane) must leave
+          // the guard protecting the still-unknown text intact.
           const disposition = tuiDispositionOf(bind)
           if (!disposition || !sessionFile) return
           useTuiSendNoticeStore.getState().addTracking(sessionFile, {
             requestId: ipcRequestId,
             kind: disposition,
-            snapshot: { text: pendMsg, segments, stagedImages: stagedSnapshot },
-            sentAt: Date.now(),
+            snapshot: { text: pendMsg, payloadText, segments, stagedImages: stagedSnapshot },
+            sentAt,
             lastAssistantIdAtSend,
-            userTextCountAtSend,
+            lastEntryIdAtSend,
+            userTextCountAtSend: userPayloadCountAtSend,
             warned: false,
             noticeVisible: true,
             live: disposition === 'scheduled' || disposition === 'steered' || disposition === 'followUp-queued',
           })
+          const liveDisposition =
+            disposition === 'scheduled' || disposition === 'steered' || disposition === 'followUp-queued'
+          if (liveDisposition && optimisticToken) {
+            bindOptimisticSendToTui(sessionFile, ipcRequestId, optimisticToken.assistantId, {
+              payloadText,
+              lastAssistantEntryIdAtSend,
+              lastEntryIdAtSend,
+              userPayloadCountAtSend,
+              optUserId: optimisticToken.userId ?? null,
+            })
+            const { scheduleExternalSlimReload } = await import('@renderer/lib/session-timeline-sync')
+            // A TUI file event can be observed before this IPC ack and suppressed while the
+            // optimistic send still looks local. Retry once after binding the exact request.
+            scheduleExternalSlimReload(sessionFile)
+          }
+          if (disposition === 'handled' && optimisticToken) {
+            // The extension consumed the prompt: nothing will be persisted for this turn, so
+            // the placeholder must not linger as a phantom waiting turn.
+            const { clearOptimisticOutgoing } = await import('@renderer/lib/optimistic-send')
+            if (clearOptimisticOutgoing(optimisticToken)) {
+              useUIStore.getState().setRunState({ status: 'idle' })
+            }
+            const { scheduleExternalSlimReload } = await import('@renderer/lib/session-timeline-sync')
+            scheduleExternalSlimReload(sessionFile)
+          }
           if (disposition === 'aborted_before_start') {
             const { clearOptimisticOutgoing } = await import('@renderer/lib/optimistic-send')
             if (clearOptimisticOutgoing(optimisticToken)) {
@@ -325,7 +392,7 @@ export function useComposerSend(opts: {
             if ((e as { code?: unknown } | null)?.code === 'unknown_state' && sessionFile) {
               useTuiSendNoticeStore.getState().setUnknownResend(sessionFile, {
                 requestId: ipcRequestId,
-                snapshot: { text: pendMsg, segments, stagedImages: stagedSnapshot },
+                snapshot: { text: pendMsg, payloadText, segments, stagedImages: stagedSnapshot },
                 at: Date.now(),
               })
             }
