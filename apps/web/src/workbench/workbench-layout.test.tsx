@@ -66,7 +66,7 @@ function seedStore(selectedSessionKey: string | null): void {
         projects: [], selectedProjectId: null,
         sessions: [],
         selectedSessionKey,
-        timelines: selectedSessionKey ? { [selectedSessionKey]: emptyTimeline() } : {},
+        timelines: selectedSessionKey ? { [selectedSessionKey]: { ...emptyTimeline(), sessionKey: selectedSessionKey } } : {},
       },
     },
   })

@@ -53,7 +53,7 @@ function seedStore(selectedSessionKey: string | null, sessions: Array<Record<str
         sessions: sessions as never,
         sessionsLoaded: true,
         selectedSessionKey,
-        timelines: selectedSessionKey ? { [selectedSessionKey]: emptyTimeline() } : {},
+        timelines: selectedSessionKey ? { [selectedSessionKey]: { ...emptyTimeline(), sessionKey: selectedSessionKey } } : {},
       },
     },
     conns: { h1: { state: 'online', detail: null, role: 'operator', ownerProtocol: 1 } },

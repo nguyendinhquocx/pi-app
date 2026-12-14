@@ -1,13 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
-  countTextOccurrences,
   dispositionOf,
+  isNewDraftCommand,
   PreAdmissionSendError,
-  scheduledReplyArrived,
   sendErrorNotice,
-  shouldWarnAwaitingUnverified,
-  shouldWarnFollowUpUnverified,
-  FOLLOWUP_WARN_MS,
 } from './tui-send'
 import { DisconnectedError, RpcRejectedError } from '../transport/host-connection'
 
@@ -90,32 +86,13 @@ describe('sendErrorNotice (spec §D error rows)', () => {
   })
 })
 
-describe('notice timers', () => {
-  it('followUp warns only after 60s while unconsumed', () => {
-    const base = { kind: 'followUp-queued', sentAt: 1000, warned: false, consumed: false }
-    expect(shouldWarnFollowUpUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS - 1 })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS })).toBe(true)
-    expect(shouldWarnFollowUpUnverified({ ...base, consumed: true, now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
-    expect(shouldWarnFollowUpUnverified({ ...base, warned: true, now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
-  })
-
-  it('awaiting escalates at 60s without ack', () => {
-    const base = { kind: 'awaiting', sentAt: 1000, warned: false }
-    expect(shouldWarnAwaitingUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS - 1 })).toBe(false)
-    expect(shouldWarnAwaitingUnverified({ ...base, now: 1000 + FOLLOWUP_WARN_MS })).toBe(true)
-    expect(shouldWarnAwaitingUnverified({ ...base, kind: 'scheduled', now: 1000 + FOLLOWUP_WARN_MS })).toBe(false)
-  })
-
-  it('counts exact trimmed occurrences only', () => {
-    expect(countTextOccurrences(['later please', ' later please ', 'later please!'], 'later please')).toBe(2)
-    expect(countTextOccurrences(['x'], '  ')).toBe(0)
-  })
-
-  it('scheduled settles only on a new answered-turn identity', () => {
-    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: 'a1', lastAnsweredAtSend: 'a1' })).toBe(false)
-    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: 'a2', lastAnsweredAtSend: 'a1' })).toBe(true)
-    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: null, lastAnsweredAtSend: null })).toBe(false)
-    expect(scheduledReplyArrived({ kind: 'scheduled', lastAnsweredNow: 'a1', lastAnsweredAtSend: null })).toBe(true)
-    expect(scheduledReplyArrived({ kind: 'steered', lastAnsweredNow: 'a2', lastAnsweredAtSend: 'a1' })).toBe(false)
+describe('isNewDraftCommand (UAT3: /new is a local draft request, never a turn)', () => {
+  it('matches only the bare /new command', () => {
+    expect(isNewDraftCommand('/new')).toBe(true)
+    expect(isNewDraftCommand('  /new  ')).toBe(true)
+    expect(isNewDraftCommand('/newfoo')).toBe(false)
+    expect(isNewDraftCommand('/new session')).toBe(false)
+    expect(isNewDraftCommand('please /new')).toBe(false)
+    expect(isNewDraftCommand('')).toBe(false)
   })
 })

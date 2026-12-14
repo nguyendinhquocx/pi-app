@@ -189,7 +189,7 @@ function seedStore(
         ],
         sessionsLoaded: true,
         selectedSessionKey,
-        timelines: selectedSessionKey ? { [selectedSessionKey]: emptyTimeline() } : {},
+        timelines: selectedSessionKey ? { [selectedSessionKey]: { ...emptyTimeline(), sessionKey: selectedSessionKey } } : {},
       },
     },
   } as never)

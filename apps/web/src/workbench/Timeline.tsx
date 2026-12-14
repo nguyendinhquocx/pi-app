@@ -213,12 +213,17 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
     prevTurns.current = { len: timeline.turns.length, first, height: el.scrollHeight }
   }, [timeline.turns])
 
-  // A different session reopens the timeline: reset paging + follow state.
+  // A different session reopens the timeline: reset paging + follow state, and
+  // reset the scroll container (UAT3 pane lifecycle). The parent normally keys
+  // this component by session identity (full remount); this covers same-instance
+  // reuse so the previous session's scroll offset can never carry over.
   useEffect(() => {
     setOlderStatus('idle')
     inFlight.current = false
     setFollowState(true)
     prevTurns.current = { len: 0, first: null, height: 0 }
+    const el = scrollRef.current
+    if (el) el.scrollTo?.({ top: el.scrollHeight })
   }, [sessionKey, setFollowState])
 
   const triggerLoadOlder = useCallback(async () => {
@@ -285,11 +290,11 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
           <TurnView key={turn.id} turn={turn} sessionKey={sessionKey} actions={actions} />
         ))}
         {pendingEcho && (pendingEcho.sessionKey == null || sessionFilesEqual(pendingEcho.sessionKey, sessionKey)) && (
+          // UAT3: the optimistic bubble shows the sent text only — no "Đang gửi…" caption.
           <article className="turn running pending-echo" data-pending-echo={pendingEcho.nonce}>
             <div className="turn-user">
               <p>{pendingEcho.text}</p>
             </div>
-            <div className="pending-echo-hint">Đang gửi…</div>
           </article>
         )}
         {isRunning && (

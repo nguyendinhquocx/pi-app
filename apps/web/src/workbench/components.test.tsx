@@ -325,25 +325,26 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     expect(textarea.value).toContain('@/tmp/focus.png')
   })
 
-  // SPEC-2026-12-07 §D/T8: TUI-inject dispositions drive notice + draft retention.
-  it('scheduled clears the composer immediately; its notice settles when the reply identity arrives (UAT2)', async () => {
+  // SPEC-2026-12-07 §D/T8 dispositions + UAT3: no notice UI on any ack; the editor
+  // clears at send start and stays cleared through the reply's arrival.
+  it('scheduled clears the composer immediately and stays silent through the reply (UAT3)', async () => {
     const actions = {
       ...baseActions,
       onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'scheduled' })),
     }
-    const renderComposer = (anchor: string | null) => (
-      <Composer sessionKey={sessionKey} running={false} lastAnsweredAnchor={anchor} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />
+    const renderComposer = () => (
+      <Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />
     )
-    const { rerender } = render(renderComposer('turn-1'))
+    const { rerender } = render(renderComposer())
     const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
     fireEvent.change(input, { target: { value: 'hello tui' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
-    await waitFor(() => expect(screen.getByText(/Đã gửi vào TUI/)).toBeTruthy())
-    // UAT2: the composer clears at send start for every lane; the notice carries the text.
+    await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(1))
     expect(input.value).toBe('')
-    rerender(renderComposer('turn-2'))
-    await waitFor(() => expect(screen.queryByText(/Đã gửi vào TUI/)).toBeNull())
+    expect(document.body.textContent).not.toContain('Đã gửi vào TUI')
+    rerender(renderComposer())
     expect(input.value).toBe('')
+    expect(document.body.textContent).not.toContain('Đã gửi vào TUI')
   })
 
   it('double Enter/click before ack submits once (W-P1a)', async () => {
@@ -367,7 +368,7 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(2))
   })
 
-  it('aborted_before_start keeps the draft text in the composer', async () => {
+  it('aborted_before_start keeps the draft text in the composer, silently (UAT3)', async () => {
     const actions = {
       ...baseActions,
       onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'aborted_before_start' })),
@@ -376,8 +377,9 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
     fireEvent.change(input, { target: { value: 'never started' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
-    await waitFor(() => expect(screen.getByText(/Đã dừng trước khi bắt đầu/)).toBeTruthy())
-    expect(input.value).toBe('never started')
+    await waitFor(() => expect(input.value).toBe('never started'))
+    expect(document.body.textContent).not.toContain('Đã dừng trước khi bắt đầu')
+    expect(document.querySelector('.composer-status')).toBeNull()
   })
 
   it('unknown_state warns without restoring the draft (ambiguous); retyping the same text reuses the clientMessageId', async () => {
@@ -391,9 +393,11 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     const input = screen.getByLabelText('Tin nhắn') as HTMLTextAreaElement
     fireEvent.change(input, { target: { value: 'maybe sent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Không xác minh được'))
-    // Ambiguous outcome: the text is NOT restored (it may already be admitted); the user
-    // retypes to resend, and the same text reuses the same clientMessageId for dedupe.
+    await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(1))
+    // Ambiguous outcome (UAT3): silent — no alert line — and the text is NOT restored
+    // (it may already be admitted); the user retypes to resend, and the same text
+    // reuses the same clientMessageId for dedupe.
+    expect(screen.queryByRole('alert')).toBeNull()
     expect(input.value).toBe('')
     fireEvent.change(input, { target: { value: 'maybe sent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
@@ -418,7 +422,7 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     expect(input.value).toBe('plain send')
   })
 
-  it('followUp-queued notice escalates to unverified after 60s without a new reply', async () => {
+  it('followUp-queued ack stays silent forever — no escalation notice (UAT3)', async () => {
     vi.useFakeTimers()
     try {
       const actions = {
@@ -433,13 +437,14 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
       // Mode menu defaults to prompt; running promotes to steer — either way the fake
       // host ack above carries followUp-queued for the notice assertion.
       await vi.advanceTimersByTimeAsync(61_000)
-      expect(document.body.textContent).toContain('Chưa xác minh được')
+      expect(document.body.textContent).not.toContain('Chưa xác minh được')
+      expect(document.querySelector('.composer-status')).toBeNull()
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('unacked send shows waiting notice at 5s and unverified warning at 60s (spec §D)', async () => {
+  it('unacked send shows nothing at 5s or 60s (UAT3: pending is silent)', async () => {
     vi.useFakeTimers()
     try {
       const actions = {
@@ -451,17 +456,18 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
       fireEvent.change(input, { target: { value: 'slow ack' } })
       fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
       await vi.advanceTimersByTimeAsync(5_000)
-      expect(document.body.textContent).toContain('Chờ host/TUI xác nhận')
-      // UAT2: cleared at send start even while the ack is still pending.
+      expect(document.body.textContent).not.toContain('Chờ host/TUI xác nhận')
+      // Cleared at send start even while the ack is still pending.
       expect(input.value).toBe('')
       await vi.advanceTimersByTimeAsync(55_000)
-      expect(document.body.textContent).toContain('Chưa xác minh được — tin có thể đã tới TUI')
+      expect(document.body.textContent).not.toContain('Chưa xác minh được — tin có thể đã tới TUI')
+      expect(document.querySelector('.composer-status')).toBeNull()
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('two followUp attempts keep independent notices and both warn (W-P2c)', async () => {
+  it('two followUp sends both stay silent and cleared (UAT3)', async () => {
     vi.useFakeTimers()
     try {
       const actions = {
@@ -478,22 +484,24 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
       await vi.waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(2))
       await vi.advanceTimersByTimeAsync(61_000)
       const warnings = document.body.textContent?.match(/Chưa xác minh được — tin xếp hàng/g) ?? []
-      expect(warnings).toHaveLength(2)
-      expect(document.body.textContent).toContain('first later')
-      expect(document.body.textContent).toContain('second later')
+      expect(warnings).toHaveLength(0)
+      expect(document.querySelector('.composer-status')).toBeNull()
+      expect(input.value).toBe('')
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('tuiAbortAccepted surfaces an honest stop-sent notice, never a stopped claim', async () => {
+  it('tuiAbortAccepted is silent (UAT3: no success notice, never a stopped claim)', async () => {
     const actions = {
       ...baseActions,
       onAbort: vi.fn(async () => ({ aborted: false, restored: [], tuiAbortAccepted: true, tuiOwned: true })),
     }
     render(<Composer sessionKey={sessionKey} running queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={actions} />)
     fireEvent.click(screen.getByText('Abort'))
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Đã gửi yêu cầu dừng tới TUI'))
+    await waitFor(() => expect(actions.onAbort).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(document.body.textContent).not.toContain('Đã gửi yêu cầu dừng tới TUI')
   })
 
   it('renders no TUI-ownership chip in the composer (UAT2: ownership is a routing fact, not chrome)', () => {

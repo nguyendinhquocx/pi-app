@@ -12,8 +12,8 @@ import { RpcRejectedError } from '../transport/host-connection'
  *  - text clears IMMEDIATELY when send starts (before any ack);
  *  - draft restores ONLY on definite pre-admission failure, and never clobbers text
  *    typed while the send was in flight;
- *  - errors (incl. the awaiting/host-confirmation pending state) render BELOW the
- *    composer shell as dismissible lines — no stuck pending pill.
+ *  - DEFINITE errors render BELOW the composer shell as one dismissible line;
+ *    success/pending/ambiguous outcomes render nothing at all (UAT3).
  */
 
 afterEach(cleanup)
@@ -100,7 +100,7 @@ describe('UAT2 composer clear/restore/dismiss', () => {
     expect(input.value).toBe('keep me')
   })
 
-  it('awaiting notice is a dismissible line below the shell, not a stuck pill', async () => {
+  it('in-flight send is silent at 5s and 60s — no awaiting/unverified line ever (UAT3)', async () => {
     vi.useFakeTimers()
     try {
       const actions = {
@@ -112,15 +112,13 @@ describe('UAT2 composer clear/restore/dismiss', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
       expect(input.value).toBe('')
       await vi.advanceTimersByTimeAsync(5_000)
-      const notice = screen.getByText(/Chờ host\/TUI xác nhận/)
-      const shell = document.querySelector('.composer-shell') as HTMLElement
-      expect(shell.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-      fireEvent.click(screen.getByRole('button', { name: 'Đóng' }))
-      await vi.waitFor(() => expect(document.body.textContent).not.toContain('Chờ host/TUI xác nhận'))
-      // Still no stuck pending state afterwards.
+      expect(document.body.textContent).not.toContain('Chờ host/TUI xác nhận')
+      expect(document.querySelector('.composer-status')).toBeNull()
       await vi.advanceTimersByTimeAsync(60_000)
       expect(document.body.textContent).not.toContain('Chờ host/TUI xác nhận')
       expect(document.body.textContent).not.toContain('Chưa xác minh được — tin có thể đã tới TUI')
+      expect(document.querySelector('.composer-status')).toBeNull()
+      expect(input.value).toBe('')
     } finally {
       vi.useRealTimers()
     }
@@ -258,7 +256,7 @@ describe('UAT2 composer clear/restore/dismiss', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
   })
 
-  it('scheduled disposition: cleared immediately, notice dismisses cleanly', async () => {
+  it('scheduled disposition: cleared immediately and completely silent (UAT3)', async () => {
     const actions = {
       ...baseActions,
       onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'scheduled' })),
@@ -266,10 +264,10 @@ describe('UAT2 composer clear/restore/dismiss', () => {
     const input = renderComposer(actions)
     fireEvent.change(input, { target: { value: 'into tui' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
-    await waitFor(() => expect(screen.getByText(/Đã gửi vào TUI/)).toBeTruthy())
+    await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(1))
     expect(input.value).toBe('')
-    fireEvent.click(screen.getByRole('button', { name: 'Đóng' }))
-    await waitFor(() => expect(screen.queryByText(/Đã gửi vào TUI/)).toBeNull())
+    expect(document.body.textContent).not.toContain('Đã gửi vào TUI')
+    expect(document.querySelector('.composer-status')).toBeNull()
     expect(input.value).toBe('')
   })
 })

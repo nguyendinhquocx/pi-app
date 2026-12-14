@@ -5,20 +5,9 @@ import type { ContextStats, SessionUsage } from '@shared/remote'
 import { curatedModelRows, fullModelId } from '@shared/remote/model-curation'
 import { extractTransferFiles, prepareAttachment, AttachmentTooLargeError, type PreparedAttachment } from '../features/upload'
 import {
-  countTextOccurrences,
   dispositionOf,
-  scheduledReplyArrived,
+  isNewDraftCommand,
   sendErrorNotice,
-  shouldWarnAwaitingUnverified,
-  shouldWarnFollowUpUnverified,
-  DISPOSITION_NOTICE,
-  FOLLOWUP_UNVERIFIED_NOTICE,
-  TUI_STOP_SENT_NOTICE,
-  AWAITING_AFTER_MS,
-  AWAITING_NOTICE,
-  AWAITING_UNVERIFIED_NOTICE,
-  FOLLOWUP_WARN_MS,
-  type TuiDisposition,
   type TuiSendOutcome,
 } from './tui-send'
 
@@ -333,8 +322,6 @@ export function Composer({
   sessionKey,
   draftIdentity,
   running,
-  lastAnsweredAnchor = null,
-  userTexts = [],
   queue,
   commands,
   context,
@@ -345,6 +332,7 @@ export function Composer({
   onSetModel,
   onSetThinking,
   actions,
+  onNewDraft,
 }: {
   sessionKey: string
   /**
@@ -355,10 +343,6 @@ export function Composer({
    */
   draftIdentity?: string
   running: boolean
-  /** Anchor of the newest answered turn; identity (not count) anchors scheduled settle. */
-  lastAnsweredAnchor?: string | null
-  /** Recent user-turn texts (last page); exact-text growth proves followUp consumption. */
-  userTexts?: string[]
   queue: { steering: string[]; followUp: string[] }
   commands: CommandInfo[]
   context: ContextStats | null
@@ -370,17 +354,16 @@ export function Composer({
   onSetModel(modelId: string): Promise<void>
   onSetThinking(level: string): Promise<void>
   actions: ComposerActions
+  /** UAT3: `/new` enters a local draft through this callback instead of sending as a turn. */
+  onNewDraft?: () => void
 }) {
   const [text, setText] = useState('')
   const [mode, setMode] = useState<'prompt' | 'steer' | 'followUp'>('prompt')
   const [error, setError] = useState<string | null>(null)
-  // Per-attempt TUI send tracking (spec §D): every send gets its own attempt keyed by
-  // clientMessageId so a later send never overwrites an earlier notice/timer. The editor
-  // clears at send start (UAT2); attempts only carry the status line under the composer.
-  // Component memory only — a tab restart loses both (documented Phase-1 limitation).
-  // The parent remounts this composer per host+session (key), so attempts never leak.
-  type Attempt = { id: string; kind: string; text: string; sentAt: number; lastAnsweredAtSend: string | null; userTextCountAtSend: number; warned: boolean; settled: boolean; visible: boolean }
-  const [attempts, setAttempts] = useState<Attempt[]>([])
+  // UAT3: no per-send attempt/notice state at all. Success, pending and ambiguous
+  // outcomes are silent (editor cleared at send start, stays cleared); only a thrown
+  // DEFINITE error shows the single dismissible line below the shell (and restores
+  // the draft). An `aborted_before_start` ack restores the draft silently.
   // Synchronous submit lock: Enter/click while a send is in flight must not mint a second
   // clientMessageId (host dedupe cannot merge two different ids).
   const sendingRef = useRef(false)
@@ -388,10 +371,6 @@ export function Composer({
   // send of the SAME text reuses the same clientMessageId so host dedupe replays the
   // original ack instead of delivering twice (spec §D). Changed text = fresh id.
   const ambiguousResend = useRef<{ text: string; id: string } | null>(null)
-  const lastAnsweredRef = useRef(lastAnsweredAnchor)
-  lastAnsweredRef.current = lastAnsweredAnchor
-  const userTextsRef = useRef(userTexts)
-  userTextsRef.current = userTexts
   const textRef = useRef(text)
   textRef.current = text
   // Latest draft identity (render-assigned like the refs above): stale async
@@ -415,7 +394,6 @@ export function Composer({
     prevDraftIdentityRef.current = draftIdentity
     setText('')
     setError(null)
-    setAttempts([])
     setMode('prompt')
     setMention(null)
     setSlashIndex(0)
@@ -430,72 +408,60 @@ export function Composer({
     const rawText = text
     const trimmed = rawText.trim()
     if (!trimmed) return
+    // UAT3: `/new` is a local draft request, never a turn — sending it to the host
+    // would mint a session there immediately. Idle only: while a turn runs the text
+    // stays an ordinary steer. The parent remounts/clears the editor for the draft.
+    if (!running && onNewDraft && isNewDraftCommand(trimmed)) {
+      setText('')
+      setError(null)
+      onNewDraft()
+      return
+    }
     sendingRef.current = true
     const effectiveMode = running && mode === 'prompt' ? 'steer' : mode
     const remembered = ambiguousResend.current
     const clientMessageId = remembered && remembered.text === trimmed ? remembered.id : messageId()
-    // Baselines are captured BEFORE the await: a reply landing before the ack must still
-    // settle `scheduled`, and followUp consumption compares against send-time state.
-    const lastAnsweredAtSend = lastAnsweredRef.current
-    const userTextCountAtSend = countTextOccurrences(userTextsRef.current, trimmed)
-    const sentAt = Date.now()
     // Draft identity at submit: if the identity moves on while this send is in
-    // flight (fresh draft), the completion below must not write restore/error/
-    // attempt/mode state into the new draft.
+    // flight (fresh draft), the completion below must not write restore/error/mode
+    // state into the new draft.
     const sendDraftIdentity = draftIdentity
     const stillCurrentDraft = (): boolean => isCurrentDraft(sendDraftIdentity)
-    let settled = false
-    const upsertAttempt = (a: Attempt) =>
-      setAttempts((cur) => {
-        const rest = cur.filter((x) => x.id !== a.id)
-        return [...rest, a]
-      })
-    // UAT2: the editor clears IMMEDIATELY when send starts (every lane) — the send must
-    // feel gone, not hover as a draft until the ack. The draft is restored only on a
-    // definite pre-admission failure (below), and only when the editor is still empty
-    // (or still holds exactly what was sent — the clear may not have committed yet).
+    // UAT2/UAT3: the editor clears IMMEDIATELY when send starts (every lane) and
+    // stays cleared on success, pending and ambiguous outcomes. The draft comes
+    // back ONLY on a definite not-sent outcome (below), and only when the editor is
+    // still empty (or still holds exactly what was sent — the clear may not have
+    // committed yet). There is no restore path on any ack/settle/timer by design.
     setText('')
     const editorUntouched = (): boolean => {
       const cur = textRef.current.trim()
       return cur === '' || cur === trimmed
     }
-    // Spec §D transport row: still no ack after 5s → this attempt shows the waiting notice
-    // below the composer; the attempts effect escalates it at 60s. Replaced on ack below.
-    const awaitingTimer = window.setTimeout(() => {
-      if (!settled && stillCurrentDraft()) upsertAttempt({ id: clientMessageId, kind: 'awaiting', text: trimmed, sentAt, lastAnsweredAtSend, userTextCountAtSend, warned: false, settled: false, visible: true })
-    }, AWAITING_AFTER_MS)
     try {
       const outcome = await actions.onSend(trimmed, effectiveMode, clientMessageId)
-      settled = true
-      window.clearTimeout(awaitingTimer)
       if (!stillCurrentDraft()) return
       ambiguousResend.current = null
-      const disposition = dispositionOf(outcome)
-      if (disposition) {
-        upsertAttempt({ id: clientMessageId, kind: disposition, text: trimmed, sentAt: Date.now(), lastAnsweredAtSend, userTextCountAtSend, warned: false, settled: false, visible: true })
-        // aborted_before_start provably never entered the transcript: give the draft back
-        // (unless the user already typed the next message into the cleared editor).
-        if (disposition === 'aborted_before_start' && editorUntouched()) setText(rawText)
-      } else {
-        setAttempts((cur) => cur.filter((a) => a.id !== clientMessageId))
-      }
+      // aborted_before_start provably never entered the transcript: give the draft
+      // back silently (unless the user already typed the next message). Every other
+      // disposition (scheduled/steered/followUp-queued/handled) and the plain worker
+      // ack are silent successes — no notice, no restore.
+      if (dispositionOf(outcome) === 'aborted_before_start' && editorUntouched()) setText(rawText)
       // Only clear the error on success — wiping it before the attempt makes the banner flash
       // and the layout jump every time the user re-presses Enter on a failing send.
       setError(null)
       setMode(running ? 'followUp' : 'prompt')
     } catch (e) {
-      settled = true
-      window.clearTimeout(awaitingTimer)
       if (!stillCurrentDraft()) return
       const mapped = sendErrorNotice(e)
-      setError(mapped.message)
-      // Definite pre-admission failure: restore the draft (into a still-empty editor, never
-      // clobbering newer typing). Ambiguous outcomes keep the editor cleared — the text may
-      // already be admitted; a manual resend of the same text reuses the clientMessageId so
-      // host dedupe replays instead of double-sending.
       ambiguousResend.current = mapped.ambiguous ? { text: trimmed, id: clientMessageId } : null
-      if (!mapped.ambiguous && editorUntouched()) setText(rawText)
-      setAttempts((cur) => cur.filter((a) => a.id !== clientMessageId))
+      // Definite failure only: one dismissible line + draft restored (into a
+      // still-empty editor, never clobbering newer typing). Ambiguous outcomes are
+      // silent and keep the editor cleared — the text may already be admitted; a
+      // manual resend of the same text reuses the clientMessageId so host dedupe
+      // replays instead of double-sending.
+      if (!mapped.ambiguous) {
+        setError(mapped.message)
+        if (editorUntouched()) setText(rawText)
+      }
     } finally {
       // Only the current draft releases the lock — a stale completion must not
       // unlock a newer draft's in-flight send on the same instance.
@@ -503,54 +469,7 @@ export function Composer({
     }
   }
 
-  // One sticky-header dismiss for the whole status band (UAT2 P2): scheduled
-  // attempts drop out entirely, every other visible attempt settles hidden, and
-  // the error line clears — same per-kind semantics as the old per-notice buttons.
-  const dismissStatus = () => {
-    setError(null)
-    setAttempts((cur) =>
-      cur.filter((a) => a.kind !== 'scheduled').map((a) => (a.visible ? { ...a, visible: false, settled: true } : a)),
-    )
-  }
-
-  // Per-attempt transitions (spec §D): scheduled settles when a NEW answered turn identity
-  // appears (settling its notice); followUp/awaiting escalate at 60s;
-  // steered/followUp delivery (consumption) marks settled so no warning fires afterwards.
-  useEffect(() => {
-    if (!attempts.length) return
-    let changed = false
-    const next = attempts.map((a) => {
-      if (a.settled) return a
-      if (a.kind === 'scheduled' && scheduledReplyArrived({ kind: a.kind, lastAnsweredNow: lastAnsweredAnchor, lastAnsweredAtSend: a.lastAnsweredAtSend })) {
-        // UAT2: nothing to clear — the editor emptied at send start; settle removes the notice.
-        changed = true
-        return null
-      }
-      const consumed = countTextOccurrences(userTexts, a.text) > a.userTextCountAtSend
-      if ((a.kind === 'steered' || a.kind === 'followUp-queued') && consumed) {
-        changed = true
-        return { ...a, settled: true }
-      }
-      return a
-    }).filter((a): a is Attempt => a != null)
-    if (changed) setAttempts(next)
-    const pendingWarn = next.filter((a) => !a.settled && !a.warned && (a.kind === 'followUp-queued' || a.kind === 'awaiting'))
-    if (!pendingWarn.length) return
-    const timers = pendingWarn.map((a) => {
-      const remaining = a.sentAt + FOLLOWUP_WARN_MS - Date.now()
-      return window.setTimeout(() => {
-        setAttempts((cur) => cur.map((x) => {
-          if (x.id !== a.id || x.settled || x.warned) return x
-          const nowConsumed = countTextOccurrences(userTextsRef.current, x.text) > x.userTextCountAtSend
-          const warn = x.kind === 'awaiting'
-            ? shouldWarnAwaitingUnverified({ kind: x.kind, sentAt: x.sentAt, warned: x.warned, now: Date.now() })
-            : shouldWarnFollowUpUnverified({ kind: x.kind, sentAt: x.sentAt, warned: x.warned, consumed: nowConsumed, now: Date.now() })
-          return warn ? { ...x, warned: true } : x
-        }))
-      }, Math.max(0, remaining))
-    })
-    return () => timers.forEach((t) => window.clearTimeout(t))
-  }, [attempts, lastAnsweredAnchor, userTexts])
+  const dismissError = () => setError(null)
 
   const onTextChange = useCallback((value: string): void => {
     setText(value)
@@ -827,8 +746,9 @@ export function Composer({
             {running ? (
               <button className="danger" onClick={() => { const id = draftIdentityRef.current; void actions.onAbort().then((result) => {
                 if (!isCurrentDraft(id)) return
-                if (result.tuiAbortAccepted) setError(TUI_STOP_SENT_NOTICE)
-                else if (result.wasRunning && !result.stopped) setError('Host chưa xác nhận đã dừng — lượt vẫn có thể đang chạy.')
+                // UAT3: an accepted stop is silent (no success notice); only an
+                // unconfirmed stop warns — the turn may legitimately still be running.
+                if (!result.tuiAbortAccepted && result.wasRunning && !result.stopped) setError('Host chưa xác nhận đã dừng — lượt vẫn có thể đang chạy.')
               }).catch((e) => { if (isCurrentDraft(id)) setError(sendErrorNotice(e).message) }) }}>Abort</button>
             ) : (
               <button className="primary send-btn" onClick={() => void send()} disabled={!text.trim()} aria-label="Gửi" title="Gửi"><ArrowUp size={17} aria-hidden="true" /></button>
@@ -836,28 +756,18 @@ export function Composer({
           </div>
         </div>
       </div>
-      {(error || attempts.some((a) => a.visible)) && (
+      {error && (
         <div className="composer-status">
-          {/* Sticky header (UAT2 P2): the dismiss control stays pinned at the top of
-              the capped, internally-scrolling status band — a long multi-line error
-              can never push/clip it out of view. */}
+          {/* Definite-error line only (UAT3): sticky header keeps the dismiss pinned
+              at the top of the capped, internally-scrolling band — a long multi-line
+              error can never push/clip it out of view. */}
           <div className="composer-status-head">
-            <button type="button" className="notice-dismiss" onClick={dismissStatus}>Đóng</button>
+            <button type="button" className="notice-dismiss" onClick={dismissError}>Đóng</button>
           </div>
           <div className="composer-status-body">
-            {attempts.filter((a) => a.visible).map((a) => (
-              <p key={a.id} className="notice" role="status">
-                {a.kind === 'awaiting'
-                  ? a.warned ? AWAITING_UNVERIFIED_NOTICE : AWAITING_NOTICE
-                  : a.warned ? FOLLOWUP_UNVERIFIED_NOTICE : DISPOSITION_NOTICE[a.kind as TuiDisposition]}
-                {a.kind !== 'handled' && a.kind !== 'aborted_before_start' && a.kind !== 'awaiting' && a.text && <> — “{a.text}”</>}
-              </p>
-            ))}
-            {error && (
-              <p className="notice error" role="alert">
-                {error}
-              </p>
-            )}
+            <p className="notice error" role="alert">
+              {error}
+            </p>
           </div>
         </div>
       )}

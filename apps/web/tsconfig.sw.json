@@ -9,5 +9,5 @@
       "@shared/*": ["packages/shared/*"]
     }
   },
-  "include": ["src/sw.ts", "../../packages/shared/remote/frames.ts"]
+  "include": ["src/sw.ts", "src/sw-strategy.ts", "../../packages/shared/remote/frames.ts"]
 }

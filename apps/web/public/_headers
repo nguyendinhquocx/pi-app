@@ -8,3 +8,17 @@
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   Permissions-Policy: camera=(self), microphone=(), geolocation=()
+
+# UAT3: the SW script and the shell document must never sit in a long-lived HTTP
+# cache — a cached old sw.js hides updates from the browser's own update check,
+# and a cached old index.html pins the previous hashed bundle.
+/sw.js
+  Cache-Control: no-cache
+/index.html
+  Cache-Control: no-cache
+# Mutable non-hashed precache entries: the SW serves them stale-while-revalidate,
+# and this header makes that revalidation (and any direct fetch) re-check origin.
+/manifest.webmanifest
+  Cache-Control: no-cache
+/icon.svg
+  Cache-Control: no-cache

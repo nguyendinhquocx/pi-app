@@ -178,10 +178,14 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // session. A late/mismatched load for the previous session (or a payload naming another
   // session) must never render under the new selection — the loading branch covers the gap.
   const rawTimeline = activeTimeline(useWorkbench.getState())
+  // UAT3 hardening: render ONLY a timeline stamped for the selected session. The
+  // old `sessionKey == null` pass-through let an unstamped/reset timeline from a
+  // previous view render under the new selection; snapshots always stamp
+  // (applyOpenResult), so an unstamped record means "not this session's data yet".
   const timeline =
     rawTimeline &&
-    (rawTimeline.sessionKey == null ||
-      normalizeSessionFileKey(rawTimeline.sessionKey) === normalizeSessionFileKey(sessionKey ?? ''))
+    normalizeSessionFileKey(rawTimeline.sessionKey ?? '') === normalizeSessionFileKey(sessionKey ?? '') &&
+    sessionKey
       ? rawTimeline
       : null
   // Optimistic user echo (owner UAT 2026-12-07): render the prompt immediately while
@@ -518,6 +522,22 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     }
   }, [active, sessionKey, slice?.state, slice?.sessions, openSession])
 
+  // Single local-draft entry shared by every create surface (rail pencil, topbar
+  // compose, slash /new — UAT3 audit): bump the draft generation (invalidating any
+  // in-flight draft send/create), drop the cached create, bind to the host/project
+  // and clear the selection. Zero host RPCs — session.create happens only on the
+  // first real send from inside the draft composer.
+  const enterLocalDraft = useCallback(
+    (projectId: string) => {
+      if (!active) return
+      bumpDraftGeneration()
+      draftCreateRef.current = null
+      if (projectId) useWorkbench.getState().selectProject(active.hostId, projectId)
+      useWorkbench.getState().selectSession(active.hostId, null)
+    },
+    [active, bumpDraftGeneration],
+  )
+
   const railActions: SessionRailActions = useMemo(
     () => ({
       onOpen: (sk) => {
@@ -546,20 +566,10 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       // Leaving the draft (opening any session) discards it silently; the reset effect
       // on sessionKey clears the draft pickers and the cached create promise.
       onCreate: async (projectId) => {
-        if (!active) return
-        // Entering/replacing a draft invalidates the previous draft's generation token
-        // and its cached create — a late ack for the old draft must not touch this one.
-        // (The sessionKey-change reset effect covers leaving via a session/host switch;
-        // '+' while already in a draft changes no sessionKey, so bump explicitly here —
-        // the reactive bump also re-keys/remounts the draft Composer, isolating its
-        // internal text/error/attempt state from the abandoned draft.)
-        bumpDraftGeneration()
-        draftCreateRef.current = null
-        if (projectId) useWorkbench.getState().selectProject(active.hostId, projectId)
-        useWorkbench.getState().selectSession(active.hostId, null)
+        enterLocalDraft(projectId)
       },
     }),
-    [active, openSession, refreshSessions, sessionKey, bumpDraftGeneration],
+    [active, openSession, refreshSessions, sessionKey, enterLocalDraft],
   )
 
   const timelineActions = useMemo(
@@ -989,6 +999,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 onSetModel={async (modelId) => setNewSessionModel(modelId)}
                 onSetThinking={async (level) => setDraftThinking(level)}
                 actions={composerActions}
+                onNewDraft={() => enterLocalDraft(slice?.selectedProjectId ?? slice?.projects?.[0]?.id ?? '')}
               />
             </div>
           )}
@@ -1042,8 +1053,6 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 key={`${activeHostId}:${sessionKey}`}
                 sessionKey={sessionKey}
                 running={timeline.state.running}
-                lastAnsweredAnchor={[...timeline.turns].reverse().find((t) => t.answer.trim())?.anchor ?? null}
-                userTexts={timeline.turns.slice(-50).map((t) => t.user.text)}
                 queue={timeline.state.queue ?? { steering: [], followUp: [] }}
                 commands={commands}
                 context={sessionMeta.context}
@@ -1086,6 +1095,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   setSessionMeta((m) => ({ ...m, thinking: level }))
                 }}
                 actions={composerActions}
+                onNewDraft={() => enterLocalDraft(slice?.selectedProjectId ?? slice?.projects?.[0]?.id ?? '')}
               />
             </>
           )}

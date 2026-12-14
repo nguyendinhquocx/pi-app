@@ -224,6 +224,7 @@ useWorkbench.setState({
       selectedSessionKey: sessionKey,
       timelines: {
         [sessionKey]: {
+          sessionKey,
           seq: 120,
           state: { running: FIXTURE_RUNNING, model: MODEL, thinking: 'medium', queue: { steering: FIXTURE_RUNNING ? ['Demo steer waiting for the next turn'] : [], followUp: [] }, todo: { title: 'Parser edge case', items: [{ id: '1', text: 'Add regression test', status: 'completed' }, { id: '2', text: 'Verify escaped paths', status: 'in_progress' }, { id: '3', text: 'Update docs', status: 'pending' }] } },
           pendingUi: DEMO_PENDING_UI, hasOlder: true,

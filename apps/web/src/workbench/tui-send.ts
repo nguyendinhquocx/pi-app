@@ -5,11 +5,13 @@ import { DisconnectedError, RpcRejectedError } from '../transport/host-connectio
  *
  * The gateway answers a capped `turn.send` with `{accepted, tuiOwned?, disposition?}` or a
  * coded RpcError. `unknown_state` and transport ambiguity are terminal for the attempt:
- * the draft stays, nothing auto-retries, and a manual resend must reuse the same
+ * the draft stays cleared, nothing auto-retries, and a manual resend must reuse the same
  * clientMessageId so host dedupe can replay the original ack instead of double-sending.
  *
- * Draft/notice state is client-memory only — restarting the tab loses it while the turn
- * may already be running in the TUI. Documented Phase-1 limitation (spec §D).
+ * UAT3: success/awaiting/disposition outcomes render NO notice UI at all — the Composer
+ * reacts only to (a) `aborted_before_start` acks (definite not-sent: draft restored
+ * silently) and (b) thrown definite errors (one dismissible line + draft restored).
+ * Ambiguous thrown outcomes restore nothing and show nothing.
  */
 
 export type TuiDisposition = 'scheduled' | 'steered' | 'followUp-queued' | 'handled' | 'aborted_before_start'
@@ -31,43 +33,10 @@ export function dispositionOf(result: unknown): TuiDisposition | null {
   return DISPOSITIONS.has(r.disposition) ? (r.disposition as TuiDisposition) : null
 }
 
-export const FOLLOWUP_WARN_MS = 60_000
-
-/**
- * followUp-queued escalates to the unverified warning after 60s without consumption.
- * Delivery proof is the queued text appearing as a NEW user turn (consumed), not merely
- * "some reply happened" — the running turn finishing must not mask a lost followUp.
- */
-export function shouldWarnFollowUpUnverified(input: {
-  kind: string
-  sentAt: number
-  warned: boolean
-  consumed: boolean
-  now: number
-}): boolean {
-  return input.kind === 'followUp-queued' && !input.warned && !input.consumed && input.now - input.sentAt >= FOLLOWUP_WARN_MS
-}
-
-/** Exact-text occurrences in a user-text list (trimmed compare, consumption proof). */
-export function countTextOccurrences(texts: readonly string[], text: string): number {
-  const wanted = text.trim()
-  if (!wanted) return 0
-  let n = 0
-  for (const t of texts) if (t.trim() === wanted) n += 1
-  return n
-}
-
-/**
- * `scheduled` settles when a NEW answered-turn identity appears after send time.
- * Identity (not an answer count) is immune to older-page prepends and resync snapshots
- * inflating the count without any new reply (spec §D clear condition).
- */
-export function scheduledReplyArrived(input: {
-  kind: string
-  lastAnsweredNow: string | null
-  lastAnsweredAtSend: string | null
-}): boolean {
-  return input.kind === 'scheduled' && input.lastAnsweredNow != null && input.lastAnsweredNow !== input.lastAnsweredAtSend
+/** `/new` typed into the composer is a LOCAL draft request (UAT3), never a turn:
+ * text sent to the host would make the host mint a session immediately. */
+export function isNewDraftCommand(text: string): boolean {
+  return text.trim() === '/new'
 }
 
 export interface SendErrorNotice {
@@ -151,35 +120,3 @@ export function sendErrorNotice(e: unknown): SendErrorNotice {
   return { message, ambiguous: false }
 }
 
-/** Notice copy per disposition (draft/timer column decisions live in the Composer). */
-export const DISPOSITION_NOTICE: Record<TuiDisposition, string> = {
-  scheduled: 'Đã gửi vào TUI, đang xử lý.',
-  steered: 'Đã chen vào lượt đang chạy trong TUI.',
-  'followUp-queued': 'Đã xếp hàng sau lượt hiện tại trong TUI.',
-  handled: 'Extension đã xử lý tin nhắn (không vào hội thoại).',
-  aborted_before_start: 'Đã dừng trước khi bắt đầu — tin chưa được gửi, nội dung vẫn ở ô soạn thảo.',
-}
-
-export const FOLLOWUP_UNVERIFIED_NOTICE =
-  'Chưa xác minh được — tin xếp hàng có thể chưa chạy, kiểm tra timeline trước khi gửi lại.'
-
-/** Transport still waiting for the ack (spec §D last row): 5s → waiting, 60s → unverified. */
-export const AWAITING_AFTER_MS = 5_000
-
-export const AWAITING_NOTICE = 'Chờ host/TUI xác nhận…'
-
-export const AWAITING_UNVERIFIED_NOTICE =
-  'Chưa xác minh được — tin có thể đã tới TUI, kiểm tra timeline trước khi gửi lại để tránh trùng lặp.'
-
-/** 60s without ack while a send is still in flight escalates the waiting notice (spec §D). */
-export function shouldWarnAwaitingUnverified(input: {
-  kind: string
-  sentAt: number
-  warned: boolean
-  now: number
-}): boolean {
-  return input.kind === 'awaiting' && !input.warned && input.now - input.sentAt >= FOLLOWUP_WARN_MS
-}
-
-export const TUI_STOP_SENT_NOTICE =
-  'Đã gửi yêu cầu dừng tới TUI — lượt có thể vẫn đang chạy cho tới khi TUI dừng.'
