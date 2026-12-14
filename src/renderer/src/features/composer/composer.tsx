@@ -190,20 +190,6 @@ export function Composer() {
     setStagedImages((prev) => prev.filter((item) => item.path !== path))
   }, [])
 
-  // Unknown-outcome acknowledgement (TUI notice): hand the send's staged images back,
-  // merged ahead of anything staged since — never replacing newer staged images.
-  const restoreStagedImages = useCallback(
-    (restored: StagedImage[]) => {
-      if (restored.length === 0) return
-      setStagedImages((prev) => {
-        const merged = [...restored, ...prev.filter((item) => !restored.some((img) => img.path === item.path))]
-        rememberTransientComposerImages(draftContextKey, merged)
-        return merged
-      })
-    },
-    [draftContextKey],
-  )
-
   useLayoutEffect(() => {
     const el = editorRef.current
     if (!el) return
@@ -467,7 +453,7 @@ export function Composer() {
       />
       <ComposerCompactionBanner />
       <ComposerRetryBanner />
-      <ComposerTuiNotice editorRef={editorRef} onRestoreStagedImages={restoreStagedImages} />
+      <ComposerTuiNotice />
       <ComposerPendingQueue />
       {sessionPreview && (
         <div className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200/90">

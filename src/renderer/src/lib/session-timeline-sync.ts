@@ -19,7 +19,9 @@ import {
   clearOptimisticTuiSend,
   findTuiPersistedPrompt,
   liveTuiOptimisticSendFor,
+  tuiOptimisticBindingForRequest,
 } from '@renderer/lib/tui-optimistic-send'
+import { trackingsFor, type TuiSendTracking } from '@renderer/stores/tui-send-notice-store'
 
 export type HistoryPage = {
   items: TimelineItem[]
@@ -155,31 +157,45 @@ export type ExternalSlimReloadResult = {
 }
 
 /**
- * Local slot turns own the timeline tail; only an exact live TUI optimistic request may bypass it.
+ * A local desktop slot turn owns the timeline tail and always wins over an external
+ * snapshot, even if this session also has an old/live TUI tracking. This gates APPLY
+ * only — never the fetch (see `slimReloadExternalUpdate`): observation must not be
+ * deadlocked by suppression, because TUI attribution/retire can only observe the
+ * persisted rows by fetching them (owner UAT 2026-12-14 deadlock).
  */
-function externalReloadSuppressed(store: {
-  historySessionFile: string | null
-  streamingAssistantId: string | null
-  optimisticPendingUserText: string | null
-  agentTurnBootstrapping: boolean
-  sessionRuntimeRunning: Record<string, boolean>
-  workerLiveSnapshot: { sessionFile: string | null; status: string }
-}): boolean {
-  const file = store.historySessionFile
-  if (!file) return true
-  // A local slot always wins, even if this session also has an old/live TUI notice.
+function localWorkerRunningFor(
+  store: { workerLiveSnapshot: { sessionFile: string | null; status: string } },
+  sessionFile: string,
+): boolean {
   const snap = store.workerLiveSnapshot
-  if (snap.sessionFile && snap.status === 'running' && sessionFilesEqual(snap.sessionFile, file)) return true
+  return snap.sessionFile != null && snap.status === 'running' && sessionFilesEqual(snap.sessionFile, sessionFile)
+}
 
-  const hasOptimisticLocalActivity =
-    store.streamingAssistantId != null || store.optimisticPendingUserText != null || store.agentTurnBootstrapping
-  // Only the exact optimistic assistant row tied to a live TUI request can be bypassed. A
-  // notice for another request/session must not make a local optimistic send reloadable.
-  return hasOptimisticLocalActivity && !liveTuiOptimisticSendFor(
-    file,
-    store.streamingAssistantId,
-    store.optimisticPendingUserText,
-  )
+/**
+ * Deadlock breaker for a live TUI tracking whose optimistic echo lost its binding
+ * (steer/followUp-branch sends mint no optimistic token, and id/text binding lookup
+ * can miss after hydrate remaps): attribute a persisted prompt from the FETCHED
+ * merged items via the same FIFO attribution the binding path uses. Returns the
+ * attributing tracking, or null when no live tracking claims a row in `items`.
+ */
+function attributedLiveTrackingPrompt(
+  sessionFile: string,
+  items: readonly TimelineItem[],
+): { tracking: TuiSendTracking; payloadText: string } | null {
+  for (const tracking of trackingsFor(sessionFile)) {
+    if (!tracking.live) continue
+    const match = findTuiPersistedPrompt(items, {
+      payloadText: tracking.snapshot.payloadText ?? tracking.snapshot.text,
+      lastEntryIdAtSend: tracking.lastEntryIdAtSend ?? null,
+      userPayloadCountAtSend: tracking.userTextCountAtSend,
+      tracking,
+      sessionFile,
+    })
+    if (match) {
+      return { tracking, payloadText: match.item.text?.trim() ?? '' }
+    }
+  }
+  return null
 }
 
 /**
@@ -197,9 +213,12 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
   if (!store.historySessionFile || !sessionFilesEqual(store.historySessionFile, sessionFile)) {
     return { applied: false, followed: false, reason: 'not-visible' }
   }
-  if (externalReloadSuppressed(store)) {
-    return { applied: false, followed: false, reason: 'local-turn-active' }
-  }
+  // Fetch FIRST, gate APPLY below (owner UAT 2026-12-14): suppression used to return
+  // before the fetch whenever optimistic markers were present and no TUI binding
+  // resolved, so the persisted user+assistant rows could never be observed, never
+  // attributed, and the tracking never retired — a circular deadlock. Observation
+  // (the read-only disk fetch) is now unconditional for the visible session;
+  // suppression only decides whether the merged snapshot may be applied.
   const navToken = getSessionNavigationToken()
   try {
     const { tail, cursor } = await syncAuthoritativeTail(sessionFile)
@@ -208,9 +227,12 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
     if (!isSessionNavigationCurrent(navToken) || !sessionFilesEqual(now.historySessionFile, sessionFile)) {
       return { applied: false, followed: false, reason: 'not-visible' }
     }
-    // The user may start a real desktop worker while the disk read is in flight. Recheck before
-    // applying so an external TUI snapshot cannot overwrite that worker's live timeline.
-    if (externalReloadSuppressed(now)) return { applied: false, followed: false, reason: 'local-turn-active' }
+    // Local-worker precedence at APPLY time (also covers a desktop worker started
+    // while the disk read was in flight): an external TUI snapshot must never
+    // overwrite that worker's live timeline.
+    if (localWorkerRunningFor(now, sessionFile)) {
+      return { applied: false, followed: false, reason: 'local-turn-active' }
+    }
     if (!tail.length) return { applied: false, followed: false }
 
     const scrollEl = getTimelineScrollEl()
@@ -224,6 +246,23 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
     // Only this request's matched persisted prompt may clear/replace the placeholder. A
     // reply row alone is never attributed to this request (it may belong to another turn).
     const promptMatch = tuiOptimisticSend ? findTuiPersistedPrompt(merged.items, tuiOptimisticSend) : null
+    // Apply gate for optimistic activity WITHOUT a resolvable binding: a genuine
+    // local turn (no live TUI tracking claims a fetched row) still wins and the
+    // snapshot is not applied. But a live TUI tracking that DOES attribute its
+    // persisted prompt in the fetched items must be allowed to apply — otherwise
+    // the observation above is discarded and the send deadlocks again. Attribution
+    // alone only authorizes MERGING the disk rows: replacing/removing the current
+    // optimistic echo additionally requires identity proof (an exact binding id
+    // match to the attributed request, computed below).
+    const hasOptimisticLocalActivity =
+      now.streamingAssistantId != null || now.optimisticPendingUserText != null || now.agentTurnBootstrapping
+    const attributed =
+      !tuiOptimisticSend && hasOptimisticLocalActivity
+        ? attributedLiveTrackingPrompt(sessionFile, merged.items)
+        : null
+    if (!tuiOptimisticSend && hasOptimisticLocalActivity && !attributed) {
+      return { applied: false, followed: false, reason: 'local-turn-active' }
+    }
     let timelineItems = merged.items
     if (tuiOptimisticSend) {
       const assistantIndex = now.timelineItems.findIndex((item) => item.id === tuiOptimisticSend.assistantId)
@@ -268,6 +307,43 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
         if (missing.length) timelineItems = [...timelineItems, ...missing]
       }
     }
+    // Identity proof for the attributed (binding-less) breaker: only opt rows
+    // carrying the EXACT binding ids minted for the attributed request may be
+    // removed. Text/prefix matching never proves ownership — a newer local turn
+    // can carry identical text — so unproven opt rows dropped by the splice are
+    // preserved (re-appended) instead of deleted.
+    let attributedAssistantId: string | null = null
+    let attributedOptUserId: string | null = null
+    const attributedProvenRowIds = new Set<string>()
+    if (!tuiOptimisticSend && attributed) {
+      const bindingInfo = tuiOptimisticBindingForRequest(sessionFile, attributed.tracking.requestId)
+      attributedAssistantId = bindingInfo?.assistantId?.startsWith('opt-asst-')
+        ? bindingInfo.assistantId
+        : null
+      attributedOptUserId = bindingInfo?.optUserId?.startsWith('opt-user-')
+        ? bindingInfo.optUserId
+        : null
+      if (
+        attributedOptUserId &&
+        now.timelineItems.some((item) => item.id === attributedOptUserId)
+      ) {
+        attributedProvenRowIds.add(attributedOptUserId)
+      }
+      if (
+        attributedAssistantId &&
+        now.timelineItems.some((item) => item.id === attributedAssistantId)
+      ) {
+        attributedProvenRowIds.add(attributedAssistantId)
+      }
+      timelineItems = merged.items.filter((item) => !attributedProvenRowIds.has(item.id))
+      const missingLocalOptRows = now.timelineItems.filter(
+        (item) =>
+          (item.id.startsWith('opt-user-') || item.id.startsWith('opt-asst-')) &&
+          !attributedProvenRowIds.has(item.id) &&
+          !timelineItems.some((existing) => existing.id === item.id),
+      )
+      if (missingLocalOptRows.length) timelineItems = [...timelineItems, ...missingLocalOptRows]
+    }
     // A structural change (TUI rewind/branch switch) has no shared anchor: the merged list IS the
     // whole loaded history now — carrying the old loadedCount would make items.length diverge.
     const structural = merged.prefixCount === 0
@@ -282,6 +358,45 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
         state.optimisticPendingUserText === tuiOptimisticSend.tracking.snapshot.text &&
         !foreignOptimisticStreaming
       clearedTuiPlaceholder = clearTuiPlaceholder
+      // Attributed (binding-less) replacement clears only markers PROVEN to belong
+      // to the attributed request: the exact binding assistant id, or — after a
+      // hydrate remap (null/non-opt streaming id) — a proven exact-id echo row
+      // plus pending text equal to the tracking snapshot. A foreign opt-asst
+      // streaming id (a different/local turn) keeps ALL of its markers, including
+      // bootstrapping, even when its pending text is identical. Bootstrapping
+      // clears whenever the attributed merge applied and no optimistic echo
+      // survives in the final timeline (covers bootstrapping-only markers), so a
+      // retired tracking cannot re-block later reloads.
+      const attributedOwnsSession =
+        attributed != null && sessionFilesEqual(state.historySessionFile, sessionFile)
+      const attributedForeignStreaming =
+        attributedOwnsSession &&
+        state.streamingAssistantId?.startsWith('opt-asst-') === true &&
+        state.streamingAssistantId !== attributedAssistantId
+      const attributedStreaming =
+        attributedOwnsSession &&
+        attributedAssistantId != null &&
+        state.streamingAssistantId === attributedAssistantId
+      const attributedRemappedBelongs =
+        attributedOwnsSession &&
+        attributedProvenRowIds.size > 0 &&
+        !attributedForeignStreaming &&
+        (state.streamingAssistantId == null || !state.streamingAssistantId.startsWith('opt-')) &&
+        state.optimisticPendingUserText != null &&
+        state.optimisticPendingUserText === attributed?.tracking.snapshot.text
+      const attributedPending =
+        attributedOwnsSession &&
+        !attributedForeignStreaming &&
+        (attributedStreaming || attributedRemappedBelongs) &&
+        state.optimisticPendingUserText === attributed?.tracking.snapshot.text
+      const attributedSurvivingOptEcho = timelineItems.some(
+        (item) => item.id.startsWith('opt-user-') || item.id.startsWith('opt-asst-'),
+      )
+      const clearAttributedBootstrapping =
+        attributedOwnsSession && !attributedForeignStreaming && !attributedSurvivingOptEcho
+      const clearAttributedEcho =
+        attributedOwnsSession &&
+        (attributedStreaming || attributedPending || clearAttributedBootstrapping)
       return {
         timelineItems,
         historyTotalCount: Math.max(now.historyTotalCount, cursor.totalCount),
@@ -298,11 +413,25 @@ export async function slimReloadExternalUpdate(sessionFile: string): Promise<Ext
             agentTurnBootstrapping: false,
             pendingTurnStage: null,
           }
-          : {}),
+          : clearAttributedEcho
+            ? {
+              ...(attributedStreaming ? { streamingAssistantId: null } : {}),
+              ...(attributedPending ? { optimisticPendingUserText: null } : {}),
+              ...(clearAttributedBootstrapping
+                ? { agentTurnBootstrapping: false, pendingTurnStage: null }
+                : {}),
+            }
+            : {}),
       }
     })
     if (clearedTuiPlaceholder && tuiOptimisticSend) {
       clearOptimisticTuiSend(tuiOptimisticSend, sessionFile)
+    }
+    if (attributed) {
+      // Retire any stale binding minted for this request under an id the lookup
+      // could not resolve, so it cannot exempt/suppress later reloads.
+      const staleBinding = tuiOptimisticBindingForRequest(sessionFile, attributed.tracking.requestId)
+      if (staleBinding) clearOptimisticTuiSend(staleBinding, sessionFile)
     }
     if (nearBottom) requestTimelineBottomAnchor('resume-stream')
     return { applied: true, followed: nearBottom }

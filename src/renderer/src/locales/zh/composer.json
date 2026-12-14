@@ -267,14 +267,5 @@
     }
   },
   "thinkingShort": "思考 {{level}}",
-  "thinkingPrefix": "思考",
-  "tuiNotice": {
-    "scheduled": "TUI 已受理此消息 — 请在时间线中查看回复",
-    "steered": "TUI 已受理此消息并插入正在运行的轮次 — 请查看时间线",
-    "followUp-queued": "TUI 已受理此消息为后续跟进 — 请查看时间线",
-    "handled": "已由扩展处理（不进入对话）",
-    "aborted_before_start": "开始前已停止 — 文本已保留，可重新发送",
-    "followUpUnverified": "时间线中尚未看到相关回复 — TUI 已受理此消息但结果尚未验证；重发前请先检查",
-    "dismiss": "关闭通知"
-  }
+  "thinkingPrefix": "思考"
 }

@@ -1,7 +1,5 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
-import { useTranslation } from 'react-i18next'
-import { normalizeSessionFileKey, sessionFilesEqual } from '@renderer/lib/session-file-key'
-import { removeOptimisticTurnForRequest } from '@renderer/lib/optimistic-send'
+import { useEffect, useRef, useState } from 'react'
+import { normalizeSessionFileKey } from '@renderer/lib/session-file-key'
 import {
   assistantCompletionAfterIndex,
   attributeTuiConsumptions,
@@ -11,15 +9,6 @@ import {
   TUI_STREAMING_STALE_MS,
   TUI_UNVERIFIED_WARN_MS,
 } from '@renderer/lib/tui-send-notice'
-import { clearOptimisticTuiSend, tuiOptimisticBindingForRequest } from '@renderer/lib/tui-optimistic-send'
-import { renderRichFromSegments, serializeRichInput, type Segment, type StagedImage } from './attachments'
-import {
-  composerDraftContextKey,
-  readTransientComposerDraft,
-  readTransientComposerImages,
-  rememberTransientComposerDraft,
-  rememberTransientComposerImages,
-} from './composer-transient-draft'
 import {
   claimedPersistedUsersFor,
   useTuiSendNoticeStore,
@@ -50,6 +39,8 @@ export function useViewTrackings(): TuiSendTracking[] {
  * it is never kept alive indefinitely by a retained tracking alone. The hub's `running`
  * heuristic is deliberately NOT consulted here: timeline activity in this view is the
  * authority available to the renderer; worker-local Stop still comes from session chrome.
+ * Session chrome runtime (`sessionRuntimeRunning` from the file watcher) independently
+ * drives Stop once external reloads observe the turn.
  */
 export function useHasLiveViewTracking(): boolean {
   const trackings = useViewTrackings()
@@ -77,34 +68,24 @@ export function useHasLiveViewTracking(): boolean {
 }
 
 /**
- * Latest visible TUI-send notice above the input (spec §D). Live tracking is independent
- * of notice visibility: dismissing the admission notice only hides it (no claim either
- * way) while tracking continues. The host ack proves admission only. A FIFO-attributed
- * prompt row plus a completed assistant reply after it HEURISTICALLY retires the waiting
- * notice — quietly, with no warning, no duplicate-resend guard, and never any
- * delivered/confirmed copy (a same-text foreign send could have produced that activity;
- * honestly ambiguous without a correlation id). Only when NO related activity appears
- * and the session is idle past the bounded 60s window (an actively streaming turn
- * defers, unless its progress goes stale) does the honest missing-activity warning fire;
- * dismissing that warning acknowledges the unknown outcome, ends the tracking, retains
- * any attributed row for timeline accounting, and arms the duplicate-resend guard.
- * Text only, no icon chrome.
+ * Headless TUI-send tracking lifecycle (owner UAT 2026-12-14: the notice banner above
+ * the composer — scheduled AND warning states — is unwanted chrome and was removed;
+ * this component renders NOTHING). Only the internal bookkeeping that correctness
+ * depends on remains: a FIFO-attributed prompt row plus a completed assistant reply
+ * after it HEURISTICALLY retires a live tracking (quietly, retaining the claimed row
+ * key for timeline accounting so concurrent/later identical sends cannot re-claim it),
+ * and a live send with no related activity past the bounded window is marked warned
+ * internally (which drops the tracking-driven Stop). There is no banner to dismiss,
+ * so the former dismiss-driven unknown-outcome path (draft restore + resend guard
+ * arming) no longer exists here; the unknown-resend guard is still armed by the
+ * `unknown_state` exception path in the send lane. Tracking/binding state itself is
+ * unchanged — slim external reload reconciliation reads it directly.
  */
-export interface ComposerTuiNoticeProps {
-  /** Composer editor element, used to repaint a restored unknown-outcome draft in place. */
-  editorRef?: RefObject<HTMLDivElement | null>
-  /** Merge restored staged images back into the composer's staged-image state. */
-  onRestoreStagedImages?: (images: StagedImage[]) => void
-}
-
-export function ComposerTuiNotice({ editorRef, onRestoreStagedImages }: ComposerTuiNoticeProps = {}) {
-  const { t } = useTranslation()
+export function ComposerTuiNotice() {
   const trackings = useViewTrackings()
   const settleTracking = useTuiSendNoticeStore((s) => s.settleTracking)
   const claimPersistedUser = useTuiSendNoticeStore((s) => s.claimPersistedUser)
-  const dismissNotice = useTuiSendNoticeStore((s) => s.dismissNotice)
   const markWarned = useTuiSendNoticeStore((s) => s.markWarned)
-  const setUnknownResend = useTuiSendNoticeStore((s) => s.setUnknownResend)
   const sessionFile = useUIStore((s) => s.historySessionFile)
   const timelineItems = useUIStore((s) => s.timelineItems)
   const streamingAssistantId = useUIStore((s) => s.streamingAssistantId)
@@ -189,120 +170,5 @@ export function ComposerTuiNotice({ editorRef, onRestoreStagedImages }: Composer
     }
   }, [trackings, timelineItems, sessionFile, streamingAssistantId, runState, now, settleTracking, claimPersistedUser, markWarned])
 
-  const visible = [...trackings].reverse().find((tr) => tr.noticeVisible)
-  if (!visible || !sessionFile) return null
-
-  const label = visible.warned
-    ? t('composer:tuiNotice.followUpUnverified')
-    : t(`composer:tuiNotice.${visible.kind}`)
-  const showText = visible.kind !== 'handled' && visible.kind !== 'aborted_before_start' && visible.snapshot.text.trim()
-
-  /**
-   * Restore an acknowledged-unknown send's draft into ITS session's composer — merged
-   * with whatever the user has typed since (never overwriting a newer draft), scoped
-   * to the viewed session only, and never auto-resent (the unknown-resend guard still
-   * gates the manual resend). The transient draft store is always updated so a later
-   * switch-back remounts the merged draft; when mounted inside the Composer the editor
-   * is repainted immediately and staged images are handed back to composer state.
-   */
-  const restoreUnknownDraft = (snapshot: TuiSendTracking['snapshot']) => {
-    const state = useUIStore.getState()
-    if (!sessionFile || !sessionFilesEqual(state.historySessionFile, sessionFile)) return
-    const draftKey = composerDraftContextKey(state)
-    const el = editorRef?.current ?? null
-    const currentSegments: Segment[] = el
-      ? serializeRichInput(el).segments
-      : readTransientComposerDraft(draftKey) ?? []
-    const snapshotSegments: Segment[] = snapshot.segments.length
-      ? snapshot.segments
-      : snapshot.text.trim()
-        ? [{ type: 'text', text: snapshot.text }]
-        : []
-    if (!snapshotSegments.length && !snapshot.stagedImages.length) return
-    const merged: Segment[] =
-      snapshotSegments.length && currentSegments.length
-        ? [...snapshotSegments, { type: 'text', text: '\n' }, ...currentSegments]
-        : snapshotSegments.length
-          ? snapshotSegments
-          : currentSegments
-    rememberTransientComposerDraft(draftKey, merged)
-    if (snapshot.stagedImages.length) {
-      const existing = readTransientComposerImages(draftKey) ?? []
-      rememberTransientComposerImages(draftKey, [
-        ...snapshot.stagedImages,
-        ...existing.filter((img) => !snapshot.stagedImages.some((s) => s.path === img.path)),
-      ])
-      onRestoreStagedImages?.(snapshot.stagedImages)
-    }
-    if (el) {
-      renderRichFromSegments(el, merged)
-      // Let the Composer's onInput sync its React text state from the repainted editor.
-      el.dispatchEvent(new Event('input', { bubbles: true }))
-    }
-  }
-
-  const onDismiss = () => {
-    if (visible.live && !visible.warned) {
-      // Early dismiss only hides the admission notice — it makes no claim about the
-      // outcome: no guard armed, tracking (and Stop) continue until heuristic activity
-      // retires it or the missing-activity warning resurfaces it.
-      dismissNotice(sessionFile, visible.requestId)
-      return
-    }
-    if (visible.live && visible.warned) {
-      // Acknowledging the missing-activity unknown — NOT a delivered confirmation and
-      // NOT a not-delivered conclusion: end the tracking (no zombie Stop), retain any
-      // FIFO-attributed row for timeline accounting only, and arm the unknown-resend
-      // guard so the next same-text send must explicitly confirm the duplicate risk.
-      // Never auto-retry.
-      const claim = attributeTuiConsumptions(
-        trackings,
-        timelineItems,
-        claimedPersistedUsersFor(sessionFile),
-      ).get(visible.requestId)
-      if (claim) claimPersistedUser(sessionFile, claim.itemKey)
-      // Remove this request's optimistic placeholder (exact ids) BEFORE settling: after
-      // settle the binding prunes itself, and leaving the turn behind would orphan the
-      // placeholder + markers — suppressing external reloads forever, pinning Stop, and
-      // losing the draft. Any persisted row stays; only the optimistic echo goes.
-      const binding = tuiOptimisticBindingForRequest(sessionFile, visible.requestId)
-      if (binding) {
-        removeOptimisticTurnForRequest(sessionFile, binding.assistantId, binding.optUserId, {
-          pendingText: visible.snapshot.text,
-        })
-        clearOptimisticTuiSend(binding, sessionFile)
-      }
-      restoreUnknownDraft(visible.snapshot)
-      setUnknownResend(sessionFile, { requestId: visible.requestId, snapshot: visible.snapshot, at: Date.now() })
-      settleTracking(sessionFile, visible.requestId)
-      return
-    }
-    // Terminal notices (handled/aborted) end tracking on dismiss.
-    settleTracking(sessionFile, visible.requestId)
-  }
-
-  return (
-    <div
-      className="mb-1.5 flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-2.5 py-1.5 text-[11px] leading-snug text-foreground/80"
-      role="status"
-      aria-live="polite"
-      data-composer-tui-notice=""
-    >
-      <span className="min-w-0 flex-1">
-        {label}
-        {showText && <span className="opacity-80"> — “{visible.snapshot.text.trim()}”</span>}
-        {trackings.filter((tr) => tr.live).length > 1 && (
-          <span className="opacity-60"> ({trackings.filter((tr) => tr.live).length})</span>
-        )}
-      </span>
-      <button
-        type="button"
-        className="shrink-0 opacity-70 hover:opacity-100"
-        aria-label={t('composer:tuiNotice.dismiss')}
-        onClick={onDismiss}
-      >
-        ×
-      </button>
-    </div>
-  )
+  return null
 }

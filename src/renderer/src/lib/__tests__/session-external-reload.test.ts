@@ -100,6 +100,36 @@ function bindLiveTuiOptimisticSend(text = 'prompt sent to TUI', opts: BindLiveOp
   })
 }
 
+/** Old live TUI tracking with NO optimistic binding (the breaker scenario). */
+function addOldLiveTuiTracking(prompt: string): void {
+  useTuiSendNoticeStore.getState().addTracking(FILE, {
+    requestId: 'tui-request-1',
+    kind: 'scheduled',
+    snapshot: { text: prompt, payloadText: prompt, segments: [], stagedImages: [] },
+    sentAt: 1,
+    lastAssistantIdAtSend: 'l40',
+    lastEntryIdAtSend: 'e40',
+    userTextCountAtSend: 0,
+    warned: false,
+    noticeVisible: true,
+    live: true,
+  })
+}
+
+/** New LOCAL optimistic turn (desktop send, no TUI binding) appended after the old tracking. */
+function addLocalOptimisticTurn(text: string): void {
+  useUIStore.setState({
+    timelineItems: [
+      ...useUIStore.getState().timelineItems,
+      { id: 'opt-user-local', type: 'user-message', text, timestamp: 100 },
+      { id: 'opt-asst-local', type: 'assistant-message', text: '', thinkingText: '', timestamp: 101 },
+    ],
+    streamingAssistantId: 'opt-asst-local',
+    optimisticPendingUserText: text,
+    agentTurnBootstrapping: true,
+  })
+}
+
 function visibleSession(): void {
   useUIStore.setState({
     historySessionFile: FILE,
@@ -154,11 +184,16 @@ describe('slimReloadExternalUpdate', () => {
     expect(invokeMock).not.toHaveBeenCalled()
   })
 
-  it('does not reload while the slot worker snapshot says this session is streaming', async () => {
+  it('fetches for observation but does not apply while the slot worker snapshot says this session is streaming', async () => {
+    // UAT2 contract: suppression gates APPLY, not the fetch — the disk read is
+    // observation only and must never be deadlocked; local-worker precedence
+    // means the fetched snapshot is discarded, timeline untouched.
+    const before = useUIStore.getState().timelineItems
     useUIStore.setState({ workerLiveSnapshot: { sessionId: 's1', sessionFile: FILE, status: 'running' } })
     const res = await slimReloadExternalUpdate(FILE)
     expect(res).toEqual({ applied: false, followed: false, reason: 'local-turn-active' })
-    expect(invokeMock).not.toHaveBeenCalled()
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(useUIStore.getState().timelineItems).toBe(before)
   })
 
   it('does reload while the external-running label is set (do not suppress the watcher that set it)', async () => {
@@ -168,11 +203,14 @@ describe('slimReloadExternalUpdate', () => {
     expect(invokeMock).toHaveBeenCalledTimes(1)
   })
 
-  it('does not reload during a local turn (optimistic send / streaming)', async () => {
+  it('does not apply during a genuine local turn (optimistic send with no live TUI tracking)', async () => {
+    const before = useUIStore.getState().timelineItems
     useUIStore.setState({ optimisticPendingUserText: 'typing…' })
     const res = await slimReloadExternalUpdate(FILE)
-    expect(res.reason).toBe('local-turn-active')
-    expect(invokeMock).not.toHaveBeenCalled()
+    expect(res).toEqual({ applied: false, followed: false, reason: 'local-turn-active' })
+    // Observation fetch still ran (UAT2); apply stayed gated for the local turn.
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(useUIStore.getState().timelineItems).toBe(before)
   })
 
   it('preserves the optimistic TUI turn while disk is stale, then replaces it once persisted', async () => {
@@ -203,6 +241,234 @@ describe('slimReloadExternalUpdate', () => {
     expect(items.some((item) => item.id === 'opt-user-tui' || item.id === 'opt-asst-tui')).toBe(false)
     expect(useUIStore.getState().optimisticPendingUserText).toBeNull()
     expect(useUIStore.getState().streamingAssistantId).toBeNull()
+  })
+
+  it('UAT2 deadlock: live tracking without a resolvable binding still fetches and merges persisted rows; unproven echo preserved', async () => {
+    // Owner UAT (2026-12-14): desktop sent to a TUI-owned session, the TUI persisted
+    // user+assistant rows, but the desktop timeline never showed either and the
+    // tracking escalated to the unverified warning. Real sequence: send acked
+    // `scheduled` (live tracking + optimistic echo), disk appends user+assistant,
+    // watcher slim-reload tick must fetch (observation not deadlocked by the
+    // optimistic markers), merge the persisted rows, drop the optimistic echo
+    // and clear its markers. This variant has NO optimistic binding for the
+    // tracking (e.g. steer-branch sends append no optimistic token, and any
+    // binding id/text lookup can miss after remaps), so the pre-fix
+    // suppression gate returned local-turn-active BEFORE fetching and the
+    // rows could never be observed.
+    // Contract update (HIGH fix): this echo carries NO binding identity, so it
+    // cannot be proven to belong to the tracking — the breaker merges the disk
+    // rows (the deadlock fix) but preserves the unproven echo and its markers
+    // instead of deleting by text/prefix. Echo removal requires an exact
+    // binding id match (see the proven-id test below / binding-present tests).
+    const prompt = 'ổn'
+    useTuiSendNoticeStore.getState().addTracking(FILE, {
+      requestId: 'tui-request-1',
+      kind: 'scheduled',
+      snapshot: { text: prompt, payloadText: prompt, segments: [], stagedImages: [] },
+      sentAt: 1,
+      lastAssistantIdAtSend: 'l40',
+      lastEntryIdAtSend: 'e40',
+      userTextCountAtSend: 0,
+      warned: false,
+      noticeVisible: true,
+      live: true,
+    })
+    useUIStore.setState({
+      timelineItems: [
+        ...useUIStore.getState().timelineItems,
+        { id: 'opt-user-tui', type: 'user-message', text: prompt, timestamp: 100 },
+        { id: 'opt-asst-tui', type: 'assistant-message', text: '', thinkingText: '', timestamp: 101 },
+      ],
+      streamingAssistantId: 'opt-asst-tui',
+      optimisticPendingUserText: prompt,
+      agentTurnBootstrapping: true,
+    })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    // Disk rows merged exactly once (deadlock fixed: rows are visible again).
+    expect(items.filter((item) => item.id === 'disk-user')).toHaveLength(1)
+    expect(items.filter((item) => item.text === 'answer from TUI')).toHaveLength(1)
+    // No binding identity for the echo: preserved at the tail with its markers,
+    // never deleted by text/prefix matching or splice.
+    expect(items.slice(-2).map((item) => item.id)).toEqual(['opt-user-tui', 'opt-asst-tui'])
+    expect(items.filter((item) => item.type === 'user-message' && item.text === prompt)).toHaveLength(2)
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(prompt)
+    expect(useUIStore.getState().streamingAssistantId).toBe('opt-asst-tui')
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(true)
+  })
+
+  it('UAT2 HIGH: proven attributed echo rows (exact binding ids) removed while foreign local turn preserved', async () => {
+    // Both turns coexist: the old TUI echo pair (with an exact binding) and a
+    // newer local pair owning the streaming/pending markers. The breaker may
+    // remove ONLY the proven exact-id TUI rows; the local pair and markers
+    // survive, and the persisted TUI rows merge exactly once.
+    const tuiPrompt = 'prompt sent from TUI'
+    const localPrompt = 'local prompt typed in desktop'
+    addOldLiveTuiTracking(tuiPrompt)
+    bindOptimisticSendToTui(FILE, 'tui-request-1', 'opt-asst-tui', {
+      payloadText: tuiPrompt,
+      lastAssistantEntryIdAtSend: null,
+      lastEntryIdAtSend: 'e40',
+      userPayloadCountAtSend: 0,
+      optUserId: 'opt-user-tui',
+    })
+    useUIStore.setState({
+      timelineItems: [
+        ...useUIStore.getState().timelineItems,
+        { id: 'opt-user-tui', type: 'user-message', text: tuiPrompt, timestamp: 90 },
+        { id: 'opt-asst-tui', type: 'assistant-message', text: '', thinkingText: '', timestamp: 91 },
+      ],
+    })
+    addLocalOptimisticTurn(localPrompt)
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', tuiPrompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.some((item) => item.id === 'opt-user-tui' || item.id === 'opt-asst-tui')).toBe(false)
+    expect(items.slice(-2).map((item) => item.id)).toEqual(['opt-user-local', 'opt-asst-local'])
+    expect(items.filter((item) => item.id === 'disk-user')).toHaveLength(1)
+    expect(items.filter((item) => item.type === 'user-message' && item.text === tuiPrompt)).toHaveLength(1)
+    expect(items.filter((item) => item.text === 'answer from TUI')).toHaveLength(1)
+    expect(useUIStore.getState().streamingAssistantId).toBe('opt-asst-local')
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(localPrompt)
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(true)
+  })
+
+  it('UAT2 HIGH: old live TUI tracking + new local turn (different text) — local echo survives, TUI rows merge once', async () => {
+    // Race window: the desktop worker snapshot is still idle (has not flipped to
+    // `running` yet), so local-worker precedence cannot protect the local turn.
+    // The old TUI tracking attributes its persisted prompt in the fetched tail,
+    // but the CURRENT optimistic echo is a different (local) turn: the breaker
+    // must not splice it away, delete it, or clear its markers, while still
+    // merging the TUI persisted rows exactly once.
+    const tuiPrompt = 'prompt sent from TUI'
+    const localPrompt = 'local prompt typed in desktop'
+    addOldLiveTuiTracking(tuiPrompt)
+    addLocalOptimisticTurn(localPrompt)
+    expect(useUIStore.getState().workerLiveSnapshot.status).toBe('idle')
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', tuiPrompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    // Local optimistic tail survives intact at the end.
+    expect(items.slice(-2).map((item) => item.id)).toEqual(['opt-user-local', 'opt-asst-local'])
+    expect(items.filter((item) => item.type === 'user-message' && item.text === localPrompt)).toHaveLength(1)
+    // TUI persisted rows merged exactly once.
+    expect(items.filter((item) => item.id === 'disk-user')).toHaveLength(1)
+    expect(items.filter((item) => item.type === 'user-message' && item.text === tuiPrompt)).toHaveLength(1)
+    expect(items.filter((item) => item.text === 'answer from TUI')).toHaveLength(1)
+    // Local markers untouched.
+    expect(useUIStore.getState().streamingAssistantId).toBe('opt-asst-local')
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(localPrompt)
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(true)
+  })
+
+  it('UAT2 HIGH: old live TUI tracking + new local turn (identical text) — local echo survives, TUI rows merge once', async () => {
+    // Same race, but the local prompt text is IDENTICAL to the TUI prompt. Text
+    // equality alone must never identify (or delete) the local opt-user: only an
+    // exact binding id match to the attributed request proves ownership, and a
+    // local turn has no such binding.
+    const prompt = 'same text both sides'
+    addOldLiveTuiTracking(prompt)
+    addLocalOptimisticTurn(prompt)
+    expect(useUIStore.getState().workerLiveSnapshot.status).toBe('idle')
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.slice(-2).map((item) => item.id)).toEqual(['opt-user-local', 'opt-asst-local'])
+    // Persisted TUI row exactly once, local echo still present (same text).
+    expect(items.filter((item) => item.id === 'disk-user')).toHaveLength(1)
+    expect(items.filter((item) => item.type === 'user-message' && item.text === prompt)).toHaveLength(2)
+    expect(items.filter((item) => item.text === 'answer from TUI')).toHaveLength(1)
+    expect(useUIStore.getState().streamingAssistantId).toBe('opt-asst-local')
+    expect(useUIStore.getState().optimisticPendingUserText).toBe(prompt)
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(true)
+  })
+
+  it('UAT2 MEDIUM: agentTurnBootstrapping-only marker clears on attributed merge so later reloads are not re-blocked', async () => {
+    // Bootstrapping is the ONLY optimistic marker (no opt rows, no streaming id,
+    // no pending text). The attributed merge applies and the tracking then
+    // retires (ComposerTuiNotice settles it once the completion is visible);
+    // if bootstrapping stays true, the NEXT reload sees optimistic activity
+    // with no attributable tracking and is suppressed forever.
+    const prompt = 'prompt sent from TUI'
+    addOldLiveTuiTracking(prompt)
+    useUIStore.setState({ agentTurnBootstrapping: true })
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+      ],
+      sourceCount: 22,
+      totalCount: 47,
+    })
+
+    const first = await slimReloadExternalUpdate(FILE)
+    expect(first.applied).toBe(true)
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(false)
+    expect(useUIStore.getState().timelineItems.filter((item) => item.id === 'disk-user')).toHaveLength(1)
+
+    // Tracking retires on the now-visible completion (notice-effect settle).
+    useTuiSendNoticeStore.getState().settleTracking(FILE, 'tui-request-1')
+    invokeMock.mockResolvedValueOnce({
+      items: [
+        ...diskTail(),
+        { ...row('disk-user', 'user-message', 'e46', prompt), timestamp: 5 },
+        { ...row('disk-answer', 'assistant-message', 'e47', 'answer from TUI'), timestamp: 6 },
+        { ...row('disk-next-user', 'user-message', 'e48', 'next prompt'), timestamp: 7 },
+        { ...row('disk-next-answer', 'assistant-message', 'e49', 'next answer'), timestamp: 8 },
+      ],
+      sourceCount: 24,
+      totalCount: 49,
+    })
+
+    const second = await slimReloadExternalUpdate(FILE)
+    expect(second.applied).toBe(true)
+    const items = useUIStore.getState().timelineItems
+    expect(items.some((item) => item.id === 'disk-next-user')).toBe(true)
+    expect(items.filter((item) => item.text === 'next answer')).toHaveLength(1)
+    expect(useUIStore.getState().agentTurnBootstrapping).toBe(false)
   })
 
   it('does not attribute a reply to this request when its prompt row is not in the disk tail', async () => {
@@ -452,7 +718,8 @@ describe('slimReloadExternalUpdate', () => {
 
     const result = await slimReloadExternalUpdate(FILE)
     expect(result).toEqual({ applied: false, followed: false, reason: 'local-turn-active' })
-    expect(invokeMock).not.toHaveBeenCalled()
+    // UAT2 fetch-first: the read happened, precedence discarded the snapshot.
+    expect(invokeMock).toHaveBeenCalledTimes(1)
     // Local worker state is untouched: same timeline reference, placeholder markers kept.
     expect(useUIStore.getState().timelineItems).toBe(before)
     expect(useUIStore.getState().timelineItems.some((item) => item.id === 'opt-user-tui')).toBe(true)

@@ -605,11 +605,14 @@ describe('useComposerSend submission arbitration', () => {
       })
       expect(mocks.invoke).toHaveBeenCalledWith('prompt.send', expect.anything())
 
-      // The watcher event can race ahead of IPC acknowledgement. Its first reload is correctly
-      // suppressed because the local-looking optimistic turn has not yet been identified as TUI-owned.
+      // The watcher event can race ahead of IPC acknowledgement. Its first reload
+      // fetches for observation (UAT2 fetch-first) but does not APPLY, because the
+      // local-looking optimistic turn has not yet been identified as TUI-owned
+      // (no tracking/binding exists to attribute the disk rows to).
       const earlyReload = await slimReloadExternalUpdate('C:/sessions/current.jsonl')
       expect(earlyReload.reason).toBe('local-turn-active')
-      expect(mocks.invoke).not.toHaveBeenCalledWith('session.getMessages', expect.anything())
+      expect(mocks.invoke).toHaveBeenCalledWith('session.getMessages', expect.anything())
+      expect(useUIStore.getState().timelineItems.some((item) => item.id === 'opt-asst-race')).toBe(true)
 
       await act(async () => {
         ack.resolve({ tuiOwned: true, disposition: 'scheduled' })
@@ -620,7 +623,9 @@ describe('useComposerSend submission arbitration', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
 
       const timeline = useUIStore.getState().timelineItems
-      expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.getMessages')).toHaveLength(1)
+      // Two observation fetches: the pre-ack watcher tick (not applied) and the
+      // post-bind retry tick (applied).
+      expect(mocks.invoke.mock.calls.filter(([method]) => method === 'session.getMessages')).toHaveLength(2)
       expect(timeline.filter((item) => item.type === 'user-message').map((item) => item.text)).toEqual([
         'before',
         'into the tui',

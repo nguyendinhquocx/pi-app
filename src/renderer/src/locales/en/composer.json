@@ -267,14 +267,5 @@
     }
   },
   "thinkingShort": "Thinking {{level}}",
-  "thinkingPrefix": "Thinking",
-  "tuiNotice": {
-    "scheduled": "TUI admitted this message — watch the timeline for the reply",
-    "steered": "TUI admitted this message into the running turn — watch the timeline",
-    "followUp-queued": "TUI admitted this message as a follow-up — watch the timeline",
-    "handled": "Handled by an extension (not part of the conversation)",
-    "aborted_before_start": "Stopped before starting — text kept for resending",
-    "followUpUnverified": "No related reply seen in the timeline yet — the TUI admitted this message but the outcome is unverified; check before resending",
-    "dismiss": "Dismiss notice"
-  }
+  "thinkingPrefix": "Thinking"
 }
