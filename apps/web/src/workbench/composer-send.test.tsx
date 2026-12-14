@@ -216,7 +216,8 @@ describe('UAT2 composer clear/restore/dismiss', () => {
   it('long status: height capped with internal scroll, dismiss lives in the sticky header row', async () => {
     // jsdom cannot measure geometry (parent browser bbox still owed): this pins the
     // structural/CSS contract — capped scrollable status, sticky header carrying the
-    // single Đóng control, absolute-below-shell geometry and the 56px reserve kept.
+    // single Đóng control, absolute-below-shell geometry, and (UAT4) NO permanent
+    // reserve: the 56px band exists only while the status is present (:has rule).
     const longError = Array.from({ length: 20 }, (_, i) => `dòng lỗi ${i + 1} với nội dung rất dài bị cắt ở cuối`).join('\n')
     const actions = {
       ...baseActions,
@@ -249,8 +250,17 @@ describe('UAT2 composer clear/restore/dismiss', () => {
     expect(css).toMatch(/\.composer-status\s*\{[^}]*max-height:\s*min\(40vh,\s*160px\)/)
     expect(css).toMatch(/\.composer-status\s*\{[^}]*overflow-y:\s*auto/)
     expect(css).toMatch(/\.composer-status-head\s*\{[^}]*position:\s*sticky[^}]*top:\s*0/)
-    // Fixed reserve below the shell is unchanged (shell geometry must not move).
+    // UAT4: no permanent 56px reserve — the base composer padding ends at the safe-area
+    // flush bottom on desktop and mobile; only the :has(.composer-status) state adds the
+    // band, so the shell floats ONLY while a definite-error line is showing.
+    const baseComposer = css.match(/^\.composer \{[^}]*\}/m)?.[0] ?? ''
+    expect(baseComposer).toContain('max(12px, env(safe-area-inset-bottom))')
+    expect(baseComposer).not.toContain('+ 56px')
+    expect(css).toContain('.composer:has(.composer-status)')
     expect(css).toContain('calc(max(12px, env(safe-area-inset-bottom)) + 56px)')
+    expect(css).toContain('calc(max(10px, env(safe-area-inset-bottom)) + 56px)')
+    const mobileComposer = css.match(/@media \(max-width: 768px\) \{[^}]*\.composer \{[^}]*\}/s)?.[0] ?? ''
+    expect(mobileComposer).not.toContain('+ 56px')
 
     fireEvent.click(dismiss)
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())

@@ -243,7 +243,10 @@ describe('HostConnection (spec T3)', () => {
     expect(opens).toEqual([{ sessionKey: 'proj/s1.jsonl', cursor: { epoch: 'e_1', seq: 8 } }])
   })
 
-  it('late session.open cannot overwrite a newer snapshot or roll back the reconnect cursor', async () => {
+  it('concurrent session.open calls share one in-flight RPC, apply once, and keep the reconnect cursor', async () => {
+    // UAT4 review: reconnect recovery and afterOnline resume can race the same session.
+    // Concurrent callers must not duplicate the RPC — both await the one in-flight open
+    // and its result applies exactly once.
     let resolveOld: (value: Record<string, unknown>) => void = () => {}
     const paramsSeen: unknown[] = []
     const applied: number[] = []
@@ -252,32 +255,34 @@ describe('HostConnection (spec T3)', () => {
         'session.open': (params) => {
           paramsSeen.push(params)
           if (paramsSeen.length === 1) return new Promise<Record<string, unknown>>((resolve) => { resolveOld = resolve })
-          if (paramsSeen.length === 2) return sessionOpenResult({ seq: 9 })
           return sessionOpenResult({ kind: 'replay', seq: 10, patches: [] })
         },
       },
       { onSessionOpen: (_key, result) => applied.push(result.seq) },
     )
 
-    const staleOpen = conn.openSession('proj/s1.jsonl')
+    const firstOpen = conn.openSession('proj/s1.jsonl')
     await vi.advanceTimersByTimeAsync(0)
-    const latestOpen = await conn.openSession('proj/s1.jsonl')
+    const secondOpen = conn.openSession('proj/s1.jsonl')
     await vi.advanceTimersByTimeAsync(0)
-    expect(latestOpen.seq).toBe(9)
+    expect(paramsSeen).toHaveLength(1)
+
+    resolveOld(sessionOpenResult({ seq: 8 }))
+    const [first, second] = await Promise.all([firstOpen, secondOpen])
+    expect(first.seq).toBe(8)
+    expect(second.seq).toBe(8)
+    expect(applied).toEqual([8])
 
     sim.push('turn.patch', { sessionKey: 'proj/s1.jsonl', patches: [{ op: 'session.state', seq: 10, state: { running: true } }] })
     await vi.advanceTimersByTimeAsync(0)
-    resolveOld(sessionOpenResult({ seq: 8 }))
-    await staleOpen
-    expect(applied).toEqual([9])
 
     sim.close(1006)
     await vi.advanceTimersByTimeAsync(0)
     await vi.advanceTimersByTimeAsync(500)
     sim.socket.open()
     await vi.advanceTimersByTimeAsync(0)
-    expect(paramsSeen[2]).toEqual({ sessionKey: 'proj/s1.jsonl', cursor: { epoch: 'e_1', seq: 10 } })
-    expect(applied).toEqual([9, 10])
+    expect(paramsSeen[1]).toEqual({ sessionKey: 'proj/s1.jsonl', cursor: { epoch: 'e_1', seq: 10 } })
+    expect(applied).toEqual([8, 10])
   })
 
   it('epoch_changed forces the snapshot resync path (cursor/epoch contract)', async () => {

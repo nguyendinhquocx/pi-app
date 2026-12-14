@@ -478,6 +478,40 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     void refreshSessions(active.conn).catch(() => undefined)
   }, [active, activeConnState, refreshSessions])
 
+  // Reconnect recovery (UAT4): a switch whose session.open died with the socket (or raced a
+  // drop) leaves the selection with no timeline — the view would sit on "Đang tải phiên…"
+  // forever, since afterOnline only reopens sessions the connection still watches and the
+  // failed open never landed in the watch set. On each transition INTO online, re-open the
+  // selected session when its stamped timeline is missing. Bounded: one attempt per
+  // online transition per host+generation; a still-missing timeline retries only after the
+  // next drop/reconnect of THAT host. The previous-state guard is keyed BY HOST (UAT4
+  // review): a single shared prev state let A(online)→B(already online) swallow B's
+  // recovery. It is also keyed by CONNECTION GENERATION: an entry is only written while
+  // its host is active, so a host that dropped and reconnected while INACTIVE still
+  // carries a frozen 'online' entry from its last active period — same conn object, older
+  // generation. That stale entry must not read as continuous online, or switching back
+  // would swallow its recovery forever; generation mismatch makes it a fresh transition.
+  // Concurrent opens are deduped inside HostConnection.openSessionTracked, so recovery
+  // racing afterOnline costs one RPC.
+  const prevConnStateByHostRef = useRef(new Map<string, { conn: HostConnection; generation: number; state: string }>())
+  useEffect(() => {
+    if (!active) return
+    const hostId = active.hostId
+    // A replaced connection object (re-pair / rebuilt latch) is a NEW connection: its
+    // first observed state is a transition even if the same hostId was online before.
+    // Same object but a newer onlineGeneration means the socket dropped and reconnected
+    // (possibly while this host was inactive, unobserved) — also a fresh transition.
+    // Only conn AND generation matching reads as the previously observed state.
+    const generation = active.conn.onlineGeneration
+    const prevEntry = prevConnStateByHostRef.current.get(hostId)
+    const prev = prevEntry && prevEntry.conn === active.conn && prevEntry.generation === generation ? prevEntry.state : null
+    prevConnStateByHostRef.current.set(hostId, { conn: active.conn, generation, state: activeConnState ?? 'idle' })
+    if (prev === 'online' || activeConnState !== 'online' || !sessionKey) return
+    const stamped = useWorkbench.getState().slices[hostId]?.timelines[sessionKey]
+    const hasTimeline = !!stamped && normalizeSessionFileKey(stamped.sessionKey ?? '') === normalizeSessionFileKey(sessionKey)
+    if (!hasTimeline) void openSession(active.conn, hostId, sessionKey)
+  }, [active, activeConnState, sessionKey, openSession])
+
   useEffect(() => {
     for (const item of connections) {
       if (!item.conn.online || hostStatuses[item.hostId] || hostStatusLoading.current.has(item.hostId)) continue
@@ -1024,7 +1058,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   },
                 }}
               />
-              <Timeline key={`${activeHostId}:${sessionKey}`} timeline={timeline} sessionKey={sessionKey} actions={timelineActions} pendingEcho={echoMatchesCurrent ? pendingEcho : null} onLoadOlder={async (sk, before) => {
+              <Timeline key={`timeline:${activeHostId}:${sessionKey}`} timeline={timeline} sessionKey={sessionKey} actions={timelineActions} pendingEcho={echoMatchesCurrent ? pendingEcho : null} onLoadOlder={async (sk, before) => {
                 if (!active) return
                 const initialTimeline = useWorkbench.getState().slices[active.hostId]?.timelines[sk]
                 const first = initialTimeline?.turns[0]?.anchor
@@ -1050,7 +1084,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 )
               }} />
               <Composer
-                key={`${activeHostId}:${sessionKey}`}
+                key={`composer:${activeHostId}:${sessionKey}`}
                 sessionKey={sessionKey}
                 running={timeline.state.running}
                 queue={timeline.state.queue ?? { steering: [], followUp: [] }}

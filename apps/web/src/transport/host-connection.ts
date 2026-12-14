@@ -123,6 +123,15 @@ export class HostConnection {
   private watched = new Map<string, WatchedSession>()
   private openRequestSequence = 0
   private readonly openRequests = new Map<string, number>()
+  /** One in-flight session.open per sessionKey (UAT4 dedupe): concurrent callers — reconnect
+   *  recovery vs afterOnline resume vs a rail re-click — await the SAME RPC and its result is
+   *  applied once. The first caller's cursor wins; joiners pass no second request. */
+  private readonly inFlightOpens = new Map<string, Promise<{ result: MethodResult<'session.open'>; current: boolean }>>()
+  /** Successful-handshake counter + the generation each session was last opened in: afterOnline
+   *  skips sessions already opened (or opened by recovery while host.hello was in flight) on
+   *  THIS connection, so a reconnect never issues a duplicate session.open for one session. */
+  private connectionGeneration = 0
+  private readonly lastOpenGeneration = new Map<string, number>()
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private handshakeTimeout: ReturnType<typeof setTimeout> | null = null
@@ -149,6 +158,13 @@ export class HostConnection {
 
   get online(): boolean {
     return this.state === 'online' && this.channel !== null
+  }
+
+  /** Successful-handshake counter: increments on every handshake, so callers can tell a
+   *  reconnect on the SAME connection object (new socket, same HostConnection) apart from
+   *  continuous online on one generation. */
+  get onlineGeneration(): number {
+    return this.connectionGeneration
   }
 
   get errorDetail(): string | null {
@@ -194,6 +210,8 @@ export class HostConnection {
     this.stop()
     this.watched.clear()
     this.openRequests.clear()
+    this.inFlightOpens.clear()
+    this.lastOpenGeneration.clear()
     this.eventSubscribers.clear()
     this.stateSubscribers.clear()
   }
@@ -241,37 +259,56 @@ export class HostConnection {
     return (await this.openSessionTracked(sessionKey, cursor)).result
   }
 
-  /** The UI uses the freshness bit to avoid applying a late snapshot after a newer open. */
-  async openSessionTracked(sessionKey: string, cursor?: { epoch: string; seq: number }): Promise<{ result: MethodResult<'session.open'>; current: boolean }> {
+  /** The UI uses the freshness bit to avoid applying a late snapshot after a newer open.
+   *  Concurrent calls for the same sessionKey share ONE in-flight RPC (UAT4): joiners await
+   *  the same promise, the first caller's cursor wins, and the apply-once side effects
+   *  (watch set, onSessionOpen/onResync) run a single time. Sequential calls after the
+   *  shared RPC settles issue a fresh RPC as before. */
+  openSessionTracked(sessionKey: string, cursor?: { epoch: string; seq: number }): Promise<{ result: MethodResult<'session.open'>; current: boolean }> {
+    const inFlight = this.inFlightOpens.get(sessionKey)
+    if (inFlight) return inFlight
     const requestId = ++this.openRequestSequence
     this.openRequests.set(sessionKey, requestId)
-    try {
-      const result = await this.request('session.open', { sessionKey, ...(cursor ? { cursor } : {}) })
-      if (this.openRequests.get(sessionKey) !== requestId) return { result, current: false }
-      // The open response's seq is the replay/snapshot head. Preserve a newer live-event cursor
-      // that arrived during the request, but never roll back to the cursor used to request replay.
-      const snapshotCursor = { epoch: result.epoch, seq: result.seq }
-      const eventCursor = this.watched.get(sessionKey)?.cursor
-      const current: WatchedSession = {
-        sessionKey,
-        cursor: eventCursor?.epoch === result.epoch && eventCursor.seq > snapshotCursor.seq ? eventCursor : snapshotCursor,
+    let promise!: Promise<{ result: MethodResult<'session.open'>; current: boolean }>
+    promise = (async () => {
+      try {
+        const result = await this.request('session.open', { sessionKey, ...(cursor ? { cursor } : {}) })
+        if (this.openRequests.get(sessionKey) !== requestId) return { result, current: false }
+        // The RPC is done: drop the in-flight entry BEFORE the callbacks so a re-entrant
+        // open from onSessionOpen (mismatch/resync follow-up) starts a fresh RPC instead
+        // of joining the promise that is currently applying its result.
+        if (this.inFlightOpens.get(sessionKey) === promise) this.inFlightOpens.delete(sessionKey)
+        // The open response's seq is the replay/snapshot head. Preserve a newer live-event cursor
+        // that arrived during the request, but never roll back to the cursor used to request replay.
+        const snapshotCursor = { epoch: result.epoch, seq: result.seq }
+        const eventCursor = this.watched.get(sessionKey)?.cursor
+        const current: WatchedSession = {
+          sessionKey,
+          cursor: eventCursor?.epoch === result.epoch && eventCursor.seq > snapshotCursor.seq ? eventCursor : snapshotCursor,
+        }
+        this.watched.set(sessionKey, current)
+        this.lastOpenGeneration.set(sessionKey, this.connectionGeneration)
+        this.events.onSessionOpen?.(sessionKey, result)
+        if (result.resync) this.events.onResync?.(sessionKey, result.resync)
+        const stillCurrent = this.openRequests.get(sessionKey) === requestId
+        if (stillCurrent) this.openRequests.delete(sessionKey)
+        return { result, current: stillCurrent }
+      } catch (error) {
+        if (this.inFlightOpens.get(sessionKey) === promise) this.inFlightOpens.delete(sessionKey)
+        if (this.openRequests.get(sessionKey) === requestId) this.openRequests.delete(sessionKey)
+        throw error
       }
-      this.watched.set(sessionKey, current)
-      this.events.onSessionOpen?.(sessionKey, result)
-      if (result.resync) this.events.onResync?.(sessionKey, result.resync)
-      const stillCurrent = this.openRequests.get(sessionKey) === requestId
-      if (stillCurrent) this.openRequests.delete(sessionKey)
-      return { result, current: stillCurrent }
-    } catch (error) {
-      if (this.openRequests.get(sessionKey) === requestId) this.openRequests.delete(sessionKey)
-      throw error
-    }
+    })()
+    this.inFlightOpens.set(sessionKey, promise)
+    return promise
   }
 
   /** Stop watching a session (also invalidates a late open response). */
   closeSession(sessionKey: string): Promise<MethodResult<'session.close'>> {
     this.watched.delete(sessionKey)
     this.openRequests.delete(sessionKey)
+    this.inFlightOpens.delete(sessionKey)
+    this.lastOpenGeneration.delete(sessionKey)
     this.events.onSessionClosed?.(sessionKey)
     return this.request('session.close', { sessionKey })
   }
@@ -280,12 +317,14 @@ export class HostConnection {
   unwatch(sessionKey: string): void {
     this.watched.delete(sessionKey)
     this.openRequests.delete(sessionKey)
+    this.inFlightOpens.delete(sessionKey)
+    this.lastOpenGeneration.delete(sessionKey)
     this.events.onSessionClosed?.(sessionKey)
   }
 
   /** Whether any non-stale session.open request is still awaiting a result. */
   hasPendingOpen(sessionKey: string): boolean {
-    return this.openRequests.has(sessionKey)
+    return this.inFlightOpens.has(sessionKey) || this.openRequests.has(sessionKey)
   }
 
   /** A store listener handles snapshots synchronously; standalone callers use the fallback. */
@@ -402,6 +441,7 @@ export class HostConnection {
       // one-time pair token; never persist it beyond this in-memory first successful handshake.
       this.pendingPairToken = undefined
       this.backoff.reset()
+      this.connectionGeneration += 1
       this.setState('online')
       this.startPing()
       await this.afterOnline()
@@ -482,6 +522,12 @@ export class HostConnection {
   }
 
   private async afterOnline(): Promise<void> {
+    const generation = this.connectionGeneration
+    // Snapshot the resume keys BEFORE host.hello: the workbench's reconnect recovery fires
+    // on the 'online' state and may open (or be opening) a session while hello is in flight.
+    // Sessions added to the watch set in that window are not this loop's to reopen — the
+    // generation stamp below covers the same-connection case for keys already present here.
+    const resumeKeys = [...this.watched.keys()]
     try {
       this.hello = await this.request('host.hello', {
         app: { name: 'Li Web', version: '1.0.0', platform: 'browser' },
@@ -493,7 +539,13 @@ export class HostConnection {
       }
       this.events.onHello?.(this.hello)
       if (!this.opts.resumeSessions) return
-      for (const [key, w] of this.watched) {
+      for (const key of resumeKeys) {
+        // Already opened on THIS connection (recovery or a user click beat hello): reopening
+        // would duplicate session.open. An open still in flight is not stamped yet —
+        // openSessionTracked joins that same RPC instead of issuing a second one.
+        if (this.lastOpenGeneration.get(key) === generation) continue
+        const w = this.watched.get(key)
+        if (!w) continue
         try {
           await this.openSession(key, w.cursor)
         } catch (e) {

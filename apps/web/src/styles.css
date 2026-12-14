@@ -486,15 +486,19 @@ button.tool-head:hover { background: transparent; }
 .dark .jump-latest { background: #2f2f2f; }
 .dark .jump-latest:hover { background: #3a3a3a; }
 
-/* Bottom padding always reserves a status band (56px) below the shell: when a status
-   line appears it must NOT push the shell up (UAT2 review P2). The band is constant, so
-   shell geometry is identical with and without a status line. */
-.composer { padding: 12px 16px calc(max(12px, env(safe-area-inset-bottom)) + 56px); background: var(--bg-base); position: relative; }
+/* UAT4: NO permanent status reserve — the shell sits flush at the bottom (owner: the old
+   constant 56px band left the composer floating above a blank gap). The definite-error
+   status (the only status line left) is absolutely positioned below the shell, so the
+   band exists ONLY while it is present: the :has() rule grows the bottom padding by the
+   same 56px for exactly that state, and the shell returns flush on dismiss. */
+.composer { padding: 12px 16px max(12px, env(safe-area-inset-bottom)); background: var(--bg-base); position: relative; }
+.composer:has(.composer-status) { padding-bottom: calc(max(12px, env(safe-area-inset-bottom)) + 56px); }
 .composer-stack { position: relative; max-width: 920px; margin: 0 auto; }
 .composer-shell { border: 1px solid var(--border-base); border-radius: 14px; background: var(--bg-base); box-shadow: var(--composer-shell-shadow); }
 /* UAT2 review: send status/error lines are OUT OF FLOW — absolutely positioned under
    the shell inside the relatively-positioned stack, spanning the shell's canvas width.
-   Appearing/dismissing a line therefore never changes the shell's position. */
+   UAT4: the reserve band is conditional (.composer:has(.composer-status) above), so the
+   shell moves up only while a definite-error line is present and returns flush on dismiss. */
 .composer-status { position: absolute; top: calc(100% + 8px); left: 0; right: 0; display: flex; flex-direction: column; gap: 4px; max-height: min(40vh, 160px); overflow-y: auto; overscroll-behavior: contain; background: var(--bg-base); }
 /* Sticky header row (UAT2 P2): dismiss stays pinned at the band top while the body
    scrolls, so no multi-line error can clip the Đóng control. */
@@ -702,7 +706,8 @@ button.tool-head:hover { background: transparent; }
 .empty-state button { min-width: 118px; background: var(--bg-2); font-weight: 550; }
 
 @media (max-width: 768px) {
-  .composer { padding: 9px 10px calc(max(10px, env(safe-area-inset-bottom)) + 56px); }
+  .composer { padding: 9px 10px max(10px, env(safe-area-inset-bottom)); }
+  .composer:has(.composer-status) { padding-bottom: calc(max(10px, env(safe-area-inset-bottom)) + 56px); }
   .composer-footer { flex-wrap: nowrap; }
   .composer-controls, .composer-actions { width: auto; flex-wrap: nowrap; }
   .composer-controls { justify-content: flex-start; min-width: 0; }
