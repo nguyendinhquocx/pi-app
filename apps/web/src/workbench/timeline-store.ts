@@ -3,6 +3,10 @@ import type { WebUiRequest } from '../transport/web-ui-request'
 
 /** Mirrors the Android TurnStore patch/gap semantics; renders only host-projected data. */
 export type SessionTimeline = {
+  /** Owning session identity stamped by the open snapshot that produced this timeline.
+   * The view renders a timeline only when it matches the selection (UAT2 switch guard);
+   * patch-only timelines built before any snapshot leave it undefined. */
+  sessionKey?: string
   turns: Turn[]
   seq: number
   /** Client-local epoch invalidating history pages across timeline.reset/open snapshots. */

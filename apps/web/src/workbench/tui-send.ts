@@ -76,6 +76,33 @@ export interface SendErrorNotice {
   ambiguous: boolean
 }
 
+/**
+ * Failure BEFORE `turn.send` was attempted (project.list / session.create / model.set /
+ * thinking.set / refreshSessions in the draft-send pipeline): the turn provably never
+ * reached admission, whatever the transport shape of the underlying failure — even a
+ * timeout or disconnect here cannot have delivered the text. Always definite-not-sent:
+ * the Composer restores the draft. `turn.send`-phase ambiguity rules are unchanged.
+ */
+export class PreAdmissionSendError extends Error {
+  constructor(
+    readonly phase: string,
+    causeMessage?: string,
+    /**
+     * session.create outcome is unknown (timeout/disconnect): the host may have
+     * created a session we cannot correlate to this draft. The draft is LOCKED —
+     * retries in the same draft must never adopt a watchList candidate or send.
+     */
+    readonly lockedDraft = false,
+  ) {
+    super(causeMessage ? `${phase}: ${causeMessage}` : phase)
+    this.name = 'PreAdmissionSendError'
+  }
+}
+
+/** Locked-draft copy for a session.create whose outcome could not be verified. */
+export const CREATE_UNKNOWN_LOCKED_NOTICE =
+  'Không xác minh được việc tạo phiên trên host — phiên có thể đã được tạo rồi, hãy kiểm tra hộp thư phiên trên host. Bản nháp này đã khóa để tránh gửi nhầm vào phiên chưa xác minh: hãy mở phiên khác hoặc bấm + để tạo bản nháp mới.'
+
 const CODED_MESSAGES: Record<string, string> = {
   busy: 'TUI đang bận — hãy dùng Steer hoặc Follow-up thay vì gửi thường.',
   unknown_state: 'Không xác minh được tin đã tới TUI hay chưa — kiểm tra timeline trước khi gửi lại để tránh trùng lặp.',
@@ -86,8 +113,25 @@ const CODED_MESSAGES: Record<string, string> = {
   aborted_before_start: 'Đã dừng trước khi bắt đầu — tin chưa được gửi, nội dung vẫn ở ô soạn thảo.',
 }
 
+/** The gateway fell through to worker init for a session a live TUI owns: the turn was
+ * never admitted, so this is a definite pre-admission failure (draft restores, no retry). */
+const ALREADY_OWNED_MESSAGE =
+  'Phiên đang do TUI sở hữu nhưng đường gửi vào TUI chưa sẵn sàng — nội dung đã giữ lại trong ô soạn thảo để gửi lại.'
+
+function isAlreadyOwned(message: string): boolean {
+  return /already owned/i.test(message)
+}
+
 export function sendErrorNotice(e: unknown): SendErrorNotice {
+  if (e instanceof PreAdmissionSendError) {
+    if (e.lockedDraft) return { message: CREATE_UNKNOWN_LOCKED_NOTICE, ambiguous: false }
+    return {
+      message: `Chưa gửi được tới host (${e.phase}) — tin chưa được gửi, nội dung đã giữ lại trong ô soạn thảo để gửi lại.`,
+      ambiguous: false,
+    }
+  }
   if (e instanceof RpcRejectedError) {
+    if (isAlreadyOwned(e.message)) return { message: ALREADY_OWNED_MESSAGE, ambiguous: false }
     const code = e.rpcError.code
     if (code === 'unknown_state') return { message: CODED_MESSAGES.unknown_state, ambiguous: true }
     const mapped = CODED_MESSAGES[code]
@@ -100,6 +144,7 @@ export function sendErrorNotice(e: unknown): SendErrorNotice {
       : { message: 'Chờ host/TUI xác nhận… chưa xác minh được tin đã tới hay chưa — kiểm tra timeline trước khi gửi lại.', ambiguous: true }
   }
   const message = e instanceof Error ? e.message : String(e)
+  if (isAlreadyOwned(message)) return { message: ALREADY_OWNED_MESSAGE, ambiguous: false }
   if (/timed out/i.test(message)) {
     return { message: 'Chờ host/TUI xác nhận… chưa xác minh được tin đã tới hay chưa — kiểm tra timeline trước khi gửi lại.', ambiguous: true }
   }

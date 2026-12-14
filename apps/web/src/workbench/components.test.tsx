@@ -326,7 +326,7 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
   })
 
   // SPEC-2026-12-07 §D/T8: TUI-inject dispositions drive notice + draft retention.
-  it('scheduled keeps the pending draft until reply identity arrives, then clears it (W-P2a/W-P2b)', async () => {
+  it('scheduled clears the composer immediately; its notice settles when the reply identity arrives (UAT2)', async () => {
     const actions = {
       ...baseActions,
       onSend: vi.fn(async () => ({ accepted: true, tuiOwned: true, disposition: 'scheduled' })),
@@ -339,8 +339,8 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     fireEvent.change(input, { target: { value: 'hello tui' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
     await waitFor(() => expect(screen.getByText(/Đã gửi vào TUI/)).toBeTruthy())
-    // §D: scheduled draft stays until the reply lands or the user dismisses.
-    expect(input.value).toBe('hello tui')
+    // UAT2: the composer clears at send start for every lane; the notice carries the text.
+    expect(input.value).toBe('')
     rerender(renderComposer('turn-2'))
     await waitFor(() => expect(screen.queryByText(/Đã gửi vào TUI/)).toBeNull())
     expect(input.value).toBe('')
@@ -380,7 +380,7 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     expect(input.value).toBe('never started')
   })
 
-  it('unknown_state keeps the draft, warns, and a manual resend reuses the clientMessageId', async () => {
+  it('unknown_state warns without restoring the draft (ambiguous); retyping the same text reuses the clientMessageId', async () => {
     const actions = {
       ...baseActions,
       onSend: vi.fn(async () => {
@@ -392,7 +392,10 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     fireEvent.change(input, { target: { value: 'maybe sent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Không xác minh được'))
-    expect(input.value).toBe('maybe sent')
+    // Ambiguous outcome: the text is NOT restored (it may already be admitted); the user
+    // retypes to resend, and the same text reuses the same clientMessageId for dedupe.
+    expect(input.value).toBe('')
+    fireEvent.change(input, { target: { value: 'maybe sent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
     await waitFor(() => expect(actions.onSend).toHaveBeenCalledTimes(2))
     const [, , firstId] = (actions.onSend as ReturnType<typeof vi.fn>).mock.calls[0]
@@ -449,7 +452,8 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Gửi' }))
       await vi.advanceTimersByTimeAsync(5_000)
       expect(document.body.textContent).toContain('Chờ host/TUI xác nhận')
-      expect(input.value).toBe('slow ack')
+      // UAT2: cleared at send start even while the ack is still pending.
+      expect(input.value).toBe('')
       await vi.advanceTimersByTimeAsync(55_000)
       expect(document.body.textContent).toContain('Chưa xác minh được — tin có thể đã tới TUI')
     } finally {
@@ -492,9 +496,9 @@ describe('Composer (spec T4: send modes, slash list, metrics, abort)', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Đã gửi yêu cầu dừng tới TUI'))
   })
 
-  it('shows the TUI-ownership cue only when writerOwnerKind is tui', () => {
-    render(<Composer sessionKey={sessionKey} running={false} writerOwnerKind="tui" queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={baseActions} />)
-    expect(screen.getByText('TUI sở hữu')).toBeTruthy()
+  it('renders no TUI-ownership chip in the composer (UAT2: ownership is a routing fact, not chrome)', () => {
+    render(<Composer sessionKey={sessionKey} running={false} queue={{ steering: [], followUp: [] }} commands={[]} context={null} usage={null} model={null} thinking={null} thinkingLevels={[]} models={[]} onSetModel={vi.fn()} onSetThinking={vi.fn()} actions={baseActions} />)
+    expect(screen.queryByText('TUI sở hữu')).toBeNull()
   })
 })
 

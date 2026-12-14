@@ -7,6 +7,7 @@ import { sanitizeHtml } from '../features/markdown'
 import type { Turn, RenderNode } from '@shared/remote'
 import type { SessionTimeline } from './timeline-store'
 import { anchorAdjustment } from './timeline-store'
+import { sessionFilesEqual } from '@shared/session-file-key'
 
 /**
  * Live timeline (spec T3): turns + quiet tool rows + markdown answer. History paging reuses the
@@ -167,8 +168,10 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
   actions: TimelineActions
   onLoadOlder(sessionKey: string, before: string): Promise<void>
   /** Optimistic user bubble while turn.send is in flight (owner UAT 2026-12-07: the host turn
-   * can land seconds later — the composer must not feel dead). */
-  pendingEcho?: { text: string; nonce: number } | null
+   * can land seconds later — the composer must not feel dead). Identity fields are optional
+   * for standalone callers; when a sessionKey is present the echo renders ONLY in its own
+   * session — a previous session's echo must never leak across a switch (UAT2 review). */
+  pendingEcho?: { text: string; nonce: number; sessionKey?: string | null } | null
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const [olderStatus, setOlderStatus] = useState<OlderStatus>('idle')
@@ -281,7 +284,7 @@ export function Timeline({ timeline, sessionKey, actions, onLoadOlder, pendingEc
         {timeline.turns.map((turn: Turn) => (
           <TurnView key={turn.id} turn={turn} sessionKey={sessionKey} actions={actions} />
         ))}
-        {pendingEcho && (
+        {pendingEcho && (pendingEcho.sessionKey == null || sessionFilesEqual(pendingEcho.sessionKey, sessionKey)) && (
           <article className="turn running pending-echo" data-pending-echo={pendingEcho.nonce}>
             <div className="turn-user">
               <p>{pendingEcho.text}</p>

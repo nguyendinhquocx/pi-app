@@ -387,6 +387,7 @@ video.qr-preview {
 
 .workbench-center { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .empty-session { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; padding: 12px clamp(14px, 3vw, 30px) 14px; }
+.session-loading { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); font-size: 13px; }
 .empty-session .composer { width: 100%; }
 .timeline-wrap { position: relative; flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .timeline { flex: 1; overflow-y: auto; padding: 20px clamp(14px, 3vw, 30px); display: flex; flex-direction: column; gap: 18px; overscroll-behavior: contain; }
@@ -485,8 +486,21 @@ button.tool-head:hover { background: transparent; }
 .dark .jump-latest { background: #2f2f2f; }
 .dark .jump-latest:hover { background: #3a3a3a; }
 
-.composer { padding: 12px 16px max(12px, env(safe-area-inset-bottom)); background: var(--bg-base); position: relative; }
-.composer-shell { max-width: 920px; margin: 0 auto; border: 1px solid var(--border-base); border-radius: 14px; background: var(--bg-base); box-shadow: var(--composer-shell-shadow); }
+/* Bottom padding always reserves a status band (56px) below the shell: when a status
+   line appears it must NOT push the shell up (UAT2 review P2). The band is constant, so
+   shell geometry is identical with and without a status line. */
+.composer { padding: 12px 16px calc(max(12px, env(safe-area-inset-bottom)) + 56px); background: var(--bg-base); position: relative; }
+.composer-stack { position: relative; max-width: 920px; margin: 0 auto; }
+.composer-shell { border: 1px solid var(--border-base); border-radius: 14px; background: var(--bg-base); box-shadow: var(--composer-shell-shadow); }
+/* UAT2 review: send status/error lines are OUT OF FLOW — absolutely positioned under
+   the shell inside the relatively-positioned stack, spanning the shell's canvas width.
+   Appearing/dismissing a line therefore never changes the shell's position. */
+.composer-status { position: absolute; top: calc(100% + 8px); left: 0; right: 0; display: flex; flex-direction: column; gap: 4px; max-height: min(40vh, 160px); overflow-y: auto; overscroll-behavior: contain; background: var(--bg-base); }
+/* Sticky header row (UAT2 P2): dismiss stays pinned at the band top while the body
+   scrolls, so no multi-line error can clip the Đóng control. */
+.composer-status-head { position: sticky; top: 0; z-index: 1; flex: none; display: flex; justify-content: flex-end; background: var(--bg-base); }
+.composer-status-body { display: flex; flex-direction: column; gap: 4px; }
+.composer-status .notice { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .composer textarea { width: 100%; min-height: 78px; max-height: 200px; padding: 14px 16px 8px; border: 0; border-radius: 14px; box-shadow: none; background: transparent; color: var(--text-primary); font-family: var(--font-sans); font-size: 13px; line-height: 1.5; resize: none; }
 .composer textarea:focus { outline: none; box-shadow: none; }
 .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 10px 10px; flex-wrap: wrap; }
@@ -688,7 +702,7 @@ button.tool-head:hover { background: transparent; }
 .empty-state button { min-width: 118px; background: var(--bg-2); font-weight: 550; }
 
 @media (max-width: 768px) {
-  .composer { padding: 9px 10px max(10px, env(safe-area-inset-bottom)); }
+  .composer { padding: 9px 10px calc(max(10px, env(safe-area-inset-bottom)) + 56px); }
   .composer-footer { flex-wrap: nowrap; }
   .composer-controls, .composer-actions { width: auto; flex-wrap: nowrap; }
   .composer-controls { justify-content: flex-start; min-width: 0; }

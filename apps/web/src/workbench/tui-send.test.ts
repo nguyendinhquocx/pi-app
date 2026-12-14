@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   countTextOccurrences,
   dispositionOf,
+  PreAdmissionSendError,
   scheduledReplyArrived,
   sendErrorNotice,
   shouldWarnAwaitingUnverified,
@@ -49,8 +50,43 @@ describe('sendErrorNotice (spec §D error rows)', () => {
     expect(sendErrorNotice(new Error('connection stopped'))).toMatchObject({ ambiguous: false })
   })
 
+  it('maps the already-owned worker-init refusal to a friendly definite (pre-admission) failure', () => {
+    const owned = new RpcRejectedError(
+      { code: 'internal', message: 'Session is already owned by another live process', retryable: false },
+      'turn.send',
+    )
+    const notice = sendErrorNotice(owned)
+    expect(notice.ambiguous).toBe(false)
+    expect(notice.message).toContain('đường gửi vào TUI')
+    expect(sendErrorNotice(new Error('Session is already owned by another live process'))).toMatchObject({ ambiguous: false })
+  })
+
   it('treats turn.send timeouts as ambiguous', () => {
     expect(sendErrorNotice(new Error('turn.send timed out'))).toMatchObject({ ambiguous: true })
+  })
+
+  it('pre-admission failures are definite not-sent even when the cause is a timeout/disconnect', () => {
+    // Failures BEFORE turn.send provably never admitted a turn, whatever their transport
+    // shape — the draft must restore instead of taking the ambiguous no-restore path.
+    const byPhase = sendErrorNotice(new PreAdmissionSendError('project.list', 'project.list timed out'))
+    expect(byPhase.ambiguous).toBe(false)
+    expect(byPhase.message).toContain('Chưa gửi được tới host')
+    const createTimeout = sendErrorNotice(new PreAdmissionSendError('session.create', 'session.create timed out'))
+    expect(createTimeout.ambiguous).toBe(false)
+    const modelSet = sendErrorNotice(new PreAdmissionSendError('model.set', 'model.set timed out'))
+    expect(modelSet.ambiguous).toBe(false)
+    const refresh = sendErrorNotice(new PreAdmissionSendError('refreshSessions', 'connection stopped'))
+    expect(refresh.ambiguous).toBe(false)
+  })
+
+  it('create-unknown locked draft gets its own notice and stays definite (draft restored, never adopted)', () => {
+    const locked = sendErrorNotice(new PreAdmissionSendError('session.create', 'session.create timed out', true))
+    expect(locked.ambiguous).toBe(false)
+    expect(locked.message).toContain('có thể đã được tạo')
+    expect(locked.message).toContain('kiểm tra hộp thư')
+    expect(locked.message).toContain('đã khóa')
+    expect(locked.message).toContain('bấm +')
+    expect(locked.message).not.toContain('tin chưa được gửi')
   })
 })
 

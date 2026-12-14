@@ -4,7 +4,8 @@ import { useWorkbench, activeSlice, activeTimeline, connectStore, forgetLastSess
 import { openSessionInStore } from './workbench-store'
 import { fetchOlderPageIfCurrent } from './timeline-store'
 import { latestTurnMeta, mergeModelList } from './session-context'
-import { RpcRejectedError, type HostConnection } from '../transport/host-connection'
+import { DisconnectedError, RpcRejectedError, type HostConnection } from '../transport/host-connection'
+import { PreAdmissionSendError } from './tui-send'
 import { rpc } from './workbench-store'
 import { SessionRail, type SessionRailActions } from './SessionRail'
 import { Timeline } from './Timeline'
@@ -14,6 +15,7 @@ import { ExtensionDialogs } from './ExtensionDialogs'
 import { SettingsPanel, loadSettings, type SettingsData } from './SettingsPanel'
 import type { PreparedAttachment } from '../features/upload'
 import { Menu, PanelRightClose, PanelRightOpen, SquarePen } from 'lucide-react'
+import { normalizeSessionFileKey } from '@shared/session-file-key'
 
 /**
  * Workbench shell (spec T4 UX contract): host rail → session rail → timeline/composer →
@@ -32,8 +34,54 @@ function tuiInjectCaps(conn: HostConnection): ['tuiInject'] | undefined {
   return conn.online && conn.hello?.features?.includes('tuiInject') ? ['tuiInject'] : undefined
 }
 
-function tuiInjectOn(conn: HostConnection): boolean {
-  return conn.online && conn.hello?.features?.includes('tuiInject') === true
+/**
+ * Caps for one turn.send (UAT2 already-owned routing): the hello-advertised feature wins,
+ * but a session KNOWN to be TUI-owned always declares the cap — a stale hello must never
+ * demote the send to the worker-init path that fails 'already owned by another process'.
+ * The gateway ignores caps when its router is absent, so this is safe on old hosts.
+ */
+function sendCaps(conn: HostConnection, writerOwnerKind: string | null): ['tuiInject'] | undefined {
+  return tuiInjectCaps(conn) ?? (writerOwnerKind === 'tui' ? ['tuiInject'] : undefined)
+}
+
+/**
+ * Cached exactly-once draft creation (UAT2 review): one record per draft identity
+ * (generation token + host). `unknown` = session.create timed out / disconnected
+ * mid-flight — the host may have created the session, but with no correlation token
+ * the client can never prove WHICH watchList row is its own (another client creating
+ * in the same project would look identical), so the draft LOCKS: retries in the same
+ * draft fail fast with the locked notice — no adoption, no second create, no
+ * model/thinking/send into an unverified session. Leaving the draft discards the
+ * record. The record is deleted only on a DEFINITE create failure (host rejected
+ * the create, or the request provably never left this client).
+ */
+type DraftCreateCache = {
+  token: number
+  hostId: string
+  projectId: string | null
+  state: 'pending' | 'resolved' | 'unknown'
+  sessionKey: string | null
+  promise: Promise<string> | null
+}
+
+/** Locked-draft failure for a session.create whose outcome could not be verified. */
+function createUnknownLockedError(cause?: unknown): PreAdmissionSendError {
+  return new PreAdmissionSendError(
+    'session.create',
+    cause instanceof Error ? cause.message : cause ? String(cause) : 'session.create outcome unknown',
+    true,
+  )
+}
+
+/** A create failure is definite only when the host rejected it or it never left the client. */
+function isDefiniteCreateFailure(e: unknown): boolean {
+  if (e instanceof RpcRejectedError) return true
+  if (e instanceof DisconnectedError) return e.beforeSend
+  return false
+}
+
+function asPreAdmission(phase: string, e: unknown): PreAdmissionSendError {
+  return new PreAdmissionSendError(phase, e instanceof Error ? e.message : String(e))
 }
 
 const FOCUSABLE_SELECTOR = 'a[href],button:not([disabled]):not([tabindex="-1"]),input:not([disabled]):not([tabindex="-1"]),select:not([disabled]):not([tabindex="-1"]),textarea:not([disabled]):not([tabindex="-1"]),[tabindex]:not([tabindex="-1"])'
@@ -77,6 +125,29 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // Model picked on the new-session view (host/project-level choice); applied to the freshly
   // created session before its first turn (owner UAT R4: the picker was empty there).
   const [newSessionModel, setNewSessionModel] = useState<string | null>(null)
+  // Draft-session pickers (UAT2): model/thinking chosen before the first send exists only
+  // locally; they are applied to the created session just before its first turn.
+  const [draftThinking, setDraftThinking] = useState<string | null>(null)
+  const [draftThinkingLevels, setDraftThinkingLevels] = useState<string[]>([])
+  // Exactly-once draft creation: the in-flight/completed session.create for the current
+  // draft is cached here so Enter/click spam (or a send retry after a post-create failure)
+  // can never mint a second host session for one draft. Cleared only on a definite create
+  // failure and whenever the draft is left (host/session change / '+' replacement).
+  const draftCreateRef = useRef<DraftCreateCache | null>(null)
+  // Draft generation token (UAT2 review): captured at submit, bumped whenever the draft
+  // is left or replaced (session/host change, '+'). Async completions (ack-driven select,
+  // picker/meta writes) may only touch the CURRENT view when their token still matches —
+  // a stale draft ack must never yank the user out of a newer draft/session.
+  const draftGenerationRef = useRef(0)
+  // Reactive mirror of the draft generation: '+' while already in a draft changes no
+  // sessionKey, so the ref bump alone would neither re-render nor remount the draft
+  // Composer (it kept draft A's text/errors alive into draft B). The draft Composer
+  // is keyed by host + this generation, so every '+' mounts a fresh instance.
+  const [draftGeneration, setDraftGeneration] = useState(0)
+  const bumpDraftGeneration = useCallback(() => {
+    draftGenerationRef.current += 1
+    setDraftGeneration(draftGenerationRef.current)
+  }, [])
   // Last model the user picked, PER SESSION (SPEC T5 P2-5): a late context model.list must
   // not overwrite it. Session-scoped so the landing session-selection effect (which resets
   // transient state) cannot clear the pick before the late context response lands.
@@ -102,26 +173,51 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
 
   const active = activeHostId ? connections.find((c) => c.hostId === activeHostId) ?? null : null
   const slice = activeSlice(useWorkbench.getState()) ?? (activeHostId ? slices[activeHostId] ?? null : null)
-  const timeline = activeTimeline(useWorkbench.getState())
   const sessionKey = slice?.selectedSessionKey ?? null
+  // UAT2 identity guard: the timeline handed to the view must be stamped for the selected
+  // session. A late/mismatched load for the previous session (or a payload naming another
+  // session) must never render under the new selection — the loading branch covers the gap.
+  const rawTimeline = activeTimeline(useWorkbench.getState())
+  const timeline =
+    rawTimeline &&
+    (rawTimeline.sessionKey == null ||
+      normalizeSessionFileKey(rawTimeline.sessionKey) === normalizeSessionFileKey(sessionKey ?? ''))
+      ? rawTimeline
+      : null
   // Optimistic user echo (owner UAT 2026-12-07): render the prompt immediately while
   // turn.send is in flight; cleared when the host-projected turn with the same text lands.
-  const [pendingEcho, setPendingEcho] = useState<{ text: string; nonce: number } | null>(null)
+  // Keyed by host + session (or draft generation while no session exists yet): the echo is
+  // rendered ONLY for its own identity, so switching sessions can never leak the previous
+  // session's text into the new timeline (UAT2 review P1). A draft echo is re-keyed to the
+  // created session once session.create resolves.
+  const [pendingEcho, setPendingEcho] = useState<{
+    text: string
+    nonce: number
+    hostId: string
+    sessionKey: string | null
+    draftToken: number | null
+  } | null>(null)
+  const echoMatchesCurrent = !!pendingEcho &&
+    pendingEcho.hostId === (activeHostId ?? '') &&
+    (sessionKey
+      ? pendingEcho.sessionKey !== null && normalizeSessionFileKey(pendingEcho.sessionKey) === normalizeSessionFileKey(sessionKey)
+      : pendingEcho.sessionKey === null && pendingEcho.draftToken === draftGenerationRef.current)
   useEffect(() => {
-    if (!pendingEcho || !timeline) return
+    if (!pendingEcho || !timeline || !echoMatchesCurrent) return
     if (timeline.turns.some((t) => t.user.text === pendingEcho.text)) setPendingEcho(null)
-  }, [timeline, pendingEcho])
+  }, [timeline, pendingEcho, echoMatchesCurrent])
   const selectedSummary = useMemo(
     () => slice?.sessions?.find((s) => s.sessionKey === sessionKey) ?? null,
     [slice, sessionKey],
   )
-  // Writer-owner display hint (spec C/T8): poll session.writerOwners on session open and
-  // whenever sessions.update refreshes the selected row (updatedAt changes). Gated on the
-  // live hello advertising tuiInject — an old host is never called with the new method.
+  // Writer-owner routing fact (spec C/T8, UAT2): poll session.writerOwners on session open
+  // and whenever sessions.update refreshes the selected row (updatedAt changes). This is no
+  // longer a display hint (the composer chip is gone) — it decides whether sends must ride
+  // the gateway TUI lane. Old hosts reject the method; the catch leaves the kind null.
   const [writerOwnerKind, setWriterOwnerKind] = useState<string | null>(null)
   const selectedUpdatedAt = selectedSummary?.updatedAt ?? null
   useEffect(() => {
-    if (!active || !sessionKey || !tuiInjectOn(active.conn)) {
+    if (!active || !sessionKey) {
       setWriterOwnerKind(null)
       return
     }
@@ -145,11 +241,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       modelUserOverrideRef.current = null
     }
     setNewSessionModel(null)
+    setDraftThinking(null)
+    setDraftThinkingLevels([])
+    // Leaving the draft (host/session change) invalidates its generation token: any
+    // in-flight draft send completing later must not select/write into the new view.
+    bumpDraftGeneration()
+    draftCreateRef.current = null
     setBranches([])
     setCommands([])
     setModels([])
     setReviewDiff(null)
-  }, [activeHostId, sessionKey])
+  }, [activeHostId, sessionKey, bumpDraftGeneration])
 
   // Layout preference is device-local only (spec T2): widths/collapse never reach the host.
   useEffect(() => {
@@ -265,6 +367,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       if (current.activeHostId !== requestHostId) return
       if (current.slices[requestHostId]?.selectedSessionKey) return
       setModels(r.models.map((m) => ({ id: m.id, name: m.name ?? m.id, provider: m.provider, group: m.group })))
+      setDraftThinkingLevels(r.availableThinking ?? [])
     }).catch(() => undefined)
   }, [sessionKey, active, models.length, slice?.sessions])
 
@@ -343,8 +446,11 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     [refreshSessionContext],
   )
 
+  // `strict` rethrows after the notice: the draft-send path must treat a failed refresh
+  // BEFORE turn.send as a definite pre-admission failure (draft restored) instead of
+  // sending into a session list that never landed. Legacy callers keep swallow+notice.
   const refreshSessions = useCallback(
-    async (conn: HostConnection) => {
+    async (conn: HostConnection, opts?: { strict?: boolean }) => {
       try {
         // One unfiltered watch registers every allowed project. Repeated project-specific
         // watchList calls replace the host's watcher scope and silently leave only the last one.
@@ -356,6 +462,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         setSessions(conn.hostId, watched.sessions)
       } catch (e) {
         useWorkbench.getState().setNotice('error', e instanceof Error ? e.message : String(e))
+        if (opts?.strict) throw e
       }
     },
     [setSessions],
@@ -434,17 +541,25 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         await refreshSessions(active.conn)
         await openSession(active.conn, active.hostId, r.sessionKey)
       },
+      // UAT2 draft session: '+' only enters the local draft (bound to the current
+      // host/project) — NO session.create RPC and no rail row until the first send.
+      // Leaving the draft (opening any session) discards it silently; the reset effect
+      // on sessionKey clears the draft pickers and the cached create promise.
       onCreate: async (projectId) => {
         if (!active) return
-        const projects = await rpc(active.conn, 'project.list', {})
-        const project = projects.projects.find((item) => item.id === projectId) ?? projects.projects[0]
-        if (!project) throw new Error('Host không có project khả dụng để tạo phiên.')
-        const r = await rpc(active.conn, 'session.create', { projectId: project.id })
-        await refreshSessions(active.conn)
-        await openSession(active.conn, active.hostId, r.sessionKey)
+        // Entering/replacing a draft invalidates the previous draft's generation token
+        // and its cached create — a late ack for the old draft must not touch this one.
+        // (The sessionKey-change reset effect covers leaving via a session/host switch;
+        // '+' while already in a draft changes no sessionKey, so bump explicitly here —
+        // the reactive bump also re-keys/remounts the draft Composer, isolating its
+        // internal text/error/attempt state from the abandoned draft.)
+        bumpDraftGeneration()
+        draftCreateRef.current = null
+        if (projectId) useWorkbench.getState().selectProject(active.hostId, projectId)
+        useWorkbench.getState().selectSession(active.hostId, null)
       },
     }),
-    [active, openSession, refreshSessions, sessionKey],
+    [active, openSession, refreshSessions, sessionKey, bumpDraftGeneration],
   )
 
   const timelineActions = useMemo(
@@ -462,38 +577,166 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     () => ({
       onSend: async (text, mode, clientMessageId) => {
         if (!active) throw new Error('Chưa chọn host')
+        // Capture identity SYNCHRONOUSLY at submit (UAT2 review): host, connection,
+        // draft generation token, and project. Async phases below must use these even
+        // if the user navigates (project switch, session open, host switch) meanwhile.
+        const submitHostId = active.hostId
+        const submitConn = active.conn
+        const submitToken = draftGenerationRef.current
+        const capturedProjectId = slice?.selectedProjectId ?? slice?.projects?.[0]?.id ?? null
+        // True only while the submit-time draft is still the current view: same host,
+        // same draft generation, still no session selected. Gates ack-driven selection
+        // and every local UI write of this send.
+        const tokenStillCurrent = (): boolean => {
+          const now = useWorkbench.getState()
+          return draftGenerationRef.current === submitToken &&
+            now.activeHostId === submitHostId &&
+            now.slices[submitHostId]?.selectedSessionKey === null
+        }
+        let echoNonce: number | null = null
         if (mode === 'prompt') {
           const nonce = Date.now()
-          setPendingEcho({ text, nonce })
+          echoNonce = nonce
+          setPendingEcho({
+            text,
+            nonce,
+            hostId: submitHostId,
+            sessionKey: sessionKey ?? null,
+            draftToken: sessionKey ? null : submitToken,
+          })
           // Safety: a failed send never matches a host turn — retire the echo after 20s
           // (the composer error line stays visible regardless).
           window.setTimeout(() => setPendingEcho((cur) => (cur?.nonce === nonce ? null : cur)), 20000)
         }
         if (!sessionKey) {
-          // Landing (LiX-style empty state): the first message creates the session, then sends.
-          const projects = await rpc(active.conn, 'project.list', {})
-          const projectId = slice?.selectedProjectId ?? projects.projects[0]?.id
-          if (!projectId) throw new Error('Host chưa có project khả dụng để tạo phiên.')
-          const created = await rpc(active.conn, 'session.create', { projectId })
+          // Landing draft (UAT2): the first message creates the session exactly once, then
+          // sends. The create record is cached in draftCreateRef keyed by draft token +
+          // host — Enter/click spam and retries reuse it instead of minting a second host
+          // session for one draft. Every failure BEFORE turn.send is a definite
+          // pre-admission failure (PreAdmissionSendError): the turn was never admitted,
+          // so the composer restores the draft text. turn.send-phase errors pass through
+          // untouched (their ambiguity rules are unchanged).
+          let cache = draftCreateRef.current
+          if (!cache || cache.token !== submitToken || cache.hostId !== submitHostId) {
+            const rec: DraftCreateCache = {
+              token: submitToken,
+              hostId: submitHostId,
+              projectId: capturedProjectId,
+              state: 'pending',
+              sessionKey: null,
+              promise: null,
+            }
+            draftCreateRef.current = rec
+            cache = rec
+            rec.promise = (async (): Promise<string> => {
+              let projects: MethodResult<'project.list'>
+              try {
+                projects = await rpc(submitConn, 'project.list', {})
+              } catch (e) {
+                // Create never attempted: definite — drop the record so a retry may create.
+                if (draftCreateRef.current === rec) draftCreateRef.current = null
+                throw asPreAdmission('project.list', e)
+              }
+              // Captured project wins even if the user switched projects while the list
+              // was in flight; only an unselected draft falls back to the first project.
+              const projectId = capturedProjectId ?? projects.projects[0]?.id
+              if (!projectId) {
+                if (draftCreateRef.current === rec) draftCreateRef.current = null
+                throw new PreAdmissionSendError('session.create', 'Host chưa có project khả dụng để tạo phiên.')
+              }
+              rec.projectId = projectId
+              try {
+                const created = await rpc(submitConn, 'session.create', { projectId })
+                rec.state = 'resolved'
+                rec.sessionKey = created.sessionKey
+                return created.sessionKey
+              } catch (e) {
+                if (isDefiniteCreateFailure(e)) {
+                  // Delete the cache ONLY on definite create failure.
+                  if (draftCreateRef.current === rec) draftCreateRef.current = null
+                } else {
+                  // Timeout/disconnect: outcome unknown — keep the record so every
+                  // retry in this draft stays locked. The host may have created a
+                  // session, but no watchList row can be proven ours (no correlation
+                  // token), so adoption is forbidden outright — NEVER send into a
+                  // guessed session and never mint a blind second create either.
+                  rec.state = 'unknown'
+                  throw createUnknownLockedError(e)
+                }
+                throw asPreAdmission('session.create', e)
+              }
+            })()
+          }
+          // Locked draft: a previous create in THIS draft ended unknown. Stay blocked
+          // before any RPC — no watchList adoption, no second create, no picker
+          // application, no turn.send. The lock clears only when the draft is left
+          // (generation bump + cache clear in onCreate / the sessionKey reset effect).
+          if (cache.state === 'unknown') throw createUnknownLockedError()
+          let createdKey: string
+          try {
+            createdKey = cache.state === 'resolved' && cache.sessionKey
+              ? cache.sessionKey
+              : await cache.promise!
+          } catch (e) {
+            if (e instanceof PreAdmissionSendError) throw e
+            // A promise rejected outside the typed paths above (e.g. a concurrent
+            // sharer observes the unknown outcome): once unknown, always locked.
+            // (Widened live read: TS narrows cache.state on the checks above.)
+            const liveState: string = cache.state
+            if (liveState === 'unknown') throw createUnknownLockedError(e)
+            throw asPreAdmission('session.create', e)
+          }
+          // Re-key the draft echo to its created session (render guard does the rest).
+          if (echoNonce !== null) {
+            const nonce = echoNonce
+            setPendingEcho((cur) => (cur?.nonce === nonce ? { ...cur, sessionKey: createdKey } : cur))
+          }
           if (newSessionModel) {
-            // Apply the picked model BEFORE openSession refreshes context, otherwise the UI
+            // Apply the picked model BEFORE the session opens/context refreshes, otherwise the UI
             // flashes the host default model (Gemini R4). model.set only needs the session
             // to exist in the host registry — no session.open required.
-            await rpc(active.conn, 'model.set', { sessionKey: created.sessionKey, modelId: newSessionModel })
-            modelUserOverrideRef.current = { sk: created.sessionKey, modelId: newSessionModel }
-            setSessionMeta((m) => ({ ...m, model: newSessionModel }))
-            setNewSessionModel(null)
+            try {
+              await rpc(submitConn, 'model.set', { sessionKey: createdKey, modelId: newSessionModel })
+            } catch (e) {
+              throw asPreAdmission('model.set', e)
+            }
+            if (tokenStillCurrent()) {
+              modelUserOverrideRef.current = { sk: createdKey, modelId: newSessionModel }
+              setSessionMeta((m) => ({ ...m, model: newSessionModel }))
+              setNewSessionModel(null)
+            }
+          }
+          if (draftThinking) {
+            try {
+              await rpc(submitConn, 'thinking.set', { sessionKey: createdKey, level: draftThinking })
+            } catch (e) {
+              throw asPreAdmission('thinking.set', e)
+            }
+            if (tokenStillCurrent()) setSessionMeta((m) => ({ ...m, thinking: draftThinking }))
           }
           // SPEC T5: the watch list must land before the first send (the timeline keys off
-          // sessionKey), but the turn must NOT wait for the landing context RPCs — send and
-          // openSession (history + context refresh) run in parallel.
-          await refreshSessions(active.conn)
-          const caps = tuiInjectCaps(active.conn)
-          const sendPromise = rpc(active.conn, 'turn.send', { sessionKey: created.sessionKey, text, mode: 'prompt', clientMessageId, ...(caps ? { clientCaps: caps } : {}) })
-          void openSession(active.conn, active.hostId, created.sessionKey).catch(() => undefined)
-          return sendPromise
+          // sessionKey). The history preload runs in parallel with the send WITHOUT
+          // selecting the session (UAT2): selection switches only after the send acks, so a
+          // create/send failure leaves the landing composer mounted with its draft intact
+          // instead of stranding the user in an opened-but-unsent session.
+          try {
+            await refreshSessions(submitConn, { strict: true })
+          } catch (e) {
+            throw asPreAdmission('refreshSessions', e)
+          }
+          const caps = sendCaps(submitConn, writerOwnerKind)
+          const sendPromise = rpc(submitConn, 'turn.send', { sessionKey: createdKey, text, mode: 'prompt', clientMessageId, ...(caps ? { clientCaps: caps } : {}) })
+          void openSessionInStore(submitConn, submitHostId, createdKey).catch(() => undefined)
+          const outcome = await sendPromise
+          // Acked: enter the session only if THIS draft is still the current view —
+          // same generation token, same host, still unselected. A stale ack (user opened
+          // another session / started a newer draft and is typing) must never yank.
+          if (tokenStillCurrent()) {
+            await openSession(submitConn, submitHostId, createdKey).catch(() => undefined)
+          }
+          return outcome
         }
-        const caps = tuiInjectCaps(active.conn)
+        const caps = sendCaps(active.conn, writerOwnerKind)
         const send = () => rpc(active.conn, 'turn.send', { sessionKey, text, mode, clientMessageId, ...(caps ? { clientCaps: caps } : {}) })
         try {
           return await send()
@@ -511,7 +754,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       },
       onAbort: async () => {
         if (!active || !sessionKey) throw new Error('Chưa chọn phiên')
-        const caps = tuiInjectCaps(active.conn)
+        const caps = sendCaps(active.conn, writerOwnerKind)
         return rpc(active.conn, 'turn.abort', { sessionKey, ...(caps ? { clientCaps: caps } : {}) })
       },
       onDequeue: async () => {
@@ -533,7 +776,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         })
       },
     }),
-    [active, sessionKey, openSession, refreshSessions, slice?.selectedProjectId, newSessionModel],
+    [active, sessionKey, openSession, refreshSessions, slice?.selectedProjectId, slice?.projects, newSessionModel, draftThinking, writerOwnerKind],
   )
 
   const inspectorProps = {
@@ -580,17 +823,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     },
     onAgentSteer: async (text: string) => {
       if (!active || !sessionKey) return
-      const caps = tuiInjectCaps(active.conn)
+      const caps = sendCaps(active.conn, writerOwnerKind)
       await rpc(active.conn, 'turn.send', { sessionKey, text, mode: 'steer', clientMessageId: webMessageId(), ...(caps ? { clientCaps: caps } : {}) })
     },
     onAgentAbort: async () => {
       if (!active || !sessionKey) return
-      const caps = tuiInjectCaps(active.conn)
+      const caps = sendCaps(active.conn, writerOwnerKind)
       await rpc(active.conn, 'turn.abort', { sessionKey, ...(caps ? { clientCaps: caps } : {}) })
     },
     onAgentResume: async (text: string) => {
       if (!active || !sessionKey) return
-      const caps = tuiInjectCaps(active.conn)
+      const caps = sendCaps(active.conn, writerOwnerKind)
       await rpc(active.conn, 'turn.send', { sessionKey, text, mode: 'followUp', clientMessageId: webMessageId(), ...(caps ? { clientCaps: caps } : {}) })
     },
     conn: active?.conn ?? null,
@@ -731,6 +974,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           {!sessionKey && (
             <div className="empty-session">
               <Composer
+                key={`${activeHostId ?? ''}:draft:${draftGeneration}`}
+                draftIdentity={`${activeHostId ?? ''}:draft:${draftGeneration}`}
                 sessionKey={''}
                 running={false}
                 queue={{ steering: [], followUp: [] }}
@@ -738,14 +983,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 context={null}
                 usage={null}
                 model={newSessionModel}
-                thinking={null}
-                thinkingLevels={[]}
+                thinking={draftThinking}
+                thinkingLevels={draftThinkingLevels}
                 models={models}
                 onSetModel={async (modelId) => setNewSessionModel(modelId)}
-                onSetThinking={async () => {}}
+                onSetThinking={async (level) => setDraftThinking(level)}
                 actions={composerActions}
               />
             </div>
+          )}
+          {sessionKey && !timeline && (
+            <div className="session-loading" role="status">Đang tải phiên…</div>
           )}
           {sessionKey && timeline && (
             <>
@@ -765,7 +1013,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   },
                 }}
               />
-              <Timeline key={`${activeHostId}:${sessionKey}`} timeline={timeline} sessionKey={sessionKey} actions={timelineActions} pendingEcho={pendingEcho} onLoadOlder={async (sk, before) => {
+              <Timeline key={`${activeHostId}:${sessionKey}`} timeline={timeline} sessionKey={sessionKey} actions={timelineActions} pendingEcho={echoMatchesCurrent ? pendingEcho : null} onLoadOlder={async (sk, before) => {
                 if (!active) return
                 const initialTimeline = useWorkbench.getState().slices[active.hostId]?.timelines[sk]
                 const first = initialTimeline?.turns[0]?.anchor
@@ -796,7 +1044,6 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 running={timeline.state.running}
                 lastAnsweredAnchor={[...timeline.turns].reverse().find((t) => t.answer.trim())?.anchor ?? null}
                 userTexts={timeline.turns.slice(-50).map((t) => t.user.text)}
-                writerOwnerKind={writerOwnerKind}
                 queue={timeline.state.queue ?? { steering: [], followUp: [] }}
                 commands={commands}
                 context={sessionMeta.context}

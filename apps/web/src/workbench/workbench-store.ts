@@ -4,6 +4,7 @@ import { REMOTE_METHODS, type RemoteMethod, type MethodParams, type MethodResult
 import type { HostConnection, ConnState } from '../transport/host-connection'
 import { DisconnectedError, RpcRejectedError } from '../transport/host-connection'
 import { addUi, removeUi, prependOlder, applyAll, type SessionTimeline } from './timeline-store'
+import { normalizeSessionFileKey } from '@shared/session-file-key'
 
 /** Device-local memory of the deliberately chosen host (auto-selection never writes it). */
 export const LAST_HOST_KEY = 'li-web-last-host'
@@ -267,15 +268,21 @@ export async function openSessionInStore(
   // Standalone callers have no listener, so retain a direct fallback for them only.
   if (!conn.hasSessionOpenListener()) {
     const current = useWorkbench.getState().slices[hostId]?.timelines[sessionKey]
-    const next = applyOpenResult(current, opened.result)
+    const next = applyOpenResult(current, opened.result, sessionKey)
     if (next) useWorkbench.getState().setTimeline(hostId, sessionKey, next)
   }
   return opened
 }
 
-function applyOpenResult(current: SessionTimeline | undefined, result: OpenResult): SessionTimeline | null {
+function applyOpenResult(current: SessionTimeline | undefined, result: OpenResult, expectedSessionKey: string): SessionTimeline | null {
+  // UAT2 identity guard: the payload's own sessionKey must match the session this open was
+  // for. A subscribe/load race can deliver the previous session's snapshot for the newly
+  // selected session — applying it under the new key renders the old conversation there
+  // (owner UAT: selected Ê row, don-rac timeline, mixed tail). Discard; caller re-opens.
+  if (normalizeSessionFileKey(result.sessionKey) !== normalizeSessionFileKey(expectedSessionKey)) return null
   if (result.kind === 'snapshot' || result.resync) {
     return {
+      sessionKey: result.sessionKey,
       turns: result.turns ?? [],
       seq: result.seq,
       timelineGeneration: (current?.timelineGeneration ?? 0) + 1,
@@ -291,6 +298,7 @@ function applyOpenResult(current: SessionTimeline | undefined, result: OpenResul
   if (!replay.ok) return null
   return {
     ...replay.timeline,
+    sessionKey: result.sessionKey,
     seq: result.seq,
     timelineGeneration: replay.timeline.timelineGeneration,
     state: result.state,
@@ -309,6 +317,7 @@ export function connectStore(conn: HostConnection, hostId: string, store: { getS
   void hostId
   type ResyncState = { inFlight: boolean; attempts: number; buffered: EventPayload<'turn.patch'>['patches'] }
   const resyncing = new Map<string, ResyncState>()
+  const openMismatches = new Map<string, number>()
   const patchEnd = (patch: EventPayload<'turn.patch'>['patches'][number]): number =>
     patch.op === 'text.append' && patch.seqTo !== undefined ? patch.seqTo : patch.seq
   const finishResync = (sessionKey: string, result: MethodResult<'session.open'>): void => {
@@ -362,13 +371,23 @@ export function connectStore(conn: HostConnection, hostId: string, store: { getS
     },
     onSessionClosed: (sessionKey) => {
       resyncing.delete(sessionKey)
+      openMismatches.delete(sessionKey)
     },
     onSessionOpen: (sessionKey, result) => {
+      // UAT2: a payload naming a different session is a stale race artifact — never apply
+      // it under this key. Re-open for the correct snapshot, bounded so a persistently
+      // cross-wired host cannot spin RPCs; the view stays in its loading state meanwhile.
+      const mismatch = normalizeSessionFileKey(result.sessionKey) !== normalizeSessionFileKey(sessionKey)
+      if (!mismatch) openMismatches.delete(sessionKey)
       const current = store.getState().slices[H]?.timelines[sessionKey]
-      const next = applyOpenResult(current, result)
+      const next = applyOpenResult(current, result, sessionKey)
       if (next) {
         store.getState().setTimeline(H, sessionKey, next)
         finishResync(sessionKey, result)
+      } else if (mismatch) {
+        const count = (openMismatches.get(sessionKey) ?? 0) + 1
+        openMismatches.set(sessionKey, count)
+        if (count <= 2) requestSnapshot(sessionKey)
       } else {
         // Replay without a local baseline or with a sequence gap: request an un-cursored snapshot.
         requestSnapshot(sessionKey)
