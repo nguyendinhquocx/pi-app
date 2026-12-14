@@ -35,6 +35,10 @@ const SLOT_QUIET_MS = 60_000
  *  stamp-changed seed path must not bypass the watcher's 5s reread gate — a continuously
  *  written file re-reads its tail at most once per gate interval from this tick too. */
 const RAW_SEED_GATE_MS = 5_000
+/** Max age of the shared per-tick lease-registry snapshot before a rebuild (review F4): a long
+ *  tick (serial seed reads) must not keep serving a superseded lease generation — e.g. a
+ *  mid-tick handoff claim or owner settle — for the whole tick. */
+const LEASE_SNAPSHOT_MAX_AGE_MS = 5_000
 /** Rows refresh for the watcher's observation set (header scan only, no previews). */
 const ROWS_REFRESH_MS = 30_000
 /** Mid-turn tail + no file activity for this long ⇒ running only while a writer process is
@@ -405,6 +409,8 @@ export class SessionHub {
   private readonly owners = new Map<string, ResolvedOwner>()
   /** Lease-registry snapshot shared by watcher bulk refreshes (one scan per tick). */
   private leaseSnap: LeaseSnapshot | null = null
+  /** `now()` when `leaseSnap` was built; shared snapshots older than LEASE_SNAPSHOT_MAX_AGE_MS rebuild. */
+  private leaseSnapAt = 0
   /** Monotonic hub ownership epoch; bumps when a re-resolution changes the served answer. */
   private ownerEpochCounter = 0
   private agentDirCache: string | undefined
@@ -456,8 +462,7 @@ export class SessionHub {
   writerOwnerFor(sessionFile: string, opts?: { notifyOnFirst?: boolean; shared?: boolean }): WriterOwnerInfo {
     const key = normalizeSessionFileKey(sessionFile)
     const agentDir = this.agentDir()
-    const getLeaseSignal = (pathHash: string) =>
-      leaseSignalFromSnapshot(opts?.shared ? (this.leaseSnap ??= buildLeaseSnapshot(agentDir)) : (this.leaseSnap = buildLeaseSnapshot(agentDir)), pathHash)
+    const getLeaseSignal = (pathHash: string) => leaseSignalFromSnapshot(this.leaseSnapshot(opts?.shared), pathHash)
     const resolved = resolveWriterOwner(agentDir, sessionFile, getLeaseSignal)
     const prev = this.owners.get(key)
     if (prev && prev.signal === resolved.signal) return { ...prev.info, epoch: this.ownerEpochCounter }
@@ -880,7 +885,12 @@ export class SessionHub {
       externalWatchTrace('hub:' + entry.key, 'retry: no projectId (row missing, sessionProject failed)')
       return { status: 'retry' }
     }
-    const stamp = await this.historyStamp(entry.sessionFile)
+    // Stamp BEFORE the read (history-cache identity + committed rawItemsStamp) and AFTER it
+    // (derivation): an append landing during the ~100-300ms read is IN the returned items, so
+    // derivation/updatedAt/outcome must use the POST-read stamp of the items actually read
+    // (review F1). The pre-read stamp stays committed as rawItemsStamp, forcing one
+    // conservative re-read when the file moved mid-read (same discipline as seedRawItemsFromDisk).
+    const stampBefore = await this.historyStamp(entry.sessionFile)
     let h: HostSessionHistory
     try {
       h = await this.port.readHistory(projectId, entry.sessionFile)
@@ -895,13 +905,14 @@ export class SessionHub {
       externalWatchTrace('hub:' + entry.key, 'defer: slot event landed during read')
       return { status: 'deferred' }
     }
+    const stampAfter = await this.historyStamp(entry.sessionFile)
     // One read serves both consumers: raw items for running derivation, projected turns for diff.
     entry.rawItems = h.items
-    entry.rawItemsStamp = stamp.startsWith('nostat:') ? undefined : stamp
+    entry.rawItemsStamp = stampBefore.startsWith('nostat:') ? undefined : stampBefore
     entry.lastRawReadAt = this.now()
     const cached = this.history.get(entry.key)
-    const turns = cached && cached.stamp === stamp ? cached.turns : projectHistory(h.items, (tool) => this.port.toolCardFor(tool, projectId), { model: h.model, thinking: h.thinking })
-    if (!cached || cached.stamp !== stamp) this.setHistoryCache(entry.key, stamp, turns)
+    const turns = cached && cached.stamp === stampBefore ? cached.turns : projectHistory(h.items, (tool) => this.port.toolCardFor(tool, projectId), { model: h.model, thinking: h.thinking })
+    if (!cached || cached.stamp !== stampBefore) this.setHistoryCache(entry.key, stampBefore, turns)
 
     const current = this.mergedTurns(entry, turns)
     const baseline = entry.lastPublishedTurns
@@ -954,12 +965,12 @@ export class SessionHub {
         externalWatchTrace('hub:' + entry.key, `processed: bodies=${bodies.length} (turns=${current.length}, baseline=${baseline?.length ?? 'none'})`)
       }
     }
-    entry.updatedAt = stampEpochMs(stamp) || this.now()
-    const running = this.deriveExternalRunning(entry, stamp)
+    entry.updatedAt = stampEpochMs(stampAfter) || this.now()
+    const running = this.deriveExternalRunning(entry, stampAfter)
     this.applyExternalRunningState(entry, running)
     this.observeExternalCompletion(entry, projectId, current, baseline, structuralChange)
 
-    const outcomeAt = stampEpochMs(stamp) ?? this.now()
+    const outcomeAt = stampEpochMs(stampAfter) ?? this.now()
     const outcomeAge = this.now() - outcomeAt
     const freshFirstSeenTerminal = previousTailTerminal === undefined && tailOutcome !== null &&
       outcomeAge >= 0 && outcomeAge <= SETTLED_OUTCOME_FRESH_MS
@@ -1060,8 +1071,17 @@ export class SessionHub {
       const midTurnTail = !neverRead && externalMidTurnTail(entry.rawItems ?? [])
       if (!neverRead && !stampChangedLive && !midTurnTail && !entry.projector.sessionState.running && !entry.externalRunning) continue
       if (await this.skipForSlotActivity(entry)) continue
-      if ((neverRead || stampChangedLive) && !(await this.seedRawItemsFromDisk(entry))) continue
-      const stamp = stamps.get(entry.key) ?? (await this.historyStamp(entry.sessionFile))
+      let seededStamp: string | undefined
+      if (neverRead || stampChangedLive) {
+        const seeded = await this.seedRawItemsFromDisk(entry)
+        if (seeded === null) continue
+        seededStamp = seeded
+      }
+      // Post-seed stamp wins over the tick-start watcher stamp (review F1): the seed read may
+      // have straddled an append that the tick-start stamp predates, and derivation must use the
+      // mtime of the items actually seeded. Unseeded entries keep the watcher stamp (their
+      // cached items predate the poll, so the comparison stays conservative).
+      const stamp = seededStamp ?? stamps.get(entry.key) ?? (await this.historyStamp(entry.sessionFile))
       // Slot may have become active while the awaits above were in flight: re-check before
       // deriving/publishing so a stale disk tail cannot clobber fresh slot state (the
       // onExternalChange path has the equivalent recheck after its read).
@@ -1077,13 +1097,15 @@ export class SessionHub {
 
   /** One-shot disk read so the watch tick can derive running from the real tail of an entry
    *  that was never externally reconciled (or whose file moved since the last raw read).
-   *  False (retry next tick) when unreadable. On success the observed stamp is committed so
-   *  the stamp-changed re-read fires at most once per new stamp. */
-  private async seedRawItemsFromDisk(entry: Entry): Promise<boolean> {
+   *  Returns the POST-read stamp for this tick's derivation (review F1), or null (retry next
+   *  tick) when unreadable. On success the pre-read stamp is committed as rawItemsStamp so
+   *  the stamp-changed re-read fires at most once per new stamp (and once more, conservatively,
+   *  when the file moved during the read). */
+  private async seedRawItemsFromDisk(entry: Entry): Promise<string | null> {
     const projectId = this.rows.get(entry.key)?.projectId ?? (await this.port.sessionProject(entry.sessionFile).catch(() => null))
     if (!projectId) {
       externalWatchTrace('hub:' + entry.key, 'retry: no projectId (rawItems seed)')
-      return false
+      return null
     }
     try {
       // Stamp BEFORE the read (review batch 4A): an append landing during the read must not
@@ -1096,10 +1118,10 @@ export class SessionHub {
         ? undefined
         : stampBefore === stampAfter ? stampAfter : stampBefore
       entry.lastRawReadAt = this.now()
-      return true
+      return stampAfter
     } catch {
       externalWatchTrace('hub:' + entry.key, 'retry: readHistory threw (rawItems seed, torn tail?)')
-      return false
+      return null
     }
   }
 
@@ -1118,12 +1140,31 @@ export class SessionHub {
    * OR a writer process is still alive — long thinking and long tool calls append nothing,
    * so file silence alone cannot prove death. No live writer + stale file ⇒ idle, so a
    * crash mid-turn never sticks at running. Re-evaluated on every tick, never sticky.
+   *
+   * The lease heartbeat `writer_state` is deliberately NOT trusted here: it keys off the
+   * agent-run flag only, so it reads idle during a manual compaction drain and from a
+   * pre-turn beat — indistinguishable hub-side from genuine idle. Trusting it would trade
+   * stuck-running for false-idle. Known residual: a completed `compaction` leaf against a
+   * live-but-idle TUI stays running until the writer exits; closing that needs an SDK-side
+   * compaction/drain-aware signal, not a hub-side guess.
    */
   private deriveExternalRunning(entry: Entry, stamp: string, opts?: { shared?: boolean }): boolean {
     if (!externalMidTurnTail(entry.rawItems ?? [])) return false
     const mtimeMs = stampEpochMs(stamp)
     if (mtimeMs !== undefined && this.now() - mtimeMs <= EXTERNAL_RUNNING_BACKSTOP_MS) return true
     return this.hasLiveExternalWriter(entry, opts?.shared)
+  }
+
+  /** Lease-registry snapshot: plain reads always rebuild; shared (watcher-tick) reads reuse one
+   *  scan per tick but rebuild once it ages past LEASE_SNAPSHOT_MAX_AGE_MS, so a long tick cannot
+   *  keep signing derivations with a superseded generation (review F4). Explicit `leaseSnap = null`
+   *  invalidations (tick start, bridge-discovery change, fast-path) always force the rebuild. */
+  private leaseSnapshot(shared?: boolean): LeaseSnapshot {
+    if (!shared || this.leaseSnap === null || this.now() - this.leaseSnapAt > LEASE_SNAPSHOT_MAX_AGE_MS) {
+      this.leaseSnap = buildLeaseSnapshot(this.agentDir())
+      this.leaseSnapAt = this.now()
+    }
+    return this.leaseSnap
   }
 
   /** Writer liveness for the running heuristic: a resolved tui/worker owner whose pid is
@@ -1159,6 +1200,7 @@ export class SessionHub {
 
   private async loadRows(projectId: string): Promise<HostSessionRow[]> {
     const rows = await this.port.listSessions(projectId)
+    let desktopListChanged = false
     const fresh = new Set<string>()
     for (const r of rows) {
       const key = normalizeSessionFileKey(r.sessionFile)
@@ -1171,6 +1213,10 @@ export class SessionHub {
         this.removedDirty.delete(key)
         this.markDirty(key)
       }
+      // Desktop only needs to re-list when the visible session set or title changes. updatedAt
+      // advances with transcript appends (the quiet row scan runs every 30s), and firstMessage
+      // is not part of the membership/title invalidation contract.
+      if (!previous || previous.title !== r.title) desktopListChanged = true
     }
     // Prune this project's rows whose file vanished and tell list subscribers; otherwise their
     // cached inbox keeps deleted sessions forever even though the watcher stopped stat-ing them.
@@ -1184,12 +1230,17 @@ export class SessionHub {
         this.rows.delete(k)
         this.owners.delete(k)
         this.dirty.delete(k)
+        desktopListChanged = true
         if (this.listWatchers.size) {
           this.removedDirty.set(k, projectId)
           this.scheduleListFlush()
         }
       }
     }
+    // The external-file watcher updates timelines, not the desktop session index. Notify once
+    // per project scan when rows changed; renderer refreshes only that workspace. Keeping this
+    // at the row-scan boundary avoids re-listing on every transcript-file append.
+    if (desktopListChanged) this.port.notifySessionsChanged(projectId)
     return rows.map((r) => ({ ...r, projectId }))
   }
 

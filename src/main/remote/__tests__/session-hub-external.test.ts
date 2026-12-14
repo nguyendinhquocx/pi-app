@@ -105,6 +105,10 @@ async function reconcile(file: string) {
   return result.status === 'processed' ? result.signal ?? null : null
 }
 
+async function refreshRowsQuiet(): Promise<void> {
+  await (hub as unknown as { refreshRowsQuiet(): Promise<void> }).refreshRowsQuiet()
+}
+
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'lix-hub-ext-'))
   host = new FakeHost({ projects: [dir] })
@@ -115,8 +119,17 @@ beforeEach(async () => {
   clock = 1000
 })
 
-/** Write an open lease for `file` under the fake agent dir (pidAlive rides on process.pid). */
-async function writeLease(file: string, pid: number): Promise<void> {
+/** Terminal turn + persisted compaction entry as the tail (a completed compaction appends this). */
+function mkCompactionTailItems(): HostTimelineItem[] {
+  const items = mkItems([{ user: 'hi', answer: 'done' }])
+  items.push({ id: 'h-compaction', type: 'compaction', text: 'summary', timestamp: 2000 })
+  return items
+}
+
+/** Write an open lease for `file` under the fake agent dir (pidAlive rides on process.pid).
+ *  `heartbeatAtMs` writes the SDK heartbeat field; omitting it models a non-strict owner
+ *  (or a heartbeat that never landed) whose `writer_state` proves nothing about recency. */
+async function writeLease(file: string, pid: number, opts?: { writerState?: string; heartbeatAtMs?: number; processStartUtc?: string }): Promise<void> {
   const leasesDir = join(dir, 'agent', 'session-open-leases', 'leases')
   await mkdir(leasesDir, { recursive: true })
   await writeFile(join(leasesDir, 'lease-1.json'), JSON.stringify({
@@ -127,11 +140,12 @@ async function writeLease(file: string, pid: number): Promise<void> {
     build_hash: 'build',
     opened_at: '2026-12-10T00:00:00.000000Z',
     pid,
-    process_start_utc: 'UNKNOWN',
+    process_start_utc: opts?.processStartUtc ?? 'UNKNOWN',
     lease_state: 'open',
     owner_kind: 'lix-worker',
     owner_epoch: 1,
-    writer_state: 'idle',
+    writer_state: opts?.writerState ?? 'idle',
+    ...(opts?.heartbeatAtMs !== undefined ? { heartbeat_utc: new Date(opts.heartbeatAtMs).toISOString() } : {}),
   }), 'utf8')
 }
 
@@ -140,6 +154,127 @@ afterEach(async () => {
   hub.disposeExternalWatch()
   host.dispose()
   await rm(dir, { recursive: true, force: true })
+})
+
+describe('SessionHub external session-list invalidation', () => {
+  it('notifies the desktop once when external sessions are added, even with no remote list watcher', async () => {
+    await hub.listSummaries(dir) // establish an empty-row baseline
+    expect(host.calls.sessionsNotified).toEqual([])
+
+    const file = await addSession(mkItems([{ user: 'new TUI session', answer: 'hello' }]), 1000)
+    await hub.listSummaries(dir)
+    expect(host.calls.sessionsNotified).toEqual([dir])
+
+    host.sessions.delete(file)
+    await hub.listSummaries(dir)
+    expect(host.calls.sessionsNotified).toEqual([dir, dir])
+  })
+
+  it('coalesces existing title changes into one project-scoped desktop refresh', async () => {
+    const first = await addSession(mkItems([{ user: 'first', answer: 'hello' }]), 1000)
+    const second = await addSession(mkItems([{ user: 'second', answer: 'hello' }]), 1000)
+    await hub.listSummaries(dir)
+    host.calls.sessionsNotified.length = 0
+
+    const firstSession = host.sessions.get(first)
+    const secondSession = host.sessions.get(second)
+    if (!firstSession || !secondSession) throw new Error('test sessions missing')
+    firstSession.row.title = 'renamed first'
+    secondSession.row.title = 'renamed second'
+    await refreshRowsQuiet()
+
+    expect(host.calls.sessionsNotified).toEqual([dir])
+    await refreshRowsQuiet()
+    expect(host.calls.sessionsNotified).toEqual([dir])
+  })
+
+  it('does not notify for an unchanged empty workspace', async () => {
+    await hub.listSummaries(dir)
+    await hub.listSummaries(dir)
+
+    expect(host.calls.sessionsNotified).toEqual([])
+  })
+
+  it('does not re-list for transcript appends whose only session-row change is updatedAt', async () => {
+    const file = await addSession(mkItems([{ user: 'existing', answer: 'first' }]), 1000)
+    await hub.listSummaries(dir)
+    host.calls.sessionsNotified.length = 0
+
+    await touch(file, mkItems([{ user: 'existing', answer: 'updated transcript' }]), 2000)
+    const session = host.sessions.get(file)
+    if (!session) throw new Error('test session missing')
+    // Production listSessions derives updatedAt from the last message timestamp, so an append
+    // changes the row even though its membership/title are unchanged.
+    session.row.updatedAt = 2000
+    await refreshRowsQuiet()
+
+    expect(host.calls.sessionsNotified).toEqual([])
+  })
+
+  it('does not re-list for firstMessage-only row changes', async () => {
+    const file = await addSession(mkItems([{ user: 'existing', answer: 'first' }]), 1000)
+    await hub.listSummaries(dir)
+    host.calls.sessionsNotified.length = 0
+
+    const session = host.sessions.get(file)
+    if (!session) throw new Error('test session missing')
+    session.row.firstMessage = 'changed preview'
+    await refreshRowsQuiet()
+
+    expect(host.calls.sessionsNotified).toEqual([])
+  })
+
+  it('does not emit desktop refreshes when overlapping list scans with updatedAt changes resolve out of order', async () => {
+    await addSession(mkItems([{ user: 'existing', answer: 'first' }]), 1000)
+    await hub.listSummaries(dir)
+    host.calls.sessionsNotified.length = 0
+
+    const rows = await host.listSessions(dir)
+    const olderRows = rows.map((row) => ({ ...row, updatedAt: 2000 }))
+    const newerRows = rows.map((row) => ({ ...row, updatedAt: 3000 }))
+    let resolveOlder: ((value: typeof rows) => void) | undefined
+    let resolveNewer: ((value: typeof rows) => void) | undefined
+    let calls = 0
+    host.listSessions = async () => {
+      calls++
+      return new Promise<typeof rows>((resolve) => {
+        if (calls === 1) resolveOlder = resolve
+        else resolveNewer = resolve
+      })
+    }
+
+    const olderScan = hub.listSummaries(dir)
+    const newerScan = hub.listSummaries(dir)
+    expect(calls).toBe(2)
+    resolveNewer?.(newerRows)
+    await newerScan
+    resolveOlder?.(olderRows)
+    await olderScan
+
+    expect(host.calls.sessionsNotified).toEqual([])
+  })
+
+  it('skips an overlapping quiet refresh for the same workspace', async () => {
+    const file = await addSession(mkItems([{ user: 'existing', answer: 'first' }]), 1000)
+    await hub.listSummaries(dir)
+    host.calls.sessionsNotified.length = 0
+
+    const rows = await host.listSessions(dir)
+    let calls = 0
+    let resolveRows: ((value: typeof rows) => void) | undefined
+    host.listSessions = async () => {
+      calls++
+      return new Promise<typeof rows>((resolve) => { resolveRows = resolve })
+    }
+
+    const first = refreshRowsQuiet()
+    const overlapping = refreshRowsQuiet()
+    expect(calls).toBe(1) // the per-project refreshing guard drops the overlapping timer tick
+
+    resolveRows?.(rows.map((row) => row.sessionFile === file ? { ...row, title: 'renamed during scan' } : row))
+    await Promise.all([first, overlapping])
+    expect(host.calls.sessionsNotified).toEqual([dir])
+  })
 })
 
 describe('SessionHub external reconcile', () => {
@@ -430,6 +565,148 @@ describe('SessionHub external reconcile', () => {
       clock = 1000 + 10 * 60_000
       const signal = await reconcile(file)
       expect(signal?.running).toBe(false)
+    })
+
+    // Regression (UAT 2026-12-14): a completed compaction leaves a `compaction` leaf; the
+    // derivation reads it as mid-turn while the file is fresh or the writer pid lives, so a
+    // compaction leaf against a live-but-idle TUI pins at running (known residual). The lease
+    // heartbeat is deliberately NOT trusted to settle it: SDK writer_state keys off the agent
+    // run only, so it reads idle during a manual compaction drain exactly like genuine idle —
+    // trusting it trades stuck-running for false-idle. Closing this needs an SDK-side
+    // compaction/drain-aware signal. The tests below pin that the heartbeat changes nothing.
+
+    it('compaction leaf + idle heartbeat predating the append (compaction still generating) stays running', async () => {
+      const file = await addSession(mkCompactionTailItems(), 100_000)
+      await writeLease(file, process.pid, { writerState: 'idle', heartbeatAtMs: 99_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 105_000 // heartbeat is fresh (6s) but was emitted BEFORE the entry landed: untrusted
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+    })
+
+    it('compaction leaf + absent heartbeat (non-strict owner) fails closed to running on a stale mtime', async () => {
+      const file = await addSession(mkCompactionTailItems(), 1000)
+      await writeLease(file, process.pid) // writer_state idle, no heartbeat_utc: recency unprovable
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 601_000
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+    })
+
+    it('compaction leaf + stale idle heartbeat is not trusted blindly (stays running)', async () => {
+      const file = await addSession(mkCompactionTailItems(), 1000)
+      await writeLease(file, process.pid, { writerState: 'idle', heartbeatAtMs: 2000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 601_000 // heartbeat age ~10min >> 3 heartbeat intervals: dead writer timer, prove nothing
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+    })
+
+    it('compaction leaf + fresh running heartbeat stays running (auto-compaction willRetry)', async () => {
+      const file = await addSession(mkCompactionTailItems(), 1000)
+      await writeLease(file, process.pid, { writerState: 'running', heartbeatAtMs: 596_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 601_000
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+    })
+
+    it('long tool tail + fresh running heartbeat stays running past the backstop (no false idle)', async () => {
+      const file = await addSession(mkItems([{ user: 'work', answer: undefined, tools: ['bash'] }]), 1000)
+      await writeLease(file, process.pid, { writerState: 'running', heartbeatAtMs: 596_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 601_000
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+    })
+
+    it('pre-turn idle heartbeat does not false-idle a fresh tool tail (startup-to-first-heartbeat race)', async () => {
+      const file = await addSession(mkItems([{ user: 'work', answer: undefined, tools: ['bash'] }]), 100_000)
+      await writeLease(file, process.pid, { writerState: 'idle', heartbeatAtMs: 99_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 105_000 // turn appended at 100_000; the last heartbeat predates it and says idle
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(true)
+    })
+
+    it('aborted assistant tail is idle even with a live writer reporting running', async () => {
+      const items = mkItems([{ user: 'hi', answer: 'partial' }])
+      items.at(-1)!.stopReason = 'aborted'
+      const file = await addSession(items, 1000)
+      await writeLease(file, process.pid, { writerState: 'running', heartbeatAtMs: 596_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 601_000
+      const signal = await reconcile(file)
+      expect(signal?.running).toBe(false)
+    })
+
+    it('lease heartbeat never overrides slot ownership (slot deferral wins)', async () => {
+      const file = await addSession(mkItems([{ user: 'hi', answer: 'hello' }]), 1000)
+      await writeLease(file, process.pid, { writerState: 'idle', heartbeatAtMs: 3000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      await reconcile(file) // seed baseline (terminal tail, idle)
+      clock = 1000
+      hub.onAppEvent(slotEvent(file, { type: 'run', phase: 'running' })) // slot owns the session now
+      clock = 4000
+      await touch(file, mkCompactionTailItems(), 2500)
+      expect(await reconcile(file)).toBeNull() // deferred to the slot, heartbeat does not clobber it
+      const key = normalizeSessionFileKey(file)
+      const summary = (await hub.listSummaries(dir)).find((s) => s.sessionKey === key)
+      expect(summary?.status).toBe('running')
+    })
+
+    // F1 regression: an append landing BETWEEN the pre-read stat and readHistory must not be
+    // settled by an idle beat emitted during generation (before that append). Derivation has
+    // to compare the beat against the POST-read mtime of the items it actually derived from.
+    it('append during readHistory is not settled by a pre-append idle beat (onExternalChange post-read stamp)', async () => {
+      const file = await addSession(mkItems([{ user: 'hi', answer: 'done' }]), 1000)
+      await writeLease(file, process.pid, { writerState: 'idle', heartbeatAtMs: 99_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      const original = host.readHistory.bind(host)
+      host.readHistory = async () => {
+        // Compaction entry lands while the hub is mid-read; the read returns it.
+        await touch(file, mkCompactionTailItems(), 100_000)
+        return { items: mkCompactionTailItems(), model: 'm', thinking: 'high' }
+      }
+      try {
+        clock = 105_000 // beat age 6s (fresh) but predates the append at 100_000
+        const signal = await reconcile(file)
+        expect(signal?.running).toBe(true)
+      } finally {
+        host.readHistory = original
+      }
+    })
+
+    it('append during the tick seed read is not settled by a pre-append idle beat (onWatchTick post-seed stamp)', async () => {
+      const file = await addSession(mkItems([{ user: 'hi', answer: 'done' }]), 1000)
+      await writeLease(file, process.pid, { writerState: 'idle', heartbeatAtMs: 99_000 })
+      const client = new FakeClient('c1')
+      await hub.open(client, file)
+      clock = 3000
+      expect((await reconcile(file))?.running).toBe(false) // terminal seed, stamp=1000:...
+      const original = host.readHistory.bind(host)
+      host.readHistory = async () => {
+        await touch(file, mkCompactionTailItems(), 100_000)
+        return { items: mkCompactionTailItems(), model: 'm', thinking: 'high' }
+      }
+      try {
+        clock = 105_000
+        // Watcher stamp predates the append (poll captured it before the seed read straddled it).
+        const stamps = new Map([[normalizeSessionFileKey(file), '5000:999']])
+        const ticks = await hub.onWatchTick(stamps)
+        expect(ticks).toEqual([{ sessionFile: file, running: true }])
+      } finally {
+        host.readHistory = original
+      }
     })
 
     it('watch tick derives running from the real tail for an entry never externally read', async () => {
