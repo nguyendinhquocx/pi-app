@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,18 +36,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.scrollBy
+import androidx.compose.ui.semantics.scrollToIndex
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -75,6 +84,7 @@ import dev.pi.remote.app.ui.verbFor
 import dev.pi.remote.net.HostConnection
 import dev.pi.remote.protocol.SessionSummary
 import dev.pi.remote.text.formatClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -110,6 +120,7 @@ fun InboxScreen(repo: RemoteRepository, onOpen: (String) -> Unit, onHosts: () ->
         if (shared != null) Banner(stringResource(R.string.share_pending), stringResource(R.string.share_discard)) { repo.takeShare() }
         InboxContent(
             hostName = active?.hostName.orEmpty(),
+            scrollStateKey = active?.hostId.orEmpty(),
             connection = connection,
             inbox = inbox,
             canCreate = canCreate,
@@ -222,6 +233,23 @@ fun sessionMatchesQuery(s: SessionSummary, rawQuery: String): Boolean {
     return normalizeSearchText(s.title).contains(q) || normalizeSearchText(s.preview.orEmpty()).contains(q)
 }
 
+/** The failed status already conveys the outcome; hide its generic duplicate preview in inbox. */
+internal fun inboxRowPreview(s: SessionSummary): String? =
+    s.preview?.takeUnless { s.status == "failed" && it.trim().lowercase() in setOf("error", "failed") }
+
+/** scrollToItem(0) that no-ops instead of throwing when the list has not laid out / shrank. */
+private suspend fun LazyListState.scrollToTopSafely() {
+    try {
+        scrollToItem(0)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: IndexOutOfBoundsException) {
+        // No items laid out yet: the list starts at the top by construction.
+    } catch (e: IllegalArgumentException) {
+        // Some Compose versions require() on a stale index instead of throwing IOOBE.
+    }
+}
+
 /** Stateless inbox (also used by screenshot tests). */
 @Composable
 fun InboxContent(
@@ -239,22 +267,131 @@ fun InboxContent(
     refreshing: Boolean = false,
     onRefresh: () -> Unit = {},
     modifier: Modifier = Modifier.fillMaxSize(),
+    listState: LazyListState = remember { LazyListState() },
+    scrollStateKey: String = hostName,
 ) {
-    var filter by rememberSaveable { mutableStateOf<String?>(null) }
-    var searchOpen by rememberSaveable { mutableStateOf(true) }
-    var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    var filter by remember { mutableStateOf<String?>(null) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf(TextFieldValue("")) }
     val queryText = query.text
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(searchOpen) { if (searchOpen) focusRequester.requestFocus() }
+    // Keep the old visual pill (text line + 9dp vertical padding on each side); the clear
+    // control gets a separate 48dp target that may extend outside that visual surface.
+    val searchSurfaceHeight = (Pi.t.secondary.lineHeight.value * LocalDensity.current.fontScale).dp + 18.dp
+    val searchTargetHeight = maxOf(48.dp, searchSurfaceHeight)
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    LaunchedEffect(searchOpen) {
+        if (searchOpen) {
+            focusRequester.requestFocus()
+        } else {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        }
+    }
     val collapsed = remember { mutableStateMapOf<String, Boolean>() }
     val byProject = grouping == "project"
     val temporaryIds = inbox.projects.filter { it.temporary }.map { it.id }.toSet()
     val regular = inbox.projects.filter { !it.temporary }
+    // A filter pointing at a project gone from this host's snapshot (removed project,
+    // last temporary chat ended) would strand the list empty with no chip row to escape
+    // through; treat it as unfiltered and clear the stored value in an effect below.
+    val staleFilter = inbox.loaded && filter != null && filter !in regular.map { it.id } && !(filter == TEMPORARY && temporaryIds.isNotEmpty())
+    val effectiveFilter = if (staleFilter) null else filter
     val sessions = inbox.sessions.filter {
-        byProject || filter == null || (if (filter == TEMPORARY) it.projectId in temporaryIds else it.projectId == filter)
+        byProject || effectiveFilter == null || (if (effectiveFilter == TEMPORARY) it.projectId in temporaryIds else it.projectId == effectiveFilter)
     }
     val searched = if (queryText.isBlank()) sessions else sessions.filter { sessionMatchesQuery(it, queryText) }
     val running = searched.filter { it.status == "running" }
+    // Deliberate-scroll detection is deliberately simple, and everything here is plain
+    // remember (per navigation entry, never saveable): exit + return is a fresh entry at
+    // the top, not a restore. Record user scroll ONLY at genuine input dispatch points
+    // where the list actually consumed movement:
+    // - nested-scroll postScroll from a UserInput/Wheel source (drag/fling/wheel), and
+    // - the semantics scroll actions below (TalkBack/a11y scroll), gated on consuming
+    //   (out-of-range index or unconsumed delta is a no-op returning false, like LazyList).
+    // Programmatic scrolls, data churn and row focus-gain are NOT user scroll: focus can
+    // land on an already-visible row without scrolling (dpad/tab/mouse, focus restore),
+    // so it must never suppress the entry correction. Known gap: dpad/TalkBack focus
+    // navigation that only bringIntoView-scrolls reaches neither detector — device smoke
+    // still owed there; functionality is preserved, no proof claimed.
+    var userScrolled by remember { mutableStateOf(false) }
+    var lastHostKey by remember { mutableStateOf(scrollStateKey) }
+    val scrollScope = rememberCoroutineScope()
+    val userScrollEffects = remember(listState) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if ((source == NestedScrollSource.UserInput || source == NestedScrollSource.Wheel) && consumed.y != 0f) {
+                    userScrolled = true
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val userScrollSemantics = Modifier.semantics {
+        scrollToIndex { index ->
+            if (index !in 0 until listState.layoutInfo.totalItemsCount) {
+                false
+            } else {
+                val movesViewport = index != listState.firstVisibleItemIndex || listState.firstVisibleItemScrollOffset != 0
+                scrollScope.launch {
+                    try {
+                        // Re-check at execution time: a snapshot may have shrunk the list since
+                        // the action, and scrollToItem throws on a stale index.
+                        if (index < listState.layoutInfo.totalItemsCount) {
+                            listState.scrollToItem(index)
+                            if (movesViewport) userScrolled = true
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IndexOutOfBoundsException) {
+                        // Stale a11y index after a shrink: no-op instead of crashing.
+                    } catch (e: IllegalArgumentException) {
+                        // Some Compose versions require() on a stale index instead.
+                    }
+                }
+                true
+            }
+        }
+        scrollBy { _, deltaY ->
+            if (deltaY == 0f || (deltaY > 0f && !listState.canScrollForward) || (deltaY < 0f && !listState.canScrollBackward)) {
+                false
+            } else {
+                // dispatchRawDelta returns the consumed portion of the delta.
+                val consumed = listState.dispatchRawDelta(deltaY)
+                if (consumed != 0f) userScrolled = true
+                consumed != 0f
+            }
+        }
+    }
+    // Every entry starts at the top (Running above Today when present), whatever position
+    // a restored LazyListState or a previous visit left behind.
+    LaunchedEffect(Unit) { listState.scrollToTopSafely() }
+    LaunchedEffect(scrollStateKey) {
+        // An empty key means the host has not resolved yet (cold start / restore): never
+        // a host switch, never a reset. A real switch between two resolved hosts starts
+        // fresh at the new host's top with no per-host UI state carried over (a foreign
+        // project id would strand the new host empty). A switch that happened while
+        // disposed needs no branch: re-entry composed fresh state and the entry effect
+        // above already put the list at the top.
+        if (scrollStateKey.isNotEmpty()) {
+            if (lastHostKey.isNotEmpty() && lastHostKey != scrollStateKey) {
+                userScrolled = false
+                filter = null
+                query = TextFieldValue("")
+                collapsed.clear()
+                searchOpen = false
+                listState.scrollToTopSafely()
+            }
+            lastHostKey = scrollStateKey
+        }
+    }
+    LaunchedEffect(running.isNotEmpty()) {
+        if (running.isNotEmpty() && !userScrolled) listState.scrollToTopSafely()
+    }
+    LaunchedEffect(staleFilter) {
+        if (staleFilter) filter = null
+    }
     // Everything else (idle / needsInput / failed) falls into the normal time/project groups.
     val rest = searched.filter { it.status != "running" }
     val online = connection is HostConnection.State.Ready
@@ -283,20 +420,33 @@ fun InboxContent(
         if (searchOpen) {
             val searchLabel = stringResource(R.string.inbox_search)
             val clearLabel = stringResource(R.string.inbox_search_clear)
-            Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp)) {
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Pi.c.surface).padding(start = 12.dp, end = 4.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        if (queryText.isEmpty()) Text(searchLabel, style = Pi.t.secondary.copy(color = Pi.c.fg3))
-                        BasicTextField(
-                            query, { query = it }, textStyle = Pi.t.secondary.copy(color = Pi.c.fg), cursorBrush = SolidColor(Pi.c.fg), singleLine = true,
-                            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
-                                .onFocusChanged { if (it.isFocused) query = query.copy(selection = TextRange(query.text.length)) }
-                                .semantics { contentDescription = searchLabel },
-                        )
-                    }
-                    if (queryText.isNotEmpty()) {
-                        Box(Modifier.size(36.dp).clickable(role = Role.Button) { query = TextFieldValue("") }.semantics { contentDescription = clearLabel }, contentAlignment = Alignment.Center) {
-                            PiIcon(PiIcons.X, Pi.c.fg3, 16.dp)
+            Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).height(searchTargetHeight).testTag("inbox-search-hit-area")) {
+                Box(
+                    Modifier.fillMaxWidth().height(searchSurfaceHeight).align(Alignment.Center)
+                        .clip(RoundedCornerShape(10.dp)).background(Pi.c.surface).testTag("inbox-search-surface"),
+                )
+                Row(
+                    Modifier.fillMaxWidth().height(searchTargetHeight).align(Alignment.Center).padding(start = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicTextField(
+                        query, { query = it }, textStyle = Pi.t.secondary.copy(color = Pi.c.fg), cursorBrush = SolidColor(Pi.c.fg), singleLine = true,
+                        modifier = Modifier.weight(1f).height(searchTargetHeight).focusRequester(focusRequester)
+                            .semantics { contentDescription = searchLabel }.testTag("inbox-search-input"),
+                        decorationBox = { inner ->
+                            Box(Modifier.fillMaxWidth().height(searchTargetHeight), contentAlignment = Alignment.CenterStart) {
+                                if (queryText.isEmpty()) Text(searchLabel, style = Pi.t.secondary.copy(color = Pi.c.fg3))
+                                inner()
+                            }
+                        },
+                    )
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        if (queryText.isNotEmpty()) {
+                            Box(
+                                Modifier.fillMaxSize().clickable(role = Role.Button) { query = TextFieldValue("") }
+                                    .semantics { contentDescription = clearLabel }.testTag("inbox-search-clear"),
+                                contentAlignment = Alignment.Center,
+                            ) { PiIcon(PiIcons.X, Pi.c.fg3, 16.dp) }
                         }
                     }
                 }
@@ -304,16 +454,19 @@ fun InboxContent(
         }
         if (!byProject && inbox.projects.size > 1) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                FilterTab(stringResource(R.string.inbox_all), filter == null) { filter = null }
-                for (p in regular) FilterTab(p.name, filter == p.id) { filter = p.id }
-                if (temporaryIds.isNotEmpty()) FilterTab(stringResource(R.string.temporary_chats), filter == TEMPORARY) { filter = TEMPORARY }
+                FilterTab(stringResource(R.string.inbox_all), effectiveFilter == null) { filter = null }
+                for (p in regular) FilterTab(p.name, effectiveFilter == p.id) { filter = p.id }
+                if (temporaryIds.isNotEmpty()) FilterTab(stringResource(R.string.temporary_chats), effectiveFilter == TEMPORARY) { filter = TEMPORARY }
             }
             Hairline()
         }
         PullRefresh(refreshing, onRefresh, Modifier.fillMaxSize()) {
             if (searched.isEmpty()) {
                 // Scrollable so the empty state can be pulled too.
-                LazyColumn(Modifier.fillMaxSize()) {
+                LazyColumn(
+                    Modifier.fillMaxSize().nestedScroll(userScrollEffects).then(userScrollSemantics).testTag("inbox-session-list"),
+                    state = listState,
+                ) {
                     item("empty") {
                         Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
                             if (!inbox.loaded && online) Spinner(Pi.c.fg3, 18.dp) else Text(stringResource(if (queryText.isNotBlank()) R.string.inbox_no_match else R.string.inbox_empty), style = Pi.t.secondary.copy(color = Pi.c.fg3))
@@ -322,7 +475,10 @@ fun InboxContent(
                 }
                 return@PullRefresh
             }
-            LazyColumn(Modifier.fillMaxSize()) {
+            LazyColumn(
+                Modifier.fillMaxSize().nestedScroll(userScrollEffects).then(userScrollSemantics).testTag("inbox-session-list"),
+                state = listState,
+            ) {
                 if (running.isNotEmpty()) {
                     item("h-run") { SectionLabel("${stringResource(R.string.inbox_running)} · ${running.size}") }
                     items(running, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = true) }
@@ -360,7 +516,7 @@ fun InboxContent(
                     val buckets = rest.groupBy { dayBucket(it.updatedAt, now) }.toSortedMap()
                     for ((b, list) in buckets) {
                         item("d-$b") { SectionLabel(dayLabels[b]) }
-                        items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = filter == null) }
+                        items(list, key = { it.sessionKey }) { SessionRow(it, now, onOpen, showProject = effectiveFilter == null) }
                     }
                 }
                 item("bottom") { Spacer(Modifier.height(24.dp)) }
@@ -395,11 +551,11 @@ private fun FilterTab(label: String, selected: Boolean, onClick: () -> Unit) {
 @Composable
 private fun SessionRow(s: SessionSummary, now: Long, onOpen: (String) -> Unit, showProject: Boolean = true) {
     val temporaryLabel = stringResource(R.string.temporary_chats)
+    val preview = inboxRowPreview(s)
     Row(Modifier.fillMaxWidth().clickable(role = Role.Button) { onOpen(s.sessionKey) }.padding(horizontal = 18.dp, vertical = 11.dp)) {
         Box(Modifier.width(14.dp).padding(top = 3.dp), contentAlignment = Alignment.TopCenter) {
             when (s.status) {
                 "needsInput" -> PiIcon(PiIcons.Question, Pi.c.warn, 14.dp)
-                "failed" -> PiIcon(PiIcons.Alert, Pi.c.bad, 14.dp)
                 "running" -> Spinner(Pi.c.blue, 14.dp)
                 else -> Unit
             }
@@ -417,9 +573,9 @@ private fun SessionRow(s: SessionSummary, now: Long, onOpen: (String) -> Unit, s
                     val live = s.live?.takeIf { it.isNotEmpty() }?.let { "${s.liveCategory?.let { c -> verbFor(c) } ?: ""} $it".trim() } ?: "Thinking"
                     ShimmerText(live, Pi.t.secondary)
                 }
-                "needsInput" -> s.preview?.let { Text("${stringResource(R.string.status_needs)}：$it", style = Pi.t.secondary.copy(color = Pi.c.warn), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                "failed" -> s.preview?.let { Text(it, style = Pi.t.secondary.copy(color = Pi.c.bad), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                else -> s.preview?.let { Text(it, style = Pi.t.secondary.copy(color = Pi.c.fg3), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                "needsInput" -> preview?.let { Text("${stringResource(R.string.status_needs)}：$it", style = Pi.t.secondary.copy(color = Pi.c.warn), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                "failed" -> preview?.let { Text(it, style = Pi.t.secondary.copy(color = Pi.c.bad), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                else -> preview?.let { Text(it, style = Pi.t.secondary.copy(color = Pi.c.fg3), maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
             val project = when {
                 !showProject -> ""
