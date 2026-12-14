@@ -90,6 +90,10 @@
     <string name="tui_owned_cue">TUI sở hữu</string>
     <string name="tui_dismiss">Đóng</string>
     <string name="send_failed">Không gửi được: %1$s</string>
+    <string name="draft_unknown_create">Không gửi được — chưa rõ phiên đã được tạo trên máy chủ hay chưa. Phiên có thể đã tồn tại: hãy kiểm tra hộp thư trước khi tạo phiên khác. Gửi bị khóa trong bản nháp này.</string>
+    <string name="draft_thinking_failed">Không áp được mức độ suy nghĩ nên tin nhắn chưa được gửi. Hãy kết nối lại rồi thử lại.</string>
+    <string name="draft_model_failed">Không áp được mô hình nên tin nhắn chưa được gửi. Hãy kết nối lại rồi thử lại.</string>
+    <string name="draft_model_none">Mô hình sẽ hiện sau khi phiên được tạo — hãy gửi tin nhắn đầu tiên rồi chọn mô hình trong phiên.</string>
     <string name="tools">Công cụ</string>
     <string name="tools_count">Công cụ: %1$d đang bật</string>
     <string name="tools_session">Phiên này</string>

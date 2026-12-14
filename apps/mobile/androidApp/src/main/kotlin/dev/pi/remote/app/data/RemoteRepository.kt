@@ -71,6 +71,35 @@ data class InboxState(
     val loaded: Boolean = false,
 )
 
+/**
+ * Typed `session.create` outcome for the draft lane: the legacy [RemoteRepository.createSession]
+ * collapses every failure to null, which cannot tell "host said no" (safe to retry create) from
+ * "socket died mid-call" (the host may have created the session; retrying would duplicate it).
+ */
+sealed interface CreateOutcome {
+    data class Created(val sessionKey: String) : CreateOutcome
+    /** Transport dropped/timed out before the answer: a session may exist on the host. */
+    data object Unknown : CreateOutcome
+    /** Definitive answer (host rejection or not connected): no session was created. */
+    data class Failed(val message: String, val code: String? = null) : CreateOutcome
+}
+
+/**
+ * RPC error codes treated as pre-create rejections on `session.create`. `unauthorized`
+ * is a defensive protocol code with no current host emitter; the others are emitted by
+ * dispatch schema/role gates (`bad_request`/`not_supported`/`forbidden`) and the handler's
+ * `isAllowedProject` check (`forbidden`) in `src/main/remote/rpc.ts` all run before
+ * `port.createSession`. Every other code — notably `internal` from a post-creation failure
+ * in `announceSession`/`setSessionCapabilities`, which the dispatch wrapper maps through
+ * `toRpcFail` — may already have created the session, so it is [CreateOutcome.Unknown].
+ */
+val DefinitiveCreateCodes: Set<String> = setOf("forbidden", "bad_request", "unauthorized", "not_supported")
+
+/** Classifies a `session.create` [HostConnection.CallException]: default [CreateOutcome.Unknown]. */
+fun classifyCreateError(code: String, message: String?): CreateOutcome =
+    if (code in DefinitiveCreateCodes) CreateOutcome.Failed(message ?: "create failed", code = code)
+    else CreateOutcome.Unknown
+
 sealed interface SendOutcome {
     /** Accepted; [disposition] is the trusted TUI-inject disposition (spec §D) or null on the legacy lane. */
     data class Sent(val disposition: String? = null, val text: String = "") : SendOutcome
@@ -943,7 +972,10 @@ class RemoteRepository(
     }
 
     suspend fun models(rawKey: String): ModelListResult? = runCatching { api?.models(sessionKey(rawKey)) }.getOrNull()
-    suspend fun setModel(rawKey: String, id: String) = runCatching { api?.setModel(sessionKey(rawKey), id) }
+    suspend fun setModel(rawKey: String, id: String): Result<Unit> {
+        val a = api ?: return Result.failure(IllegalStateException("offline"))
+        return runCatching { a.setModel(sessionKey(rawKey), id) }.map { }
+    }
     private val _pendingShare = MutableStateFlow<SharedContent?>(null)
     /** Shared from another app; the next opened session takes it into its composer. */
     val pendingShare: StateFlow<SharedContent?> = _pendingShare
@@ -1046,7 +1078,10 @@ class RemoteRepository(
         val r = a.attachment(path)
         return withContext(Dispatchers.Default) { android.util.Base64.decode(r.data, android.util.Base64.NO_WRAP) }
     }
-    suspend fun setThinking(rawKey: String, level: String) = runCatching { api?.setThinking(sessionKey(rawKey), level) }
+    suspend fun setThinking(rawKey: String, level: String): Result<Unit> {
+        val a = api ?: return Result.failure(IllegalStateException("offline"))
+        return runCatching { a.setThinking(sessionKey(rawKey), level) }.map { }
+    }
     suspend fun capabilities(rawKey: String): List<CapabilityRow> = runCatching { api?.capabilities(sessionKey(rawKey)) }.getOrNull().orEmpty()
     suspend fun setCapability(rawKey: String, id: String, on: Boolean) = runCatching { api?.setCapability(sessionKey(rawKey), id, on) }
     suspend fun cacheWarming(): String? = runCatching { api?.cacheWarming() }.getOrNull()
@@ -1055,6 +1090,27 @@ class RemoteRepository(
     suspend fun createSession(projectId: String, caps: List<String>?): String? = runCatching {
         api?.create(projectId, caps)?.sessionKey?.let(::sessionKey)
     }.getOrNull()
+
+    /** Draft-lane create: keeps the failure kind so an unknown outcome is never retried blindly. */
+    suspend fun createSessionOutcome(projectId: String, caps: List<String>?): CreateOutcome {
+        val a = api ?: return CreateOutcome.Failed("offline")
+        return try {
+            CreateOutcome.Created(sessionKey(a.create(projectId, caps).sessionKey))
+        } catch (e: HostConnection.CallException) {
+            // Only codes provably thrown before session creation are definitive; the rest
+            // (internal post-creation failures included) may already have created a session.
+            classifyCreateError(e.code, e.message)
+        } catch (e: HostConnection.ConnectionLost) {
+            CreateOutcome.Unknown
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            CreateOutcome.Unknown
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Unclassified transport/decode failure: assume the create may have landed (safe side).
+            CreateOutcome.Unknown
+        }
+    }
 
     fun canSendSession(rawKey: String): Boolean =
         withTimelineSync(sessionKey(rawKey)) { it.isReady(hello?.epoch) }

@@ -248,9 +248,9 @@ fun modelPickerRows(models: ModelListResult?, currentOverride: String? = null): 
     return base
 }
 
-/** Flat curated model picker ([modelPickerRows]); selected row is bold. Thinking has its own sheet. */
+/** Flat curated model picker ([modelPickerRows]); selected row is bold. Thinking has its own sheet. [emptyText] overrides the empty-catalog copy (draft: no session yet, so no catalog). */
 @Composable
-fun ModelSheet(models: ModelListResult?, canWrite: Boolean, currentOverride: String? = null, onModel: (String) -> Unit, onDismiss: () -> Unit) {
+fun ModelSheet(models: ModelListResult?, canWrite: Boolean, currentOverride: String? = null, emptyText: String? = null, onModel: (String) -> Unit, onDismiss: () -> Unit) {
     val rows = modelPickerRows(models, currentOverride)
     val current = currentOverride?.takeIf { it.isNotBlank() } ?: models?.current
     PiSheet(onDismiss) {
@@ -260,7 +260,7 @@ fun ModelSheet(models: ModelListResult?, canWrite: Boolean, currentOverride: Str
                 return@Column
             }
             if (rows.isEmpty()) {
-                Text(stringResource(R.string.model_none), style = Pi.t.secondary.copy(color = Pi.c.fg3), modifier = Modifier.padding(20.dp))
+                Text(emptyText ?: stringResource(R.string.model_none), style = Pi.t.secondary.copy(color = Pi.c.fg3), modifier = Modifier.padding(20.dp))
                 return@Column
             }
             for (m in rows) {

@@ -91,6 +91,10 @@
     <string name="tui_owned_cue">TUI-owned</string>
     <string name="tui_dismiss">Dismiss</string>
     <string name="send_failed">Couldn’t send: %1$s</string>
+    <string name="draft_unknown_create">Couldn’t send — it’s unclear whether the session was created on the host. A session may already exist: check your inbox before creating another. Sending is locked in this draft.</string>
+    <string name="draft_thinking_failed">Couldn’t apply the thinking level, so your message was not sent. Reconnect and try again.</string>
+    <string name="draft_model_failed">Couldn’t apply the model, so your message was not sent. Reconnect and try again.</string>
+    <string name="draft_model_none">Models become available after the session is created — send your first message, then pick a model in the session.</string>
     <string name="tools">Tools</string>
     <string name="tools_count">Tools: %1$d on</string>
     <string name="tools_session">This session</string>

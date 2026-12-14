@@ -23,6 +23,7 @@ import dev.pi.remote.app.data.RemoteRepository
 import dev.pi.remote.app.theme.Pi
 import dev.pi.remote.app.ui.hosts.HostsScreen
 import dev.pi.remote.app.ui.inbox.InboxScreen
+import dev.pi.remote.app.ui.session.DraftScreen
 import dev.pi.remote.app.ui.session.SessionScreen
 
 @Composable
@@ -64,6 +65,19 @@ fun PiRemoteNav(repo: RemoteRepository, incomingLink: String?, onLinkConsumed: (
                     repo = repo,
                     onOpen = { key -> nav.navigate("session/${Uri.encode(key)}") },
                     onHosts = { nav.navigate("hosts") },
+                    onNewDraft = { projectId -> nav.navigate("draft/${Uri.encode(projectId)}") },
+                )
+            }
+            composable("draft/{projectId}") { entry ->
+                val projectId = Uri.decode(entry.arguments?.getString("projectId").orEmpty())
+                DraftScreen(
+                    repo = repo, projectId = projectId, onBack = { nav.popBackStack() },
+                    onSession = { key ->
+                        nav.navigate("session/${Uri.encode(key)}") {
+                            popUpTo("inbox") { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
             composable("session/{key}") { entry ->

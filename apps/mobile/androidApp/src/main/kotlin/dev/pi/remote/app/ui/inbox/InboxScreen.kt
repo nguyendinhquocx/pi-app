@@ -89,7 +89,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-fun InboxScreen(repo: RemoteRepository, onOpen: (String) -> Unit, onHosts: () -> Unit) {
+fun InboxScreen(repo: RemoteRepository, onOpen: (String) -> Unit, onHosts: () -> Unit, onNewDraft: (String) -> Unit) {
     val inbox by repo.inbox.collectAsState()
     val active by repo.active.collectAsState()
     val connection by repo.connection.collectAsState()
@@ -99,21 +99,16 @@ fun InboxScreen(repo: RemoteRepository, onOpen: (String) -> Unit, onHosts: () ->
     var picking by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
-    var pendingProject by remember { mutableStateOf<String?>(null) }
     val shared by repo.pendingShare.collectAsState()
     val canCreate = repo.canWrite && connection is HostConnection.State.Ready
 
-    fun create(projectId: String) {
-        if (pendingProject != null) return
-        pendingProject = projectId
+    // '+' opens an empty draft bound to this project on the current host: no
+    // session.create and no inbox row until the first prompt is sent from the draft
+    // (DraftSessionController owns the create-then-send sequence).
+    fun openDraft(projectId: String) {
         prefs?.lastProject = projectId
-        scope.launch {
-            // Creating starts a pi worker on the desktop (cold start, ~seconds): show progress meanwhile.
-            val key = repo.createSession(projectId, null)
-            pendingProject = null
-            picking = false
-            if (key != null) onOpen(key)
-        }
+        picking = false
+        onNewDraft(projectId)
     }
 
     Column {
@@ -129,7 +124,7 @@ fun InboxScreen(repo: RemoteRepository, onOpen: (String) -> Unit, onHosts: () ->
             onRetry = repo::retry,
             onNew = { picking = true },
             grouping = grouping,
-            onNewIn = { create(it) },
+            onNewIn = { openDraft(it) },
             onMenu = { menu = true },
             refreshing = refreshing,
             onRefresh = {
@@ -154,15 +149,14 @@ fun InboxScreen(repo: RemoteRepository, onOpen: (String) -> Unit, onHosts: () ->
                 val last = prefs?.lastProject
                 for (p in inbox.projects.filter { !it.temporary }.sortedByDescending { it.id == last }) {
                     Row(
-                        Modifier.fillMaxWidth().clickable(role = Role.Button) { create(p.id) }.padding(horizontal = 20.dp, vertical = 12.dp),
+                        Modifier.fillMaxWidth().clickable(role = Role.Button) { openDraft(p.id) }.padding(horizontal = 20.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(p.name, style = Pi.t.body.copy(color = Pi.c.fg))
                             Text(p.id, style = Pi.t.meta.copy(color = Pi.c.fg3), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        if (pendingProject == p.id) Text(stringResource(R.string.creating), style = Pi.t.meta.copy(color = Pi.c.fg3))
-                        else PiIcon(PiIcons.ChevronRight, Pi.c.fg3)
+                        PiIcon(PiIcons.ChevronRight, Pi.c.fg3)
                     }
                 }
             }
