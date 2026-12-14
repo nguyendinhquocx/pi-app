@@ -304,6 +304,15 @@ export function useComposerSend(opts: {
               await afterPromptSent(bind)
             }
           }
+          // Retry after a failed first-send model apply: materialize already
+          // promoted this draft to a real session, so the draft lanes below no
+          // longer match and a plain retry would send with the default model.
+          // Re-run the pending model/thinking apply for this session first
+          // (throws -> prompt not sent, draft restored by the catch below).
+          if (sessionFile && !draft && !pendingNew && !homeMode) {
+            const { applyPendingDraftModel } = await import('@renderer/lib/new-session')
+            await applyPendingDraftModel(sessionFile)
+          }
           if (!running && draft) {
             if (ownsSourceView()) {
               optimisticToken = appendOptimisticOutgoingMessage(pendMsg, {

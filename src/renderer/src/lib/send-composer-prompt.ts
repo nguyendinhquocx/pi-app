@@ -13,7 +13,21 @@ function newIpcRequestId(): string {
 }
 import { useTuiSendNoticeStore } from '@renderer/stores/tui-send-notice-store'
 
+// One editor-less send at a time: a double-click must not materialize twice
+// or deliver the same review prompt twice (the composer lane has its own guard).
+let composerPromptInFlight = false
+
 export async function sendComposerPrompt(text: string): Promise<boolean> {
+  if (composerPromptInFlight) return false
+  composerPromptInFlight = true
+  try {
+    return await sendComposerPromptLocked(text)
+  } finally {
+    composerPromptInFlight = false
+  }
+}
+
+async function sendComposerPromptLocked(text: string): Promise<boolean> {
   const trimmed = text.trim()
   if (!trimmed) return false
   const capabilities = currentSessionCapabilities()
@@ -24,6 +38,14 @@ export async function sendComposerPrompt(text: string): Promise<boolean> {
     const { materializePendingNewSession } = await import('@renderer/lib/new-session')
     sessionFile = await materializePendingNewSession(store.currentWorkspace, trimmed)
     sessionId = ''
+  } else if (sessionFile) {
+    // Same promoted-session retry as the composer lane: a first send whose
+    // model/thinking apply failed left the session created but unconfigured;
+    // re-run that pending apply before prompting, never skip straight to send.
+    const newSessionModule = await import('@renderer/lib/new-session')
+    if (typeof newSessionModule.applyPendingDraftModel === 'function') {
+      await newSessionModule.applyPendingDraftModel(sessionFile)
+    }
   }
   // Snapshot the send's identity + settle baselines BEFORE the request flies: the user may
   // switch sessions while IPC is in flight, and a reply landing before the ack must still

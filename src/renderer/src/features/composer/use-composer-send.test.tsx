@@ -139,6 +139,9 @@ function deferred<T>() {
 
 describe('useComposerSend submission arbitration', () => {
   beforeEach(() => {
+    // Fresh draft per test: bump the navigation generation so the previous
+    // test's draft create-record cannot leak into this one.
+    beginSessionNavigation()
     vi.clearAllMocks()
     mocks.invoke.mockReset()
     mocks.invoke.mockResolvedValue({})
@@ -530,6 +533,57 @@ describe('useComposerSend submission arbitration', () => {
     expect(mocks.invoke).not.toHaveBeenCalledWith('prompt.send', expect.anything())
   })
 
+  it('re-applies the picked model on UI retry after model.set fails (session.new still once)', async () => {
+    useUIStore.setState({
+      currentSessionId: '__pending_new__',
+      historySessionFile: null,
+      pendingNewSessionPlaceholder: true,
+      timelineItems: [],
+      runState: { status: 'idle', toolCount: 0, errorCount: 0, model: 'openai/missing', thinkingLevel: 'high' },
+    })
+    let modelAttempts = 0
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method === 'session.new') {
+        return { session: { sessionId: 'new', sessionFile: 'C:/sessions/new.jsonl' } }
+      }
+      if (method === 'model.set') {
+        modelAttempts += 1
+        if (modelAttempts === 1) throw new Error('MODEL_NOT_FOUND')
+        return { modelId: 'openai/missing' }
+      }
+      if (method === 'session.list') return { sessions: [] }
+      return { ok: true }
+    })
+    const editor = createEditor('first prompt')
+    const { result } = renderSender(editor)
+
+    // First send: session is promoted, model.set fails, prompt never sent, draft restored.
+    await act(() => result.current.sendCurrent())
+    expect(mocks.invoke.mock.calls.filter(([m]) => m === 'session.new')).toHaveLength(1)
+    expect(mocks.invoke).not.toHaveBeenCalledWith('prompt.send', expect.anything())
+    expect(useUIStore.getState().historySessionFile).toBe('C:/sessions/new.jsonl')
+    expect(serializeRichInput(editor).displayText).toBe('first prompt')
+
+    // UI retry from the composer (session already promoted, no pendingNew anymore):
+    // it must re-run the pending model/thinking apply BEFORE the prompt, without
+    // minting a second session.
+    await act(() => result.current.sendCurrent())
+
+    expect(modelAttempts).toBe(2)
+    expect(mocks.invoke.mock.calls.filter(([m]) => m === 'session.new')).toHaveLength(1)
+    expect(mocks.invoke).toHaveBeenCalledWith('thinkingLevel.set', expect.objectContaining({
+      sessionFile: 'C:/sessions/new.jsonl', level: 'high',
+    }))
+    const modelOrders = mocks.invoke.mock.calls.flatMap(([m], i) => (m === 'model.set' ? [i] : []))
+    const retryModelOrder = modelOrders[modelOrders.length - 1] ?? -1
+    const promptOrder = mocks.invoke.mock.calls.findIndex(([m]) => m === 'prompt.send')
+    expect(retryModelOrder).toBeGreaterThan(-1)
+    expect(promptOrder).toBeGreaterThan(retryModelOrder)
+    expect(mocks.invoke).toHaveBeenCalledWith('prompt.send', expect.objectContaining({
+      sessionFile: 'C:/sessions/new.jsonl', text: 'first prompt',
+    }))
+  })
+
   it('does not roll back a prompt accepted before display refresh fails', async () => {
     mocks.afterPromptSent.mockRejectedValue(new Error('Display refresh failed'))
     const editor = createEditor('accepted prompt')
@@ -637,6 +691,37 @@ describe('useComposerSend submission arbitration', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('binds TUI tracking to the created session on the first send from a pending draft', async () => {
+    useUIStore.setState({
+      currentSessionId: '__pending_new__',
+      historySessionFile: null,
+      pendingNewSessionPlaceholder: true,
+      timelineItems: [],
+    })
+    mocks.invoke.mockImplementation(async (method) => {
+      if (method === 'session.new') {
+        return { session: { sessionId: 'new-id', sessionFile: 'C:/sessions/new.jsonl' } }
+      }
+      if (method === 'model.set') return { modelId: 'openai/test-model' }
+      if (method === 'prompt.send') return { tuiOwned: true, disposition: 'scheduled' }
+      if (method === 'session.list') return { sessions: [] }
+      return { ok: true }
+    })
+    const editor = createEditor('first prompt')
+    const { result } = renderSender(editor)
+
+    await act(() => result.current.sendCurrent())
+
+    // The optimistic turn was rebound to the session the draft materialized into...
+    expect(mocks.bindOptimistic).toHaveBeenCalledWith(expect.anything(), 'C:/sessions/new.jsonl')
+    // ...and the headless TUI tracking is keyed by that created session, not the draft.
+    const tracking = trackingsFor('C:/sessions/new.jsonl')
+    expect(tracking).toHaveLength(1)
+    expect(tracking[0].kind).toBe('scheduled')
+    expect(trackingsFor('C:/sessions/current.jsonl')).toEqual([])
+    expect(serializeRichInput(editor).displayText).toBe('')
   })
 
   it('clears the optimistic placeholder without restoring the draft when the TUI handles the send (F2)', async () => {

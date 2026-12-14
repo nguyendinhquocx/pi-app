@@ -26,11 +26,14 @@ vi.mock('@renderer/lib/composer-run-display', () => ({
   refreshComposerRunDisplay: vi.fn(),
 }))
 
-import { materializePendingNewSession } from './new-session'
+import { isDefinitePreCreateRejection, materializePendingNewSession } from './new-session'
 import { beginSessionNavigation } from './session-navigation'
 
 describe('new session model preselection', () => {
   beforeEach(() => {
+    // Each test enters a fresh draft (new navigation generation), so the
+    // draft create-record starts empty exactly as on re-entering a draft.
+    beginSessionNavigation()
     invoke.mockReset()
     store.currentWorkspace = 'D:/workspace'
     store.currentSessionId = '__pending_new__'
@@ -170,6 +173,156 @@ describe('new session model preselection', () => {
     )
     expect(invoke).not.toHaveBeenCalledWith('thinkingLevel.set', expect.anything())
     expect(invoke).not.toHaveBeenCalledWith('session.list', expect.anything())
+  })
+
+  it('creates the session exactly once for concurrent sends from the same draft', async () => {
+    let finishCreation!: (value: unknown) => void
+    const createdA = vi.fn()
+    const createdB = vi.fn()
+    invoke.mockImplementation((method: string) => {
+      if (method === 'session.new') return new Promise((resolve) => { finishCreation = resolve })
+      if (method === 'model.set') return Promise.resolve({ modelId: 'openai/org/model/v2' })
+      if (method === 'session.list') return Promise.resolve({ sessions: [] })
+      return Promise.resolve({ ok: true })
+    })
+
+    const first = materializePendingNewSession('D:/workspace', 'first prompt', createdA)
+    const second = materializePendingNewSession('D:/workspace', 'first prompt', createdB)
+    finishCreation({ session: { sessionId: 'new-id', sessionFile: 'C:/sessions/new.jsonl' } })
+
+    await expect(first).resolves.toBe('C:/sessions/new.jsonl')
+    await expect(second).resolves.toBe('C:/sessions/new.jsonl')
+    expect(invoke.mock.calls.filter(([m]) => m === 'session.new')).toHaveLength(1)
+    expect(createdA).toHaveBeenCalledWith('C:/sessions/new.jsonl')
+    expect(createdB).toHaveBeenCalledWith('C:/sessions/new.jsonl')
+  })
+
+  it('locks the draft after an unknown create outcome so a retry never creates a second session', async () => {
+    invoke.mockImplementation((method: string) => {
+      if (method === 'session.new') return Promise.reject(new Error('ipc invoke transport lost'))
+      return Promise.resolve({ ok: true })
+    })
+
+    await expect(materializePendingNewSession('D:/workspace', 'first prompt')).rejects.toThrow(
+      /unknown|locked/i,
+    )
+    // Even if the host would succeed now, the locked draft must not re-create.
+    invoke.mockImplementation((method: string) => {
+      if (method === 'session.new') {
+        return Promise.resolve({ session: { sessionId: 'second-id', sessionFile: 'C:/sessions/second.jsonl' } })
+      }
+      return Promise.resolve({ ok: true })
+    })
+    await expect(materializePendingNewSession('D:/workspace', 'first prompt')).rejects.toThrow(
+      /unknown|locked/i,
+    )
+    expect(invoke.mock.calls.filter(([m]) => m === 'session.new')).toHaveLength(1)
+  })
+
+  it('allows retry after a definite pre-create failure (schema validation never reached the host)', async () => {
+    let attempts = 0
+    invoke.mockImplementation((method: string) => {
+      if (method === 'session.new') {
+        attempts += 1
+        if (attempts === 1) {
+          // Electron wraps handler errors: the schema marker is no longer a prefix.
+          return Promise.reject(new Error(
+            "Error invoking remote method 'ipc:session.new': Error: Invalid IPC input for ipc:session.new: workspaceId: Required",
+          ))
+        }
+        return Promise.resolve({ session: { sessionId: 'new-id', sessionFile: 'C:/sessions/new.jsonl' } })
+      }
+      if (method === 'model.set') return Promise.resolve({ modelId: 'openai/org/model/v2' })
+      if (method === 'session.list') return Promise.resolve({ sessions: [] })
+      return Promise.resolve({ ok: true })
+    })
+
+    await expect(materializePendingNewSession('D:/workspace', 'first prompt')).rejects.toThrow('Invalid IPC input')
+    await expect(materializePendingNewSession('D:/workspace', 'first prompt')).resolves.toBe('C:/sessions/new.jsonl')
+    expect(invoke.mock.calls.filter(([m]) => m === 'session.new')).toHaveLength(2)
+  })
+
+  it('reuses the created session when model selection fails (no second session.new on retry)', async () => {
+    let modelAttempts = 0
+    invoke.mockImplementation((method: string) => {
+      if (method === 'session.new') {
+        return Promise.resolve({ session: { sessionId: 'new-id', sessionFile: 'C:/sessions/new.jsonl' } })
+      }
+      if (method === 'model.set') {
+        modelAttempts += 1
+        if (modelAttempts === 1) return Promise.reject(new Error('MODEL_NOT_FOUND'))
+        return Promise.resolve({ modelId: 'openai/org/model/v2' })
+      }
+      if (method === 'session.list') return Promise.resolve({ sessions: [] })
+      return Promise.resolve({ ok: true })
+    })
+
+    await expect(materializePendingNewSession('D:/workspace', 'first prompt')).rejects.toThrow('MODEL_NOT_FOUND')
+    await expect(materializePendingNewSession('D:/workspace', 'first prompt')).resolves.toBe('C:/sessions/new.jsonl')
+    expect(invoke.mock.calls.filter(([m]) => m === 'session.new')).toHaveLength(1)
+    expect(modelAttempts).toBe(2)
+  })
+
+  it('detects definite pre-create rejection anywhere in the message (Electron wrap), and only that marker', () => {
+    expect(isDefinitePreCreateRejection(new Error('Invalid IPC input for ipc:session.new: workspaceId: Required'))).toBe(true)
+    expect(isDefinitePreCreateRejection(
+      new Error("Error invoking remote method 'ipc:session.new': Error: Invalid IPC input for ipc:session.new: workspaceId: Required"),
+    )).toBe(true)
+    expect(isDefinitePreCreateRejection(new Error('Error invoking remote method \'ipc:session.new\': Error: MODEL_NOT_FOUND'))).toBe(false)
+    expect(isDefinitePreCreateRejection(new Error('Invalid IPC'))).toBe(false)
+    expect(isDefinitePreCreateRejection(undefined)).toBe(false)
+  })
+
+  it('bounds resolved draft-create records across workspaces (LRU) without losing recent reuse', async () => {
+    let created = 0
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'session.new') {
+        created += 1
+        return { session: { sessionId: `id-${created}`, sessionFile: `C:/sessions/${created}.jsonl` } }
+      }
+      if (method === 'model.set') return { modelId: 'openai/org/model/v2' }
+      if (method === 'session.list') return { sessions: [] }
+      return { ok: true }
+    })
+
+    const files: string[] = []
+    for (let i = 1; i <= 40; i += 1) {
+      const workspace = `D:/ws-${i}`
+      store.currentWorkspace = workspace
+      files.push(await materializePendingNewSession(workspace, `prompt ${i}`))
+    }
+    expect(created).toBe(40)
+
+    // The most recent draft still reuses its resolved record (no second session.new).
+    store.currentWorkspace = 'D:/ws-40'
+    await expect(materializePendingNewSession('D:/ws-40', 'prompt 40')).resolves.toBe(files[39])
+    expect(created).toBe(40)
+
+    // The oldest resolved record was pruned (cap across view-keys), so its draft
+    // generation creates afresh instead of holding a record per workspace forever.
+    store.currentWorkspace = 'D:/ws-1'
+    await expect(materializePendingNewSession('D:/ws-1', 'prompt 1')).resolves.toBe('C:/sessions/41.jsonl')
+    expect(created).toBe(41)
+  })
+
+  it('creates a fresh session for a new draft in the same workspace', async () => {
+    let created = 0
+    invoke.mockImplementation((method: string) => {
+      if (method === 'session.new') {
+        created += 1
+        return Promise.resolve({
+          session: { sessionId: `id-${created}`, sessionFile: `C:/sessions/${created}.jsonl` },
+        })
+      }
+      if (method === 'model.set') return Promise.resolve({ modelId: 'openai/org/model/v2' })
+      if (method === 'session.list') return Promise.resolve({ sessions: [] })
+      return Promise.resolve({ ok: true })
+    })
+
+    await expect(materializePendingNewSession('D:/workspace', 'one')).resolves.toBe('C:/sessions/1.jsonl')
+    beginSessionNavigation() // leaving + re-entering a draft bumps the generation
+    await expect(materializePendingNewSession('D:/workspace', 'two')).resolves.toBe('C:/sessions/2.jsonl')
+    expect(created).toBe(2)
   })
 
   it('rejects creation without a session file before changing the selected session', async () => {

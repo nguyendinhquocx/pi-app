@@ -4,6 +4,7 @@ import { trackingsFor, useTuiSendNoticeStore } from '@renderer/stores/tui-send-n
 const invoke = vi.fn()
 const afterPromptSent = vi.fn()
 const materializePendingNewSession = vi.fn()
+const applyPendingDraftModel = vi.fn()
 let storeState: {
   currentSessionId: string | null
   historySessionFile: string | null
@@ -19,6 +20,7 @@ vi.mock('@renderer/lib/after-prompt-sent', () => ({
 }))
 vi.mock('@renderer/lib/new-session', () => ({
   materializePendingNewSession: (...args: unknown[]) => materializePendingNewSession(...args),
+  applyPendingDraftModel: (...args: unknown[]) => applyPendingDraftModel(...args),
 }))
 vi.mock('@renderer/stores/ui-store', () => ({
   useUIStore: {
@@ -32,6 +34,8 @@ describe('sendComposerPrompt', () => {
     useTuiSendNoticeStore.setState({ trackings: {}, unknownResends: {} })
     afterPromptSent.mockReset()
     materializePendingNewSession.mockReset()
+    applyPendingDraftModel.mockReset()
+    applyPendingDraftModel.mockResolvedValue(true)
     invoke.mockResolvedValue({ ok: true })
     afterPromptSent.mockResolvedValue(undefined)
     materializePendingNewSession.mockImplementation(async (_workspace: string, _text: string, onCreated?: (file: string) => void) => {
@@ -108,11 +112,48 @@ describe('sendComposerPrompt', () => {
     }))
   })
 
+  it('does not materialize or send twice when invoked concurrently (double-click safe)', async () => {
+    storeState = {
+      currentSessionId: '__pending_new__',
+      historySessionFile: null,
+      pendingNewSessionPlaceholder: true,
+      currentWorkspace: '/proj',
+    }
+    const { sendComposerPrompt } = await import('./send-composer-prompt')
+    const [first, second] = await Promise.all([sendComposerPrompt('hi'), sendComposerPrompt('hi')])
+    expect(first).toBe(true)
+    expect(second).toBe(false)
+    expect(materializePendingNewSession).toHaveBeenCalledTimes(1)
+    expect(invoke.mock.calls.filter(([m]) => m === 'prompt.send')).toHaveLength(1)
+  })
+
+  it('re-runs a pending model apply for an existing session before sending (promoted-session retry)', async () => {
+    const { sendComposerPrompt } = await import('./send-composer-prompt')
+    await expect(sendComposerPrompt('retry prompt')).resolves.toBe(true)
+    expect(applyPendingDraftModel).toHaveBeenCalledWith('/tmp/a.jsonl')
+    const applyOrder = applyPendingDraftModel.mock.invocationCallOrder[0]
+    const promptOrder = invoke.mock.calls.findIndex(([m]) => m === 'prompt.send')
+    expect(promptOrder).toBeGreaterThan(-1)
+    // invocationCallOrder is across all mocks in this file's registry; invoke
+    // recorded its prompt.send call after the apply resolved.
+    expect(applyOrder).toBeLessThan(invoke.mock.invocationCallOrder[invoke.mock.calls.findIndex(([m]) => m === 'prompt.send')])
+  })
+
+  it('does not send when the pending model apply fails again', async () => {
+    applyPendingDraftModel.mockRejectedValue(new Error('MODEL_NOT_FOUND'))
+    const { sendComposerPrompt } = await import('./send-composer-prompt')
+    await expect(sendComposerPrompt('retry prompt')).rejects.toThrow('MODEL_NOT_FOUND')
+    expect(invoke).not.toHaveBeenCalledWith('prompt.send', expect.anything())
+  })
+
   it('records tracking under the target session when the view switches mid-IPC (D-P1b)', async () => {
     let resolveInvoke!: (v: unknown) => void
     invoke.mockImplementation(() => new Promise((r) => { resolveInvoke = r }))
     const { sendComposerPrompt } = await import('./send-composer-prompt')
     const pending = sendComposerPrompt('hello from A')
+    // Wait until the send is actually in flight (the pending-apply check now
+    // awaits a module import first), then switch while IPC is outstanding.
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('prompt.send', expect.objectContaining({ sessionFile: '/tmp/a.jsonl' })))
     // User switches to session B while the IPC is still in flight.
     storeState = { ...storeState, currentSessionId: 'b', historySessionFile: '/tmp/b.jsonl' }
     resolveInvoke({ tuiOwned: true, disposition: 'scheduled' })
