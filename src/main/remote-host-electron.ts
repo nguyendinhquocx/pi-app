@@ -4,7 +4,7 @@ import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { hostname } from 'node:os'
-import type { CacheWarming, UiResponse } from '@shared/remote'
+import type { CacheWarming, UiRequest, UiResponse } from '@shared/remote'
 import { base64UrlEncode } from '@shared/remote'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
 import { normalizeCapabilities } from '@shared/capabilities'
@@ -348,8 +348,14 @@ export function createElectronRemoteHost(
     },
 
     respondUi: (response: UiResponse) => workerManager.respondExtensionUI(response),
-    cancelUi: (id: string) => workerManager.cancelExtensionUI(id, 'remote-cancel'),
-    dismissDesktopUi: (id: string) => sendToRenderer('ipc:extension-ui-dismiss', { type: 'extension-ui-dismiss', id, reason: 'remote-answered' }),
+    cancelUi: (id: string, reason?: string) => workerManager.cancelExtensionUI(id, reason ?? 'remote-cancel'),
+    showTuiUiRequest: (request: UiRequest) => sendToRenderer('ipc:extension-ui-request', request),
+    dismissDesktopUi: (id: string, meta?: { source?: 'worker' | 'tui-owner'; outcome?: string; sessionKey?: string }) => sendToRenderer('ipc:extension-ui-dismiss', {
+      type: 'extension-ui-dismiss', id, reason: 'remote-answered',
+      ...(meta?.source ? { source: meta.source } : {}),
+      ...(meta?.outcome ? { outcome: meta.outcome } : {}),
+      ...(meta?.sessionKey ? { sessionKey: meta.sessionKey } : {}),
+    }),
 
     async listCommands(projectId: string) {
       // Same catalog the desktop composer shows before a worker is bound: disk prompts, skills

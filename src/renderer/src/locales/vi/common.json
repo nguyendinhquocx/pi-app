@@ -159,6 +159,7 @@
   "discard": "Bỏ thay đổi",
   "reverted": "Đã khôi phục bản lưu gần nhất",
   "operationFailed": "Thao tác không thành công",
+  "askSessionOwnerChanged": "Session này đã đổi chủ (hoặc đã di chuyển). Bản nháp của mày vẫn được giữ tại đây — mở lại chỉ khi đúng session này đang ở trước mặt.",
   "reload": "Tải lại",
   "refresh": "Làm mới",
   "loading": "Đang tải…",

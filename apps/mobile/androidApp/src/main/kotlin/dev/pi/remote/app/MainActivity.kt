@@ -33,6 +33,8 @@ class MainActivity : ComponentActivity() {
     private val incomingLink = mutableStateOf<String?>(null)
     /** Session to open from a notification tap. */
     private val incomingSession = mutableStateOf<String?>(null)
+    /** TUI-owned pending request to reveal after a generic notification tap. */
+    private val incomingUiRequest = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -59,7 +61,15 @@ class MainActivity : ComponentActivity() {
             }
             PiTheme(dark = dark) {
                 CompositionLocalProvider(LocalUriHandler provides uriHandler, LocalAttachmentImages provides graph.images, LocalUiPrefs provides graph.prefs) {
-                    PiRemoteNav(repo, incomingLink.value, { incomingLink.value = null }, incomingSession.value) { incomingSession.value = null }
+                    PiRemoteNav(
+                        repo = repo,
+                        incomingLink = incomingLink.value,
+                        onLinkConsumed = { incomingLink.value = null },
+                        incomingSession = incomingSession.value,
+                        onSessionConsumed = { incomingSession.value = null },
+                        incomingUiRequestId = incomingUiRequest.value,
+                        onUiRequestConsumed = { incomingUiRequest.value = null },
+                    )
                 }
             }
         }
@@ -85,8 +95,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun intake(intent: Intent) {
+        if (intent.action == RunNotifier.ACTION_OPEN_TUI_ASK) {
+            intent.getStringExtra(RunNotifier.EXTRA_SESSION)?.let { incomingSession.value = it }
+            incomingUiRequest.value = intent.getStringExtra(RunNotifier.EXTRA_UI_REQUEST)
+            return
+        }
         if (intent.action == RunNotifier.ACTION_OPEN) {
             intent.getStringExtra(RunNotifier.EXTRA_SESSION)?.let { incomingSession.value = it }
+            incomingUiRequest.value = null
             return
         }
         if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {

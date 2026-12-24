@@ -58,6 +58,30 @@ class FixtureRoundTripTest {
     }
 
     @Test
+    fun typedTuiAskUsesGoldenEventFixtureSix() {
+        val file = dir.resolve("event.ui.request.6.json")
+        assertTrue(file.isFile, "typed ask fixture missing: $file")
+        val value = RemoteJson.parseToJsonElement(file.readText()).jsonObject.getValue("value").jsonObject
+        assertEquals("ask_user_question", value.getValue("kind").jsonPrimitive.content)
+        assertEquals("1", value.getValue("schemaVersion").jsonPrimitive.content)
+        assertEquals("tui-owner", value.getValue("source").jsonPrimitive.content)
+    }
+
+    @Test
+    fun tuiUiResponsesCarrySessionAndSubmissionIdentityWithoutChangingLegacyShape() {
+        val payload = RemoteJson.parseToJsonElement("{\"cancelled\":false,\"answers\":[]}")
+        val tui = RemoteJson.encodeToJsonElement(
+            UiResponse.serializer(),
+            UiResponse("ask", result = payload, sessionKey = "/session.jsonl", submissionId = "submission-1"),
+        ).jsonObject
+        assertEquals("/session.jsonl", tui.getValue("sessionKey").jsonPrimitive.content)
+        assertEquals("submission-1", tui.getValue("submissionId").jsonPrimitive.content)
+        val legacy = RemoteJson.encodeToJsonElement(UiResponse.serializer(), UiResponse("worker", result = payload)).jsonObject
+        assertTrue("sessionKey" !in legacy, "legacy response gained a sessionKey")
+        assertTrue("submissionId" !in legacy, "legacy response gained a submissionId")
+    }
+
+    @Test
     fun everyMethodAndEventHasAFixture() {
         val schemas = dir.listFiles()!!.map { RemoteJson.parseToJsonElement(it.readText()).jsonObject["schema"]!!.jsonPrimitive.content }.toSet()
         for (m in RemoteMethods.table.keys) {

@@ -63,6 +63,14 @@ class FakeBridge {
   neverAckPrompt = false
   abortDelayMs = 0
   abortError: string | null = null
+  uiSubscribeUnsupported = false
+  uiEventBeforeSubscribeAck: Record<string, unknown> | undefined
+  uiRespondFingerprint = 'a'.repeat(64)
+  uiRequests: Array<Record<string, unknown>> = []
+  uiSubscribeCalls = 0
+  uiReceiptCalls = 0
+  uiRespondCalls: Array<Record<string, unknown>> = []
+  uiActivityCalls: Array<Record<string, unknown>> = []
   // review-fix knobs: status authority + malformed frames
   pathHashValue = ''
   statusIsOwner = true
@@ -119,6 +127,18 @@ class FakeBridge {
 
   private write(socket: Socket, value: unknown): void {
     if (!socket.destroyed) socket.write(`${JSON.stringify(value)}\n`)
+  }
+
+  emitOwnerEvent(seq: number, event: Record<string, unknown>): void {
+    const socket = [...this.sockets][0]
+    if (socket) this.write(socket, { type: 'owner_event', owner_epoch: this.ownerEpoch, seq, event })
+  }
+
+  rotateOwnerEpoch(): void {
+    const socket = [...this.sockets][0]
+    const previous = this.ownerEpoch
+    this.ownerEpoch++
+    if (socket) this.write(socket, { type: 'owner_epoch_changed', previous_epoch: previous, owner_epoch: this.ownerEpoch, resync_required: true })
   }
 
   private statusData(): Record<string, unknown> {
@@ -220,6 +240,38 @@ class FakeBridge {
                 this.write(socket, { type: 'response', id: parsed.id, method: 'owner.abort', success: true, data: { accepted: true } })
               }
             })
+          } else if (parsed.type === 'owner.ui.subscribe') {
+            this.uiSubscribeCalls++
+            if (this.uiSubscribeUnsupported) {
+              this.write(socket, { type: 'response', id: parsed.id, method: parsed.type, success: false, error: { code: 'not_supported', message: 'unsupported' } })
+            } else {
+              if (this.uiEventBeforeSubscribeAck) this.emitOwnerEvent(6, this.uiEventBeforeSubscribeAck)
+              this.write(socket, {
+                type: 'response', id: parsed.id, method: parsed.type, success: true,
+                data: { supported: true, schemaVersion: 1, ownerEpoch: this.ownerEpoch, eventSeq: 5, snapshotId: 'snap-1', receiptCount: 0 },
+              })
+            }
+          } else if (parsed.type === 'owner.ui.receipts') {
+            this.uiReceiptCalls++
+            this.write(socket, { type: 'response', id: parsed.id, method: parsed.type, success: true, data: {
+              snapshotId: parsed.snapshotId,
+              ownerEpoch: this.ownerEpoch,
+              eventSeq: 5,
+              receiptCount: 0,
+              receipts: [],
+            } })
+          } else if (parsed.type === 'owner.ui.respond') {
+            this.uiRespondCalls.push(parsed)
+            this.write(socket, {
+              type: 'response', id: parsed.id, method: parsed.type, success: true,
+              data: {
+                status: 'accepted', requestId: parsed.requestId, submissionId: parsed.submissionId,
+                fingerprint: this.uiRespondFingerprint, binding: parsed.binding,
+              },
+            })
+          } else if (parsed.type === 'owner.ui.activity') {
+            this.uiActivityCalls.push(parsed)
+            this.write(socket, { type: 'response', id: parsed.id, method: parsed.type, success: true, data: { status: 'accepted', requestId: parsed.requestId, binding: parsed.binding } })
           }
           newline = buffer.indexOf('\n')
         }
@@ -665,6 +717,75 @@ describe('unknown is terminal', () => {
     expect(err).toMatchObject({ probeState: 'unsupported' })
     expect(bridge.prompts).toHaveLength(0)
     expect(bridge.connections).toBe(0)
+    client.close()
+  })
+})
+
+describe('typed owner UI bridge', () => {
+  it('subscribes, pages receipts, forwards typed response/activity on the same socket, and receives events', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    const seen: unknown[] = []
+    bridge.uiEventBeforeSubscribeAck = { type: 'extension_ui_request', requestId: 'ask-1' }
+    const subscription = await client.subscribeUi(sessionFile, (event) => seen.push(event))
+    expect(subscription.supported).toBe(true)
+    if (!subscription.supported) throw new Error('expected UI capability')
+    expect(subscription.snapshot).toMatchObject({ schemaVersion: 1, ownerEpoch: 7, eventSeq: 5, snapshotId: 'snap-1', receiptCount: 0 })
+    const receipts = await client.uiReceipts(sessionFile, subscription.snapshot.snapshotId)
+    expect(receipts).toEqual({ receipts: [] })
+
+    await waitFor(() => seen.length === 1)
+    expect(seen[0]).toMatchObject({ ownerEpoch: 7, seq: 6, event: { type: 'extension_ui_request', requestId: 'ask-1' } })
+
+    const response = await client.respondUi({
+      sessionFile,
+      requestId: 'ask-1',
+      submissionId: 'submission-1',
+      binding: subscription.binding,
+      result: { cancelled: false, answers: [] },
+    })
+    expect(response).toMatchObject({ accepted: true, status: 'accepted', submissionId: 'submission-1', fingerprint: 'a'.repeat(64), binding: subscription.binding })
+    expect(bridge.uiRespondCalls[0]).toMatchObject({
+      type: 'owner.ui.respond', requestId: 'ask-1', submissionId: 'submission-1', binding: subscription.binding,
+      result: { cancelled: false, answers: [] },
+    })
+    await expect(client.activityUi(sessionFile, 'ask-1', subscription.binding)).resolves.toBe(true)
+    expect(bridge.uiActivityCalls[0]).toMatchObject({ type: 'owner.ui.activity', requestId: 'ask-1', binding: subscription.binding })
+    expect(bridge.connections).toBe(1)
+    expect(bridge.uiSubscribeCalls).toBe(1)
+    expect(bridge.uiReceiptCalls).toBe(1)
+    subscription.unsubscribe()
+    client.close()
+  })
+
+  it('retires and resubscribes after the real outer owner_epoch_changed frame', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    const states: boolean[] = []
+    const unsubscribe = client.onConnectionState(pathHash, (connected) => states.push(connected))
+    const first = await client.subscribeUi(sessionFile, () => {})
+    expect(first.supported).toBe(true)
+    bridge.rotateOwnerEpoch()
+    await waitFor(() => states.includes(false))
+    const second = await client.subscribeUi(sessionFile, () => {})
+    expect(second.supported).toBe(true)
+    if (!second.supported) throw new Error('expected UI capability after epoch rotation')
+    expect(second.snapshot.ownerEpoch).toBe(bridge.ownerEpoch)
+    expect(second.connectionId).not.toBe(first.supported ? first.connectionId : '')
+    expect(bridge.connections).toBe(2)
+    unsubscribe()
+    if (first.supported) first.unsubscribe()
+    second.unsubscribe()
+    client.close()
+  })
+
+  it('treats an old bridge without owner.ui.subscribe as local-only', async () => {
+    await writeDiscovery()
+    bridge.uiSubscribeUnsupported = true
+    const client = makeClient()
+    await expect(client.subscribeUi(sessionFile, () => {})).resolves.toEqual({ supported: false })
+    expect(bridge.connections).toBe(1)
+    expect(bridge.uiSubscribeCalls).toBe(1)
     client.close()
   })
 })

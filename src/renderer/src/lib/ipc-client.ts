@@ -15,7 +15,7 @@ declare global {
       onWorkerExit: (callback: (info: WorkerExitInfo) => void) => () => void
       onAutoOpened: (callback: (info: { workspaceId: string }) => void) => () => void
       onExtensionUIRequest: (callback: (request: unknown) => void) => () => void
-      onExtensionUIDismiss: (callback: (payload: { type: string; id?: string; reason?: string }) => void) => () => void
+      onExtensionUIDismiss: (callback: (payload: { type: string; id?: string; reason?: string; sessionKey?: string; source?: 'worker' | 'tui-owner' }) => void) => () => void
       onAppUpdateAvailable: (callback: (info: AppUpdateAvailableInfo) => void) => () => void
       onAppUpdateDownloadProgress?: (callback: (info: AppUpdateDownloadProgress) => void) => () => void
       onGitWorkspaceChanged: (callback: (payload: { cwd: string }) => void) => () => void
@@ -80,7 +80,7 @@ export function onExtensionUIRequest(callback: (request: unknown) => void): () =
 }
 
 export function onExtensionUIDismiss(
-  callback: (payload: { type: string; id?: string; reason?: string }) => void,
+  callback: (payload: { type: string; id?: string; reason?: string; sessionKey?: string; source?: 'worker' | 'tui-owner'; outcome?: string }) => void,
 ): () => void {
   if (!window.piDesktop) return () => {}
   return window.piDesktop.onExtensionUIDismiss(callback)

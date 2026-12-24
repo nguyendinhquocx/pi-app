@@ -61,8 +61,16 @@ export function NotificationInbox() {
   const load = useCallback(async () => {
     try {
       const res = await ipcClient.invoke('notifications.inbox', {})
+      // Never trust the payload shape: a malformed/skewed response must neither white-screen
+      // the window nor silently replace good data with an empty inbox — keep previous items
+      // and surface the failure state instead.
+      if (!Array.isArray(res?.items)) {
+        setLoadFailed(true)
+        return
+      }
+      const nextItems: InboxItem[] = res.items
       // Same inbox → keep the array identity so the bar and popover do not re-render every poll.
-      setItems((previous) => (sameInboxItems(previous, res.items) ? previous : res.items))
+      setItems((previous) => (sameInboxItems(previous, nextItems) ? previous : nextItems))
       setLoadFailed(false)
     } catch {
       setLoadFailed(true)

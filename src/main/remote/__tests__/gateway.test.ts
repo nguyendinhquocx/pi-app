@@ -640,6 +640,94 @@ describe('extension UI', () => {
     await settle()
     expect(a.events.some((e) => e.m === 'ui.request')).toBe(false)
   })
+
+  it('TUI requests are visible only to V1 clients and summaries stay generic', async () => {
+    const v1 = await pairNew('v1')
+    const legacy = await pairNew('legacy')
+    await v1.call('host.hello', { app: { name: 'v1', version: '1', platform: 'test' }, caps: { templates: [], piUi: [], uiKinds: ['ask_user_question.v1'] } })
+    await legacy.call('host.hello', { app: { name: 'legacy', version: '1', platform: 'test' }, caps: { templates: [], piUi: [], uiKinds: [] } })
+    await v1.call('session.open', { sessionKey: session })
+    await legacy.call('session.open', { sessionKey: session })
+
+    gw.ui.onTuiRequest(session, {
+      ownerEpoch: 4, pathHash: 'tui-path-hash', sessionId: 'tui-session', leaseId: 'tui-lease', generation: 2,
+    }, {
+      requestId: 'tui-private-question',
+      binding: { ownerEpoch: 4, pathHash: 'tui-path-hash', sessionId: 'tui-session', leaseId: 'tui-lease', generation: 2 },
+      kind: 'ask_user_question',
+      schemaVersion: 1,
+      payload: { questions: [{ question: 'SENTINEL_PRIVATE_QUESTION', options: [{ label: 'SENTINEL_PRIVATE_OPTION' }] }] },
+    })
+    const uiEvent = await v1.waitFor((event) => event.m === 'ui.request')
+    expect((uiEvent.p as { schemaVersion?: number; source?: string }).schemaVersion).toBe(1)
+    await settle()
+    expect(legacy.events.some((event) => event.m === 'ui.request')).toBe(false)
+
+    const v1Snapshot = await v1.call('session.open', { sessionKey: session }) as OpenResult
+    const legacySnapshot = await legacy.call('session.open', { sessionKey: session }) as OpenResult
+    expect(v1Snapshot.pendingUi.map((item) => item.id)).toContain('tui-private-question')
+    expect(legacySnapshot.pendingUi.map((item) => item.id)).not.toContain('tui-private-question')
+
+    const v1List = await v1.call('session.watchList', {}) as { sessions: Array<{ sessionKey: string; preview?: string; pendingUiRequestId?: string; pendingUiSource?: string }> }
+    const v1Summary = v1List.sessions.find((item) => item.sessionKey === session)
+    expect(v1Summary).toMatchObject({ pendingUiRequestId: 'tui-private-question', pendingUiSource: 'tui-owner', preview: 'Li đang chờ câu trả lời' })
+    expect(JSON.stringify(v1Summary)).not.toContain('SENTINEL_PRIVATE_')
+    const legacyList = await legacy.call('session.watchList', {}) as { sessions: Array<{ sessionKey: string; status: string; preview?: string; pendingUiRequestId?: string }> }
+    const legacySummary = legacyList.sessions.find((item) => item.sessionKey === session)
+    expect(legacySummary?.pendingUiRequestId).toBeUndefined()
+    expect(legacySummary?.status).not.toBe('needsInput')
+  })
+
+  it('authorizes ui.activity session before owner lookup and keeps worker-owned activity a no-op', async () => {
+    const a = await pairNew('operator')
+    const otherSession = host.addSession('/work/pi-app', 'activity-other-session')
+    const forbiddenSession = host.addSession('/work/secret', 'activity-forbidden-session')
+    gw.ui.onTuiRequest(session, {
+      ownerEpoch: 4, pathHash: 'tui-activity-hash', sessionId: 'tui-session-activity', leaseId: 'tui-lease-activity', generation: 2,
+    }, {
+      requestId: 'tui-activity-question',
+      binding: { ownerEpoch: 4, pathHash: 'tui-activity-hash', sessionId: 'tui-session-activity', leaseId: 'tui-lease-activity', generation: 2 },
+      kind: 'ask_user_question',
+      schemaVersion: 1,
+      payload: { questions: [{ question: 'Activity?', options: [{ label: 'Yes' }] }] },
+    })
+
+    await expect(a.call('ui.activity', { id: 'tui-activity-question', sessionKey: otherSession })).resolves.toEqual({ accepted: false })
+    await expect(a.call('ui.activity', { id: 'tui-activity-question', sessionKey: session })).resolves.toEqual({ accepted: false })
+    await expect(a.call('ui.activity', { id: 'tui-activity-question', sessionKey: forbiddenSession }))
+      .rejects.toMatchObject({ err: { code: 'forbidden' } })
+
+    await a.call('session.open', { sessionKey: session })
+    void host.playRun(session, 'worker UI activity', { ask: true })
+    const workerRequest = await a.waitFor((event) => event.m === 'ui.request')
+    const workerId = (workerRequest.p as { id: string }).id
+    await expect(a.call('ui.activity', { id: workerId, sessionKey: session })).resolves.toEqual({ accepted: false })
+  })
+
+  it('authorizes before TUI route lookup and never falls back from legacy id-only to workerManager', async () => {
+    const a = await pairNew('operator')
+    await a.call('host.hello', { app: { name: 'test', version: '1', platform: 'test' }, caps: { templates: [], piUi: [], uiKinds: ['ask_user_question.v1'] } })
+    await a.call('session.open', { sessionKey: session })
+    const otherSession = host.addSession('/work/pi-app', 'other-session')
+    gw.ui.onTuiRequest(session, {
+      ownerEpoch: 4, pathHash: 'tui-path-hash-2', sessionId: 'tui-session-2', leaseId: 'tui-lease-2', generation: 2,
+    }, {
+      requestId: 'tui-auth-question',
+      binding: { ownerEpoch: 4, pathHash: 'tui-path-hash-2', sessionId: 'tui-session-2', leaseId: 'tui-lease-2', generation: 2 },
+      kind: 'ask_user_question',
+      schemaVersion: 1,
+      payload: { questions: [{ question: 'Question?', options: [{ label: 'Yes' }] }] },
+    })
+
+    await expect(a.call('ui.respond', {
+      id: 'tui-auth-question', sessionKey: otherSession, submissionId: 'submit-1',
+      result: { cancelled: false, answers: [{ questionIndex: 0, kind: 'option', value: 'Yes' }] },
+    })).resolves.toMatchObject({ accepted: false })
+    await expect(a.call('ui.respond', { id: 'tui-auth-question', result: { cancelled: false, answers: [] } }))
+      .rejects.toMatchObject({ err: { code: 'bad_request' } })
+    expect(host.calls.responded).toEqual([])
+    expect(host.calls.cancelled).toEqual([])
+  })
 })
 
 describe('settings', () => {

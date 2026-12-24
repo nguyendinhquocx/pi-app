@@ -32,6 +32,7 @@ import { loadNormalizedRightPanelPrefs } from '@renderer/lib/right-panel-runtime
 import { normalizeTimelineMaxAutoExpandedTools, normalizeTimelineVisibleTurns } from '@shared/timeline-settings'
 import { SidePanelHost } from '@renderer/features/side-panels/side-panel-host'
 import { ExtensionUIHost } from '@renderer/features/extension-ui/extension-ui-host'
+import { TuiPendingAskRow } from '@renderer/features/extension-ui/tui-pending-ask-row'
 import { AppToaster } from '@renderer/components/app/app-toaster'
 import { markExtensionNotifyAppReady } from '@renderer/lib/extension-notify-policy'
 import {
@@ -449,6 +450,7 @@ export default function App() {
               )}
               <MainColRightPanelToggle />
               <ComposerDock heroMode={showHome}>
+                <TuiPendingAskRow />
                 {/* The agent waiting on the user in their Chrome: answerable right above the composer. */}
                 <HelpBar activeTabId={null} where="chrome" className="mb-2 rounded-lg border" />
                 <Composer />

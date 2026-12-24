@@ -5,11 +5,14 @@ import i18n from '@renderer/lib/i18n'
 import { cn } from '@renderer/lib/utils'
 import { ipcClient } from '@renderer/lib/ipc-client'
 import { QuestionnaireDialog, type AskQuestionPayload } from './questionnaire-dialog'
+import { clearDrafts, type QuestionnaireResult } from './questionnaire-model'
 import { ImageReviewDialog, type ImageReviewPayload } from './image-review-dialog'
 import { ExtensionDialogShell } from './extension-dialog-shell'
 import {
   useExtensionUIStore,
+  extensionUiTuiRequestKey,
   type ExtensionUIPending,
+  type TuiSubmissionState,
 } from '@renderer/stores/extension-ui-store'
 import { useUIStore } from '@renderer/stores/ui-store'
 import {
@@ -206,16 +209,119 @@ function InputDialog({ title, placeholder, onSubmit, onSuspend, onCancel }: {
   )
 }
 
+const SUBMISSION_TIMEOUT_MS = 15_000
+const DEFINITIVE_REJECTIONS = new Set(['invalid_result', 'rate_limited'])
+const TERMINAL_ACKS = new Set(['already_answered', 'expired', 'generation_stale', 'not_owner', 'unauthorized', 'unsupported'])
+
 export function ExtensionUIHost() {
   const pending = useExtensionUIStore((s) => s.activePending)
   const clearAfterRespond = useExtensionUIStore((s) => s.clearAfterRespond)
+  const tuiSubmission = useExtensionUIStore((state) => {
+    const active = state.activePending
+    if (active?.method !== 'ask_user_question' || active.source !== 'tui-owner') return undefined
+    const sessionKey = active.sessionKey || active.sessionFile || ''
+    return state.tuiSubmissions[extensionUiTuiRequestKey(sessionKey, active.id)]
+  })
+  const activitySentAt = useRef<Record<string, number>>({})
 
   const cancelWorker = (id: string) => {
     const tid = findToolContextForUi().timelineItemId
+    clearDrafts(id)
     respond({ id, cancelled: true })
     clearExtensionToolRowFlags(tid)
     clearAfterRespond()
     reconcileStaleInteractiveToolRows(id)
+  }
+
+  const sendTuiSubmission = (result?: QuestionnaireResult, forceCancel = false) => {
+    const current = useExtensionUIStore.getState().activePending
+    if (current?.method !== 'ask_user_question' || current.source !== 'tui-owner' || current.schemaVersion !== 1) return
+    const sessionKey = current.sessionKey || current.sessionFile
+    if (!sessionKey) return
+    const store = useExtensionUIStore.getState()
+    const previous = store.getTuiSubmission(sessionKey, current.id)
+    if (previous?.phase === 'SUBMITTING') return
+
+    let payload: unknown
+    let submissionId: string
+    if (previous?.phase === 'UNKNOWN' && previous.submissionId && previous.result !== undefined) {
+      // UNKNOWN is immutable: retry only the exact result and ID that may already have committed.
+      payload = previous.result
+      submissionId = previous.submissionId
+    } else {
+      payload = forceCancel ? { cancelled: true, answers: [] } : result
+      if (payload === undefined) return
+      const samePayload = previous?.submissionId && JSON.stringify(previous.result) === JSON.stringify(payload)
+      submissionId = samePayload ? previous.submissionId! : globalThis.crypto.randomUUID()
+    }
+
+    store.setTuiSubmission(sessionKey, current.id, {
+      phase: 'SUBMITTING',
+      submissionId,
+      result: payload,
+      ...(previous?.status ? { status: previous.status } : {}),
+    })
+
+    const cancelled = !!(payload && typeof payload === 'object' && (payload as { cancelled?: unknown }).cancelled === true)
+    const channel = cancelled ? 'extension.cancelUI' : 'extension.respondUI'
+    const request = cancelled
+      ? { id: current.id, sessionKey, submissionId, source: 'tui-owner', reason: 'renderer-cancel' }
+      : { id: current.id, sessionKey, submissionId, source: 'tui-owner', result: payload }
+
+    const markUnknown = () => {
+      const latest = useExtensionUIStore.getState().getTuiSubmission(sessionKey, current.id)
+      if (latest?.submissionId !== submissionId || latest.phase !== 'SUBMITTING') return
+      useExtensionUIStore.getState().setTuiSubmission(sessionKey, current.id, {
+        ...latest,
+        phase: 'UNKNOWN',
+        status: 'unknown_state',
+      })
+    }
+
+    const settle = (ack: { ok?: boolean; accepted?: boolean; status?: string; retryAfterMs?: number } | null | undefined) => {
+      const latest = useExtensionUIStore.getState().getTuiSubmission(sessionKey, current.id)
+      if (!latest || latest.submissionId !== submissionId) return
+      if (ack?.ok === true && ack.accepted === true) {
+        clearDrafts(current.id)
+        useExtensionUIStore.getState().dismissById(current.id)
+        return
+      }
+      const status = typeof ack?.status === 'string' ? ack.status : 'unknown_state'
+      if (ack?.ok === true && DEFINITIVE_REJECTIONS.has(status)) {
+        useExtensionUIStore.getState().setTuiSubmission(sessionKey, current.id, {
+          phase: 'OPEN',
+          submissionId,
+          result: payload,
+          status,
+          ...(typeof ack.retryAfterMs === 'number'
+            ? { retryAfterMs: ack.retryAfterMs, retryAfterUntil: Date.now() + Math.max(0, ack.retryAfterMs) }
+            : {}),
+        })
+        return
+      }
+      if (ack?.ok === true && TERMINAL_ACKS.has(status)) {
+        // Ownership loss is terminal, but the answer draft is user data worth preserving.
+        if (status !== 'not_owner') clearDrafts(current.id)
+        if (status === 'not_owner') toast.error(i18n.t('common:askSessionOwnerChanged'))
+        useExtensionUIStore.getState().dismissById(current.id)
+        return
+      }
+      useExtensionUIStore.getState().setTuiSubmission(sessionKey, current.id, {
+        phase: 'UNKNOWN',
+        submissionId,
+        result: payload,
+        status,
+      })
+    }
+
+    const timeoutId = window.setTimeout(markUnknown, SUBMISSION_TIMEOUT_MS)
+    void ipcClient.invoke(channel, request).then((ack) => {
+      window.clearTimeout(timeoutId)
+      settle(ack)
+    }).catch(() => {
+      window.clearTimeout(timeoutId)
+      markUnknown()
+    })
   }
 
   if (!pending) return null
@@ -227,24 +333,56 @@ export function ExtensionUIHost() {
 
   // Keyed by request id: a new request never inherits the previous dialog's state.
   switch (pending.method) {
-    case 'ask_user_question':
+    case 'ask_user_question': {
+      const isTuiOwner = pending.source === 'tui-owner' && pending.schemaVersion === 1
+      const sessionKey = pending.sessionKey || pending.sessionFile
+      const phase = isTuiOwner ? tuiSubmission?.phase ?? 'OPEN' : 'OPEN'
+      const submissionStatus = isTuiOwner && tuiSubmission?.status
+        ? i18n.t(tuiSubmission.status === 'not_owner' ? 'common:askSessionOwnerChanged' : 'common:operationFailed')
+        : undefined
+      const onActivity = isTuiOwner && sessionKey
+        ? () => {
+            const now = Date.now()
+            const last = activitySentAt.current[pending.id] ?? 0
+            if (now - last < 5000) return
+            activitySentAt.current[pending.id] = now
+            void ipcClient.invoke('extension.activityUI', { id: pending.id, sessionKey }).catch(() => {})
+          }
+        : undefined
       return (
         <QuestionnaireDialog
           key={pending.id}
           requestId={pending.id}
           questions={pending.questions}
+          schemaVersion={isTuiOwner ? 1 : undefined}
+          phase={phase}
+          submissionStatus={submissionStatus}
+          retryAfterUntil={isTuiOwner ? tuiSubmission?.retryAfterUntil : undefined}
           onSubmit={(result) => {
+            if (isTuiOwner) {
+              sendTuiSubmission(result)
+              return
+            }
             const s = useExtensionUIStore.getState().suspended
             const tid = findToolContextForUi().timelineItemId || s?.timelineItemId
+            clearDrafts(pending.id)
             respond({ id: pending.id, result })
             clearExtensionToolRowFlags(tid)
             clearAfterRespond()
             if (result.cancelled) reconcileStaleInteractiveToolRows(pending.id)
           }}
-          onSuspend={suspendActiveDialog}
-          onCancel={() => cancelWorker(pending.id)}
+          onSuspend={() => {
+            if (isTuiOwner) useExtensionUIStore.getState().suspendTuiActive()
+            else suspendActiveDialog()
+          }}
+          onCancel={() => {
+            if (isTuiOwner) sendTuiSubmission(undefined, true)
+            else cancelWorker(pending.id)
+          }}
+          onActivity={onActivity}
         />
       )
+    }
     case 'image_review':
       return (
         <ImageReviewDialog

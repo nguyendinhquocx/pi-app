@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { dismissExtensionDialogState } from './extension-ui-channel'
 import { useExtensionUIStore } from '@renderer/stores/extension-ui-store'
+import { loadDrafts, saveDrafts } from '@renderer/features/extension-ui/questionnaire-model'
+import { toast } from 'sonner'
 
 vi.mock('@renderer/lib/ipc-client', () => ({
   ipcClient: { invoke: vi.fn(async () => ({})) },
@@ -35,6 +37,28 @@ describe('dismissExtensionDialogState', () => {
     dismissExtensionDialogState('dialog-1')
 
     expect(useExtensionUIStore.getState().suspended).toBeNull()
+  })
+
+  it('keeps TUI drafts and warns on not_owner dismiss events (event path, not just ack)', () => {
+    saveDrafts('dialog-1', [{ selected: [0], customText: '', freeText: '', note: 'keep me' } as never])
+    useExtensionUIStore.setState({
+      activePending: null,
+      suspended: null,
+      tuiSuspended: {
+        's1:dialog-1': {
+          sessionKey: 's1',
+          requestId: 'dialog-1',
+          pending: { id: 'dialog-1', method: 'ask_user_question', source: 'tui-owner' } as never,
+          suspendedAt: 1,
+        },
+      },
+    } as never)
+
+    dismissExtensionDialogState('dialog-1', { source: 'tui-owner', outcome: 'not_owner' })
+
+    expect(loadDrafts('dialog-1', 1)[0]?.note).toBe('keep me')
+    expect(toast.error).toHaveBeenCalled()
+    expect(useExtensionUIStore.getState().tuiSuspended['s1:dialog-1']).toBeUndefined()
   })
 
   it('keeps a different suspended dialog', () => {

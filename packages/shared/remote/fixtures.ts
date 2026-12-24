@@ -144,6 +144,15 @@ const uiRequests: UiRequest[] = [
     ],
   },
   {
+    id: 'u8',
+    sessionKey,
+    method: 'custom',
+    kind: 'ask_user_question',
+    schemaVersion: 1,
+    source: 'tui-owner',
+    questions: [{ question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+  },
+  {
     id: 'u7',
     sessionKey,
     method: 'custom',
@@ -309,6 +318,7 @@ const methodSamples: Samples = {
   'settings.cacheWarming.set': { params: { mode: 'idle' }, result: { mode: 'idle' } },
   'ui.respond': { params: { id: 'u6', result: { cancelled: false, answers: [] } }, result: { accepted: true } },
   'ui.cancel': { params: { id: 'u1' }, result: { accepted: false } },
+  'ui.activity': { params: { id: 'u8', sessionKey }, result: { accepted: true } },
   'file.read': { params: { sessionKey, path: 'src/auth.ts' }, result: { content: 'export const a = 1\n', size: 22, truncated: false, mime: 'text/typescript' } },
   'file.create': { params: { sessionKey, path: 'notes/new.md' }, result: { path: 'notes/new.md' } },
   'file.rename': { params: { sessionKey, path: 'notes/new.md', newName: 'first.md' }, result: { path: 'notes/first.md' } },

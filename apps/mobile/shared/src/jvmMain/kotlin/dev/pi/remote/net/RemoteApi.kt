@@ -46,7 +46,9 @@ import dev.pi.remote.protocol.UploadResult
 import dev.pi.remote.protocol.ThinkingSetResult
 import dev.pi.remote.protocol.ToolDetailParams
 import dev.pi.remote.protocol.ToolDetailResult
+import dev.pi.remote.protocol.UiActivityParams
 import dev.pi.remote.protocol.UiCancelParams
+import dev.pi.remote.protocol.UiRespondResult
 import dev.pi.remote.protocol.UiResponse
 import dev.pi.remote.protocol.WatchListParams
 
@@ -88,6 +90,9 @@ class RemoteApi(private val c: HostConnection) {
     suspend fun setCapability(sessionKey: String, id: String, on: Boolean) = c.typedCall("capability.set", CapabilitySetParams.serializer(), CapabilitySetParams(sessionKey, id, on), CapabilitySetResult.serializer())
     suspend fun cacheWarming() = c.typedCall("settings.cacheWarming.get", Empty.serializer(), Empty(), CacheWarmingValue.serializer()).mode
     suspend fun setCacheWarming(mode: String) = c.typedCall("settings.cacheWarming.set", CacheWarmingValue.serializer(), CacheWarmingValue(mode), CacheWarmingValue.serializer()).mode
-    suspend fun respondUi(response: UiResponse) = c.typedCall("ui.respond", UiResponse.serializer(), response, Accepted.serializer()).accepted
-    suspend fun cancelUi(id: String) = c.typedCall("ui.cancel", UiCancelParams.serializer(), UiCancelParams(id), Accepted.serializer()).accepted
+    suspend fun respondUi(response: UiResponse) = c.typedCall("ui.respond", UiResponse.serializer(), response, UiRespondResult.serializer())
+    suspend fun cancelUi(id: String, sessionKey: String? = null, submissionId: String? = null) =
+        c.typedCall("ui.cancel", UiCancelParams.serializer(), UiCancelParams(id, sessionKey, submissionId), UiRespondResult.serializer())
+    suspend fun activityUi(id: String, sessionKey: String) =
+        c.typedCall("ui.activity", UiActivityParams.serializer(), UiActivityParams(id, sessionKey), Accepted.serializer())
 }

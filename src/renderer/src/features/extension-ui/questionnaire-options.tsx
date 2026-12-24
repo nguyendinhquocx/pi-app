@@ -14,6 +14,7 @@ type QuestionnaireOptionsProps = {
   onPreview: (label: string) => void
   /** Ctrl/⌘+Enter inside the custom answer. */
   onCommit: () => void
+  disabled?: boolean
 }
 
 function Indicator({ checked, multi }: { checked: boolean; multi: boolean }) {
@@ -39,7 +40,7 @@ function Indicator({ checked, multi }: { checked: boolean; multi: boolean }) {
 const rowClass = (checked: boolean) =>
   cn(
     'questionnaire-option flex w-full items-start gap-3 rounded-lg border px-3 py-2.5 text-left outline-none',
-    'focus-visible:ring-2 focus-visible:ring-primary/40',
+    'focus-visible:bg-muted/70 focus-visible:font-semibold',
     checked ? 'border-primary/45 bg-primary/[0.06]' : 'border-border/70 hover:border-border hover:bg-accent/40',
   )
 
@@ -51,6 +52,7 @@ export function QuestionnaireOptions({
   onCustomChange,
   onPreview,
   onCommit,
+  disabled = false,
 }: QuestionnaireOptionsProps) {
   const { t } = useTranslation()
   const multi = !!question.multiSelect
@@ -63,17 +65,24 @@ export function QuestionnaireOptions({
   return (
     <div className="space-y-1.5" role={multi ? 'group' : 'radiogroup'} aria-label={question.question}>
       {question.options.map((option, index) => {
-        const checked = !draft.useCustom && draft.selected.includes(option.label)
+        const checked = multi ? draft.selected.includes(option.label) : !draft.useCustom && draft.selected.includes(option.label)
         return (
           <button
             key={option.label}
             type="button"
             role={multi ? 'checkbox' : 'radio'}
             aria-checked={checked}
+            aria-disabled={disabled}
+            disabled={disabled}
+            data-questionnaire-choice={index === 0 ? '' : undefined}
             className={rowClass(checked)}
             onClick={() => onChoose(option.label)}
-            onMouseEnter={() => onPreview(option.label)}
-            onFocus={() => onPreview(option.label)}
+            onMouseEnter={() => {
+              if (option.preview) onPreview(option.label)
+            }}
+            onFocus={() => {
+              if (option.preview) onPreview(option.label)
+            }}
           >
             <Indicator checked={checked} multi={multi} />
             <span className="min-w-0 flex-1">
@@ -83,7 +92,7 @@ export function QuestionnaireOptions({
               )}
             </span>
             {index < 9 && (
-              <kbd className="mt-0.5 hidden rounded border border-border/60 px-1 font-mono text-[10px] leading-4 text-muted-foreground/60 sm:block">
+              <kbd aria-hidden="true" className="mt-0.5 hidden rounded border border-border/60 px-1 font-mono text-[10px] leading-4 text-muted-foreground/60 sm:block">
                 {index + 1}
               </kbd>
             )}
@@ -95,7 +104,9 @@ export function QuestionnaireOptions({
           type="button"
           role={multi ? 'checkbox' : 'radio'}
           aria-checked={draft.useCustom}
-          className="flex w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+          aria-disabled={disabled}
+          disabled={disabled}
+          className="flex w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left outline-none focus-visible:bg-muted/70 focus-visible:font-semibold disabled:opacity-60"
           onClick={onChooseCustom}
         >
           <Indicator checked={draft.useCustom} multi={false} />
@@ -116,6 +127,7 @@ export function QuestionnaireOptions({
               rows={2}
               placeholder={t('extension:qOtherPlaceholder')}
               value={draft.custom}
+              disabled={disabled}
               onChange={(event) => onCustomChange(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {

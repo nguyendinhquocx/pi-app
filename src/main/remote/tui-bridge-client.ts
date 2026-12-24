@@ -171,6 +171,41 @@ export interface OwnerAbortOutcome {
   accepted: true
 }
 
+export type OwnerUiEvent = { ownerEpoch: number; seq: number; event: Record<string, unknown> }
+export type OwnerUiBinding = BridgeBinding
+export type OwnerUiReceipt = {
+  type: 'submission' | 'terminal'
+  requestId: string
+  submissionId?: string
+  fingerprint?: string
+  outcome: string
+  winningSubmissionId?: string
+  binding: OwnerUiBinding
+  expiresAt: number
+}
+export type OwnerUiSubscriptionSnapshot = {
+  supported: true
+  schemaVersion: 1
+  ownerEpoch: number
+  eventSeq: number
+  snapshotId: string
+  pendingRequest?: Record<string, unknown>
+  receiptCount: number
+}
+export type OwnerUiSubscribeResult =
+  | { supported: false }
+  | { supported: true; snapshot: OwnerUiSubscriptionSnapshot; binding: OwnerUiBinding; connectionId: string; unsubscribe(): void }
+export type OwnerUiResponseAck = {
+  accepted: boolean
+  status: string
+  submissionId?: string
+  fingerprint?: string
+  binding?: OwnerUiBinding
+  retryAfterMs?: number
+  /** Process-local socket identity; never crosses the owner bridge or remote client wire. */
+  connectionId?: string
+}
+
 /**
  * Live process-start identity lookup. Returns the canonical identity string
  * for `pid`, or `null` when the OS cannot prove one (dead, permission,
@@ -237,6 +272,7 @@ interface PendingWireRequest {
 
 interface LiveConnection {
   pathHash: string
+  instanceId: string
   socket: Socket
   binding: BridgeBinding
   generation: number
@@ -250,6 +286,7 @@ interface LiveConnection {
   pending: Map<string, PendingWireRequest>
   authPhase: boolean
   resolveAuth: ((ok: boolean) => void) | undefined
+  uiListeners: Set<(event: OwnerUiEvent) => void>
 }
 
 type DedupeEntry =
@@ -553,6 +590,7 @@ export class BridgeClient {
   private readonly dedupe = new Map<string, DedupeEntry>()
   /** Per-session wire serialization: at most one prompt/abort in flight per bridge connection, so wire-id correlation can never cross-talk between caller namespaces. */
   private readonly wireSlots = new Map<string, Promise<void>>()
+  private readonly connectionListeners = new Map<string, Set<(connected: boolean) => void>>()
   private closed = false
 
   constructor(options: BridgeClientOptions = {}) {
@@ -842,6 +880,228 @@ export class BridgeClient {
     throw new BridgeClientError(parsed.code, parsed.message)
   }
 
+  /** Subscribe to the typed ask-user stream on the existing per-owner socket. */
+  async subscribeUi(sessionFile: string, onEvent: (event: OwnerUiEvent) => void): Promise<OwnerUiSubscribeResult> {
+    const probe = await this.ensureVerified(sessionFile, { mutation: true })
+    const conn = probe.state === 'verified-owner' ? this.connections.get(probe.pathHash) : undefined
+    if (!conn || conn.dead) throw new BridgeClientError('owner_unavailable', 'owner bridge is not connected', probe.state)
+    conn.uiListeners.add(onEvent)
+    const unsubscribe = () => conn.uiListeners.delete(onEvent)
+    let frame: BridgeResponseFrame
+    try {
+      frame = await this.sendRequest(conn, {
+        type: 'owner.ui.subscribe',
+        id: `ui-subscribe-${randomUUID()}`,
+        capability: 'ask_user_question.v1',
+      }, this.ackDeadlineMs, () => {})
+    } catch (error) {
+      unsubscribe()
+      throw error
+    }
+    if (frame.success !== true) {
+      unsubscribe()
+      const parsed = parseBridgeError(frame)
+      if (parsed && ['not_supported', 'unsupported', 'unknown_method'].includes(parsed.code)) return { supported: false }
+      throw new BridgeClientError(parsed?.code ?? 'unknown_state', parsed?.message ?? 'malformed owner.ui.subscribe response')
+    }
+    const data = isRecord(frame.data) ? frame.data : undefined
+    if (data?.supported === false || data?.status === 'unsupported') {
+      unsubscribe()
+      return { supported: false }
+    }
+    if (typeof data?.status === 'string') {
+      unsubscribe()
+      throw new BridgeClientError(data.status, `owner.ui.subscribe refused: ${data.status}`)
+    }
+    const snapshotId = data?.snapshotId
+    const ownerEpoch = data?.ownerEpoch
+    const eventSeq = data?.eventSeq
+    const receiptCount = data?.receiptCount
+    if (
+      data?.supported !== true || data.schemaVersion !== 1 ||
+      typeof snapshotId !== 'string' || !snapshotId ||
+      typeof ownerEpoch !== 'number' || !Number.isInteger(ownerEpoch) ||
+      typeof eventSeq !== 'number' || !Number.isInteger(eventSeq) || eventSeq < 0 ||
+      typeof receiptCount !== 'number' || !Number.isInteger(receiptCount) || receiptCount < 0 ||
+      (data.pendingRequest !== undefined && !isRecord(data.pendingRequest))
+    ) {
+      unsubscribe()
+      throw new BridgeClientError('unknown_state', 'malformed owner.ui.subscribe snapshot')
+    }
+    if (ownerEpoch !== conn.binding.ownerEpoch) {
+      unsubscribe()
+      this.invalidateConnection(probe.pathHash)
+      throw new BridgeClientError('generation_stale', 'owner epoch changed during UI subscription')
+    }
+    const snapshot: OwnerUiSubscriptionSnapshot = {
+      supported: true,
+      schemaVersion: 1,
+      ownerEpoch,
+      eventSeq,
+      snapshotId,
+      ...(isRecord(data.pendingRequest) ? { pendingRequest: data.pendingRequest } : {}),
+      receiptCount,
+    }
+    this.notifyConnectionState(probe.pathHash, true)
+    return { supported: true, snapshot, binding: { ...conn.binding }, connectionId: conn.instanceId, unsubscribe }
+  }
+
+  /** Read one immutable receipt page from the current connection snapshot. */
+  async uiReceipts(
+    sessionFile: string,
+    snapshotId: string,
+    cursor?: string,
+    expected?: { ownerEpoch: number; eventSeq: number; receiptCount: number },
+  ): Promise<{ receipts: OwnerUiReceipt[]; nextCursor?: string }> {
+    const probe = await this.ensureVerified(sessionFile, { mutation: true })
+    const conn = probe.state === 'verified-owner' ? this.connections.get(probe.pathHash) : undefined
+    if (!conn || conn.dead) throw new BridgeClientError('owner_unavailable', 'owner bridge is not connected', probe.state)
+    const frame = await this.sendRequest(conn, {
+      type: 'owner.ui.receipts',
+      id: `ui-receipts-${randomUUID()}`,
+      snapshotId,
+      ...(cursor ? { cursor } : {}),
+      limit: 32,
+    }, this.ackDeadlineMs, () => {})
+    if (frame.success !== true) {
+      const parsed = parseBridgeError(frame)
+      throw new BridgeClientError(parsed?.code ?? 'unknown_state', parsed?.message ?? 'malformed owner.ui.receipts response')
+    }
+    const data = isRecord(frame.data) ? frame.data : undefined
+    if (!Array.isArray(data?.receipts) || data.snapshotId !== snapshotId ||
+      typeof data.ownerEpoch !== 'number' || !Number.isInteger(data.ownerEpoch) ||
+      typeof data.eventSeq !== 'number' || !Number.isInteger(data.eventSeq) ||
+      typeof data.receiptCount !== 'number' || !Number.isInteger(data.receiptCount) || data.receiptCount < 0 ||
+      (expected && (data.ownerEpoch !== expected.ownerEpoch || data.eventSeq !== expected.eventSeq || data.receiptCount !== expected.receiptCount)) ||
+      (data.nextCursor !== undefined && typeof data.nextCursor !== 'string')) {
+      throw new BridgeClientError('unknown_state', 'malformed or mismatched owner.ui.receipts page')
+    }
+    const receipts: OwnerUiReceipt[] = []
+    for (const raw of data.receipts) {
+      if (!isRecord(raw) || typeof raw.requestId !== 'string' || (raw.type !== 'submission' && raw.type !== 'terminal') ||
+        typeof raw.outcome !== 'string' || typeof raw.expiresAt !== 'number' || !Number.isInteger(raw.expiresAt) || raw.expiresAt < 0) {
+        throw new BridgeClientError('unknown_state', 'malformed owner.ui receipt')
+      }
+      const binding = parseOwnerUiBinding(raw.binding)
+      if (!binding) throw new BridgeClientError('unknown_state', 'owner.ui receipt binding is malformed')
+      if (raw.type === 'submission' && (typeof raw.submissionId !== 'string' || typeof raw.fingerprint !== 'string')) {
+        throw new BridgeClientError('unknown_state', 'owner.ui submission receipt is incomplete')
+      }
+      if (raw.winningSubmissionId !== undefined && typeof raw.winningSubmissionId !== 'string') {
+        throw new BridgeClientError('unknown_state', 'owner.ui terminal receipt is malformed')
+      }
+      if (raw.fingerprint !== undefined && typeof raw.fingerprint !== 'string') {
+        throw new BridgeClientError('unknown_state', 'owner.ui receipt fingerprint is malformed')
+      }
+      if (raw.type === 'terminal' && (raw.outcome === 'accepted' || raw.outcome === 'cancelled') &&
+        (typeof raw.winningSubmissionId !== 'string' || typeof raw.fingerprint !== 'string')) {
+        throw new BridgeClientError('unknown_state', 'owner.ui winning terminal receipt is incomplete')
+      }
+      if (raw.type === 'terminal' && (raw.winningSubmissionId === undefined) !== (raw.fingerprint === undefined)) {
+        throw new BridgeClientError('unknown_state', 'owner.ui terminal receipt fingerprint is inconsistent')
+      }
+      receipts.push({ ...raw, binding } as OwnerUiReceipt)
+    }
+    return { receipts, ...(typeof data.nextCursor === 'string' ? { nextCursor: data.nextCursor } : {}) }
+  }
+
+  /** Submit or cancel one immutable TUI questionnaire payload. */
+  async respondUi(input: {
+    sessionFile: string
+    requestId: string
+    submissionId: string
+    binding: OwnerUiBinding
+    connectionId?: string
+    result: unknown
+  }): Promise<OwnerUiResponseAck> {
+    const probe = await this.ensureVerified(input.sessionFile, { mutation: true, pathHash: input.binding.pathHash })
+    const conn = probe.state === 'verified-owner' ? this.connections.get(input.binding.pathHash) : undefined
+    if (!conn || conn.dead) throw new BridgeClientError('owner_unavailable', 'owner bridge is not connected', probe.state)
+    if (!sameBridgeBinding(conn.binding, input.binding)) throw new BridgeClientError('generation_stale', 'owner UI binding changed')
+    if (input.connectionId && conn.instanceId !== input.connectionId) throw new BridgeClientError('unknown_state', 'owner UI connection was retired')
+    const resultJson = safeJson(input.result)
+    if (!resultJson || Buffer.byteLength(resultJson, 'utf8') > 384 * 1024 || !allStringValuesAtMost(input.result, 64 * 1024)) {
+      throw new BridgeClientError('invalid_result', 'owner UI result exceeds the typed payload limits')
+    }
+    const payload = {
+      type: 'owner.ui.respond',
+      id: `ui-respond-${randomUUID()}`,
+      requestId: input.requestId,
+      submissionId: input.submissionId,
+      binding: { ...input.binding },
+      result: input.result,
+    }
+    const frameJson = safeJson(payload)
+    if (!frameJson || Buffer.byteLength(frameJson, 'utf8') > 512 * 1024) {
+      throw new BridgeClientError('invalid_result', 'owner UI frame exceeds the typed payload limits')
+    }
+    const frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => {})
+    if (frame.success === true) {
+      const data = isRecord(frame.data) ? frame.data : undefined
+      const status = typeof data?.status === 'string' ? data.status : ''
+      if (status === 'accepted') {
+        if (
+          data?.requestId !== input.requestId || data.submissionId !== input.submissionId ||
+          typeof data.fingerprint !== 'string' || !sameBindingRecord(data.binding, input.binding)
+        ) throw new BridgeClientError('unknown_state', 'owner UI ack did not prove the submitted result')
+        return { accepted: true, status, submissionId: input.submissionId, fingerprint: data.fingerprint, binding: { ...input.binding }, connectionId: conn.instanceId }
+      }
+      if (status === 'generation_stale' || status === 'not_owner') this.invalidateConnection(input.binding.pathHash)
+      return {
+        accepted: false,
+        status: status || 'unknown_state',
+        ...(typeof data?.retryAfterMs === 'number' ? { retryAfterMs: data.retryAfterMs } : {}),
+        ...(typeof data?.submissionId === 'string' ? { submissionId: data.submissionId } : {}),
+        ...(typeof data?.fingerprint === 'string' ? { fingerprint: data.fingerprint } : {}),
+      }
+    }
+    const parsed = parseBridgeError(frame)
+    if (!parsed) throw new BridgeClientError('unknown_state', 'malformed owner.ui.respond response')
+    if (parsed.code === 'generation_stale' || parsed.code === 'not_owner') this.invalidateConnection(input.binding.pathHash)
+    if (parsed.code === 'unknown_state') throw new BridgeClientError('unknown_state', parsed.message)
+    return { accepted: false, status: parsed.code }
+  }
+
+  /** Control-only activity pulse: no question, answer, or note text crosses this method. */
+  async activityUi(sessionFile: string, requestId: string, binding: OwnerUiBinding): Promise<boolean> {
+    const probe = await this.ensureVerified(sessionFile, { mutation: true, pathHash: binding.pathHash })
+    const conn = probe.state === 'verified-owner' ? this.connections.get(binding.pathHash) : undefined
+    if (!conn || conn.dead || !sameBridgeBinding(conn.binding, binding)) return false
+    const frame = await this.sendRequest(conn, {
+      type: 'owner.ui.activity',
+      id: `ui-activity-${randomUUID()}`,
+      requestId,
+      binding: { ...binding },
+    }, this.ackDeadlineMs, () => {})
+    if (frame.success !== true || !isRecord(frame.data)) return false
+    if (frame.data.status === 'generation_stale' || frame.data.status === 'not_owner') this.invalidateConnection(binding.pathHash)
+    return frame.data.status === 'accepted' && frame.data.requestId === requestId && sameBindingRecord(frame.data.binding, binding)
+  }
+
+  /** Retire the shared owner socket when a snapshot/event gap requires a fresh barrier. */
+  retireConnection(pathHash: string): void {
+    this.invalidateConnection(pathHash)
+  }
+
+  /** Observe connection retirement/recreation for one pathHash without opening another socket. */
+  onConnectionState(pathHash: string, listener: (connected: boolean) => void): () => void {
+    let listeners = this.connectionListeners.get(pathHash)
+    if (!listeners) this.connectionListeners.set(pathHash, (listeners = new Set()))
+    listeners.add(listener)
+    const conn = this.connections.get(pathHash)
+    if (conn && !conn.dead) listener(true)
+    return () => {
+      listeners?.delete(listener)
+      if (!listeners?.size) this.connectionListeners.delete(pathHash)
+    }
+  }
+
+  private notifyConnectionState(pathHash: string, connected: boolean): void {
+    for (const listener of this.connectionListeners.get(pathHash) ?? []) {
+      try { listener(connected) } catch { /* observers cannot break the bridge */ }
+    }
+  }
+
   /** Destroy all sockets (shutdown/tests). Pending prompts settle as unknown; in-flight probes abort. */
   close(): void {
     this.closed = true
@@ -1123,6 +1383,7 @@ export class BridgeClient {
       conn.verifiedAt = this.now()
       conn.expiresAt = this.now() + this.verifiedTtlMs
       conn.authPhase = false
+      this.notifyConnectionState(pathHash, true)
       return { ...base, state: 'verified-owner', binding: { ...binding }, ...partial }
     } catch {
       this.destroyConnection(conn)
@@ -1141,6 +1402,7 @@ export class BridgeClient {
     socket.setEncoding('utf8')
     const conn: LiveConnection = {
       pathHash,
+      instanceId: randomUUID(),
       socket,
       binding: { sessionId: '', pathHash, leaseId: '', ownerEpoch: 0, generation: -1 },
       generation: -1,
@@ -1154,6 +1416,7 @@ export class BridgeClient {
       pending: new Map(),
       authPhase: true,
       resolveAuth: undefined,
+      uiListeners: new Set(),
     }
     this.connections.set(pathHash, conn)
     socket.on('data', (chunk: string) => this.onSocketData(conn, chunk))
@@ -1192,6 +1455,22 @@ export class BridgeClient {
       resolve?.(parsed.success === true)
       return
     }
+    if (parsed.type === 'owner_epoch_changed') {
+      // This is an outer control frame, not an owner_event. The old socket/binding is retired
+      // immediately so a later subscribe snapshot must arrive over a distinct connection.
+      this.invalidateConnection(conn.pathHash)
+      return
+    }
+    if (parsed.type === 'owner_event') {
+      const ownerEpoch = parsed.owner_epoch
+      const seq = parsed.seq
+      if (typeof ownerEpoch !== 'number' || !Number.isInteger(ownerEpoch) || typeof seq !== 'number' || !Number.isInteger(seq) || !isRecord(parsed.event)) return
+      const event: OwnerUiEvent = { ownerEpoch, seq, event: parsed.event }
+      for (const listener of conn.uiListeners) {
+        try { listener(event) } catch { /* event consumers cannot break wire dispatch */ }
+      }
+      return
+    }
     if (parsed.type !== 'response' || typeof parsed.id !== 'string') return
     const pending = conn.pending.get(parsed.id)
     if (!pending) return
@@ -1209,6 +1488,7 @@ export class BridgeClient {
   private onSocketLost(conn: LiveConnection): void {
     if (conn.dead) return
     conn.dead = true
+    this.notifyConnectionState(conn.pathHash, false)
     conn.resolveAuth?.(false)
     conn.resolveAuth = undefined
     for (const pending of conn.pending.values()) {
@@ -1372,6 +1652,45 @@ function raceDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseOwnerUiBinding(value: unknown): OwnerUiBinding | undefined {
+  if (!isRecord(value) || typeof value.ownerEpoch !== 'number' || !Number.isInteger(value.ownerEpoch) ||
+    typeof value.pathHash !== 'string' || typeof value.sessionId !== 'string' || typeof value.leaseId !== 'string' ||
+    typeof value.generation !== 'number' || !Number.isInteger(value.generation)) return undefined
+  return {
+    ownerEpoch: value.ownerEpoch,
+    pathHash: value.pathHash,
+    sessionId: value.sessionId,
+    leaseId: value.leaseId,
+    generation: value.generation,
+  }
+}
+
+function sameBindingRecord(value: unknown, expected: OwnerUiBinding): boolean {
+  const binding = parseOwnerUiBinding(value)
+  return !!binding && sameBridgeBinding(binding, expected)
+}
+
+function safeJson(value: unknown): string | undefined {
+  try {
+    const encoded = JSON.stringify(value)
+    return typeof encoded === 'string' ? encoded : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function allStringValuesAtMost(value: unknown, maxBytes: number): boolean {
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8') <= maxBytes
+  if (Array.isArray(value)) return value.every((item) => allStringValuesAtMost(item, maxBytes))
+  if (isRecord(value)) return Object.entries(value).every(([key, item]) => Buffer.byteLength(key, 'utf8') <= maxBytes && allStringValuesAtMost(item, maxBytes))
+  return true
+}
+
+function sameBridgeBinding(a: OwnerUiBinding, b: OwnerUiBinding): boolean {
+  return a.ownerEpoch === b.ownerEpoch && a.pathHash === b.pathHash &&
+    a.sessionId === b.sessionId && a.leaseId === b.leaseId && a.generation === b.generation
 }
 
 /** Admission states that prove the bridge committed the turn (spec A1). `pending` and anything else prove nothing. */

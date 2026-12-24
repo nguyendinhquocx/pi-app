@@ -165,6 +165,9 @@ export const SessionSummarySchema = z
     updatedAt: z.number(),
     /** Last answer line, pending question, or failure text. */
     preview: z.string().optional(),
+    /** TUI-owner pending id is exposed only to ask_user_question.v1 clients. */
+    pendingUiRequestId: z.string().optional(),
+    pendingUiSource: z.literal('tui-owner').optional(),
     /** Running sessions: the step in progress, e.g. "npm run lint". */
     live: z.string().optional(),
     liveCategory: ToolStepSchema.shape.category.optional(),

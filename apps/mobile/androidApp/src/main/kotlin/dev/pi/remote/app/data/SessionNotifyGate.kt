@@ -18,6 +18,7 @@ package dev.pi.remote.app.data
  */
 internal class SessionNotifyGate {
     private val notified = HashMap<String, String>()
+    private val notifiedTuiAsks = HashSet<String>()
 
     @Synchronized
     fun shouldNotify(
@@ -30,8 +31,9 @@ internal class SessionNotifyGate {
         wasSettledAt: Long?,
         openAndVisible: Boolean,
         completionsEnabled: Boolean,
+        pendingUiSource: String? = null,
     ): Boolean {
-        val asks = wasStatus != null && status == "needsInput" && wasStatus != "needsInput"
+        val asks = pendingUiSource != "tui-owner" && wasStatus != null && status == "needsInput" && wasStatus != "needsInput"
         val isTerminal = status != "running" && status != "needsInput"
         val newOutcome = wasStatus != null && settledOutcome != null && settledAt != null && isTerminal &&
             (wasStatus == "running" || wasSettledAt != settledAt)
@@ -44,14 +46,25 @@ internal class SessionNotifyGate {
         return true
     }
 
+    /** First sight is eligible even without a previous summary; identity is per session + request. */
+    @Synchronized
+    fun shouldNotifyTuiAsk(key: String, source: String?, requestId: String?, appForeground: Boolean): Boolean {
+        if (source != "tui-owner" || requestId.isNullOrBlank()) return false
+        val identity = "$key\u0000$requestId"
+        if (!notifiedTuiAsks.add(identity)) return false
+        return !appForeground
+    }
+
     /** Drops remembered state for one session (host switch hygiene). */
     @Synchronized
     fun forget(key: String) {
         notified.remove(key)
+        notifiedTuiAsks.removeAll { it.startsWith("$key\u0000") }
     }
 
     @Synchronized
     fun clear() {
         notified.clear()
+        notifiedTuiAsks.clear()
     }
 }

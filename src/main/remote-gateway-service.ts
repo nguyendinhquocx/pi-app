@@ -1,5 +1,5 @@
 import QRCode from 'qrcode'
-import type { Role } from '@shared/remote'
+import type { Role, UiResponse } from '@shared/remote'
 import { resolveActiveAgentDir } from './agent-dir'
 import { RemoteGateway, type GatewayStatus } from './remote/gateway'
 import { createElectronRemoteHost } from './remote-host-electron'
@@ -66,6 +66,22 @@ export async function startRemoteGatewayIfEnabled(): Promise<void> {
 
 export async function stopRemoteGateway(): Promise<void> {
   await gateway?.stop()
+}
+
+/** Source-aware Desktop IPC route; null means the gateway has no matching pending request. */
+export async function routeDesktopUiResponse(response: UiResponse): Promise<{ handled: boolean; accepted: boolean; status?: string; retryAfterMs?: number }> {
+  if (!gateway) return { handled: false, accepted: false }
+  return gateway.ui.respondFromDesktop(response)
+}
+
+export async function routeDesktopUiCancel(id: string, submissionId?: string, reason?: string): Promise<{ handled: boolean; accepted: boolean; status?: string; retryAfterMs?: number }> {
+  if (!gateway) return { handled: false, accepted: false }
+  return gateway.ui.cancelFromDesktop(id, submissionId, reason)
+}
+
+export async function routeDesktopUiActivity(id: string, sessionKey: string): Promise<boolean> {
+  if (!gateway) return false
+  return gateway.ui.activity(id, sessionKey)
 }
 
 export async function remoteStatus(): Promise<RemoteStatus> {

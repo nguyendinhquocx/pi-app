@@ -24,7 +24,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,6 +49,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.core.content.ContextCompat
 import dev.pi.remote.app.data.Attachment
 import dev.pi.remote.app.data.AttachmentPrep
@@ -79,6 +83,9 @@ import dev.pi.remote.R
 import dev.pi.remote.app.data.RemoteRepository
 import dev.pi.remote.app.data.SendOutcome
 import dev.pi.remote.app.data.TuiSend
+import dev.pi.remote.app.data.UiSubmissionPhase
+import dev.pi.remote.app.data.UiSubmissionProgress
+import dev.pi.remote.app.data.uiSubmissionKey
 import dev.pi.remote.app.theme.Pi
 import dev.pi.remote.app.theme.PiIcon
 import dev.pi.remote.app.theme.PiIcons
@@ -96,6 +103,7 @@ import dev.pi.remote.protocol.CapabilityRow
 import dev.pi.remote.protocol.ModelListResult
 import dev.pi.remote.protocol.ToolStep
 import dev.pi.remote.protocol.Turn
+import dev.pi.remote.protocol.UiAskQuestions
 import dev.pi.remote.protocol.UiNotify
 import dev.pi.remote.protocol.UiRequest
 import dev.pi.remote.protocol.UiResponse
@@ -140,7 +148,13 @@ fun effectiveComposerThinking(picked: String?, stateThinking: String?, selectedT
     picked ?: stateThinking ?: selectedThinking ?: latestMetaThinking
 
 @Composable
-fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit, onOpenSession: (String) -> Unit = {}) {
+fun SessionScreen(
+    repo: RemoteRepository,
+    sessionKey: String,
+    onBack: () -> Unit,
+    onOpenSession: (String) -> Unit = {},
+    incomingUiRequestId: String? = null,
+) {
     val sessionId = remember(sessionKey) { canonicalSessionKey(sessionKey) }
     val timelines by repo.timelines.collectAsState()
     val connection by repo.connection.collectAsState()
@@ -177,7 +191,20 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         val composite = timeline?.state?.thinking ?: models?.thinking ?: parentMeta.thinking
         if (pickedThinking != null && pickedThinking == composite) pickedThinking = null
     }
-    var deferred by remember { mutableStateOf(setOf<String>()) }
+    var deferred by remember(sessionId) { mutableStateOf(setOf<String>()) }
+    val uiSubmissions by repo.uiSubmissions.collectAsState()
+    LaunchedEffect(incomingUiRequestId, sessionId) {
+        val requestId = incomingUiRequestId ?: return@LaunchedEffect
+        deferred = deferred - requestId
+        repo.clearTuiQuestionNotification(sessionId, requestId)
+    }
+    LaunchedEffect(sessionId, summary?.pendingUiSource, summary?.pendingUiRequestId) {
+        if (summary?.pendingUiSource == "tui-owner") summary.pendingUiRequestId?.let { repo.clearTuiQuestionNotification(sessionId, it) }
+    }
+    LaunchedEffect(timeline?.pendingUi) {
+        val liveIds = timeline?.pendingUi.orEmpty().map { it.id }.toSet()
+        deferred = deferred.intersect(liveIds)
+    }
     val context = LocalContext.current
     val attachments = remember(sessionKey) { mutableStateListOf<Attachment>() }
     val prepared = remember(sessionKey) { HashMap<String, PreparedAttachment>() }
@@ -347,6 +374,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         title = timeline?.title?.ifEmpty { null } ?: summary?.title?.ifEmpty { null } ?: stringResource(R.string.session_untitled),
         project = summary?.projectId?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty(),
         timeline = timeline,
+        sessionKey = sessionId,
         connection = connection,
         canWrite = repo.canWrite,
         draft = draft,
@@ -359,6 +387,7 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
         pickedThinking = pickedThinking,
         toolsOn = caps.count { it.enabled },
         deferredUi = deferred,
+        uiSubmissions = uiSubmissions,
         pendingSends = pendingSends[sessionId].orEmpty(),
         sessionReady = sessionReady,
         onRetryPending = { messageId ->
@@ -509,8 +538,13 @@ fun SessionScreen(repo: RemoteRepository, sessionKey: String, onBack: () -> Unit
             scope.launch { repo.models(sessionKey)?.let { models = it } }
         },
         onAnswer = { resp -> scope.launch { repo.respondUi(sessionKey, resp) } },
+        onRetryUi = { id -> scope.launch { repo.retryUi(sessionKey, id) } },
+        onActivity = { id -> scope.launch { repo.activityUi(sessionKey, id) } },
+        onCancelUi = { id, submissionId -> scope.launch { repo.cancelUi(sessionKey, id, submissionId) } },
         onSkip = { id -> scope.launch { repo.cancelUi(sessionKey, id) } },
         onDefer = { id -> deferred = deferred + id },
+        onReopenUi = { id -> deferred = deferred - id },
+        onDismissOwnerChangedUi = { id -> repo.dismissOwnerChangedUi(sessionKey, id) },
         loadDetail = { step -> repo.toolDetail(sessionKey, step.toolCallId)?.output },
     )
 
@@ -621,6 +655,7 @@ fun SessionContent(
     title: String,
     project: String,
     timeline: SessionTimeline?,
+    sessionKey: String = timeline?.sessionKey.orEmpty(),
     connection: HostConnection.State,
     canWrite: Boolean,
     draft: TextFieldValue,
@@ -628,6 +663,7 @@ fun SessionContent(
     notice: String?,
     toolsOn: Int,
     deferredUi: Set<String>,
+    uiSubmissions: Map<String, UiSubmissionProgress> = emptyMap(),
     pendingSends: List<PendingSend> = emptyList(),
     sessionReady: Boolean = true,
     onRetryPending: (String) -> Unit = {},
@@ -662,6 +698,11 @@ fun SessionContent(
     onAnswer: (UiResponse) -> Unit,
     onSkip: (String) -> Unit,
     onDefer: (String) -> Unit,
+    onRetryUi: (String) -> Unit = {},
+    onActivity: (String) -> Unit = {},
+    onCancelUi: (String, String?) -> Unit = { _, _ -> },
+    onReopenUi: (String) -> Unit = {},
+    onDismissOwnerChangedUi: (String) -> Unit = {},
     loadDetail: suspend (ToolStep) -> String?,
     listState: LazyListState = rememberLazyListState(),
     initialExpanded: Set<String> = emptySet(),
@@ -685,7 +726,16 @@ fun SessionContent(
     var detail by remember { mutableStateOf<Pair<List<ToolStep>, Int>?>(null) }
     var viewing by remember { mutableStateOf<Pair<String, MessagePart>?>(null) }
     var acting by remember { mutableStateOf<Pair<String, MessagePart>?>(null) }
-    val question: UiRequest? = timeline?.pendingUi?.firstOrNull { it !is UiNotify && it.id !in deferredUi }
+    val ownerChangedQuestions = uiSubmissions.asSequence()
+        .filter { (key, progress) -> key.startsWith("$sessionKey\u0000") && progress.phase == UiSubmissionPhase.OWNER_CHANGED }
+        .mapNotNull { it.value.request }
+        .toList()
+    val liveQuestion = timeline?.pendingUi?.firstOrNull { it !is UiNotify && it.id !in deferredUi }
+    val question: UiRequest? = liveQuestion ?: ownerChangedQuestions.firstOrNull { it.id !in deferredUi }
+    val questionProgress = question?.let { uiSubmissions[uiSubmissionKey(it.sessionKey, it.id)] }
+    val deferredQuestion = timeline?.pendingUi?.firstOrNull { it !is UiNotify && it.id in deferredUi }
+        ?: ownerChangedQuestions.firstOrNull { it.id in deferredUi }
+    val deferredQuestionProgress = deferredQuestion?.let { uiSubmissions[uiSubmissionKey(it.sessionKey, it.id)] }
     val offset = remember { java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong() }
     val reviewNow by androidx.compose.runtime.rememberUpdatedState(onReview)
     // One instance for the screen's lifetime: a fresh object per recomposition would defeat skipping on every turn.
@@ -734,6 +784,14 @@ fun SessionContent(
     BackHandler(enabled = panel.targetValue > 0f || panel.value > 0f) { settlePanel(1000f) }
     var todoOpen by rememberSaveable(timeline?.sessionKey) { mutableStateOf(false) }
     BackHandler(enabled = todoOpen) { todoOpen = false }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    BackHandler(enabled = question is UiAskQuestions) {
+        val ask = question as? UiAskQuestions ?: return@BackHandler
+        if (imeVisible) keyboardController?.hide()
+        else if (questionProgress?.phase == null || questionProgress.phase == UiSubmissionPhase.OPEN || questionProgress.phase == UiSubmissionPhase.OWNER_CHANGED) onDefer(ask.id)
+        // SUBMITTING/UNKNOWN is deliberately swallowed: the exact payload must stay frozen.
+    }
     // Swipe left anywhere (not from the edges: those are system back) pulls the panel in; right closes it.
     Column(Modifier.fillMaxSize().background(Pi.c.bg).imePadding().draggable(dragState, Orientation.Horizontal, onDragStopped = { v -> settlePanel(v) })) {
         TopBar(
@@ -806,8 +864,31 @@ fun SessionContent(
         }
 
         if (question == null) state?.todo?.let { TodoTray(it, todoOpen) { todoOpen = !todoOpen } }
+        if (question == null && deferredQuestion != null) {
+            val ownerChanged = deferredQuestionProgress?.phase == UiSubmissionPhase.OWNER_CHANGED
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(if (ownerChanged) R.string.question_owner_changed else R.string.question_deferred),
+                    style = Pi.t.meta.copy(color = if (ownerChanged) Pi.c.warn else Pi.c.fg3),
+                    modifier = Modifier.weight(1f),
+                )
+                QuietButton(stringResource(R.string.question_reopen), { onReopenUi(deferredQuestion.id) }, modifier = Modifier.heightIn(min = 48.dp))
+                if (ownerChanged) QuietButton(stringResource(R.string.close), { onDismissOwnerChangedUi(deferredQuestion.id) }, modifier = Modifier.heightIn(min = 48.dp))
+            }
+        }
         if (question != null) {
-            QuestionCard(question, enabled = canWrite && sessionReady && connection is HostConnection.State.Ready, onAnswer = onAnswer, onSkip = { onSkip(question.id) }, onDesktop = { onDefer(question.id) })
+            QuestionCard(
+                req = question,
+                enabled = canWrite && sessionReady && connection is HostConnection.State.Ready,
+                progress = questionProgress,
+                onAnswer = onAnswer,
+                onRetry = { onRetryUi(question.id) },
+                onActivity = onActivity,
+                onDefer = { onDefer(question.id) },
+                onCancel = { submissionId -> onCancelUi(question.id, submissionId) },
+                onDismiss = { onDismissOwnerChangedUi(question.id) },
+                onSkip = { onSkip(question.id) },
+            )
         } else {
             Composer(
                 text = draft,

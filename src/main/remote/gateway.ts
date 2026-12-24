@@ -13,6 +13,10 @@ import { SessionHub } from './session-hub'
 import { setRemoteTapSink } from './tap'
 import { createPortTurnRouter, isTuiPromptInjectEnabled, TUI_INJECT_FEATURE, type TurnRouter, type TurnRouterDeps } from './turn-router'
 import { UiRouter } from './ui-router'
+import { getSharedBridgeClient } from './turn-router'
+import type { BridgeClient } from './tui-bridge-client'
+import { resolveActiveAgentDir } from '../agent-dir'
+import { TuiOwnerSubscriptionManager } from './tui-ui-subscriptions'
 
 export const REMOTE_FEATURES = ['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps']
 const HANDSHAKE_FAILS_PER_MIN = 20
@@ -172,6 +176,7 @@ export class RemoteGateway {
   readonly auth: AuthStore
   readonly ui: UiRouter
   readonly hub: SessionHub
+  readonly tuiUiSubscriptions: TuiOwnerSubscriptionManager
   private readonly assets: AssetStore
   private readonly rpc: RemoteRpc
   private readonly conns = new Set<RemoteConnection>()
@@ -183,14 +188,35 @@ export class RemoteGateway {
   constructor(
     private readonly port: RemoteHostPort,
     private readonly now: () => number = Date.now,
-    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence']; agentDir?: () => string } = {},
+    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence']; agentDir?: () => string; bridgeClient?: BridgeClient } = {},
   ) {
     this.auth = new AuthStore(port, now)
+    const bridge = opts.bridgeClient ?? getSharedBridgeClient()
     this.ui = new UiRouter(port, (event, payload, sessionKey) => {
-      for (const c of this.hub.subscribersOf(sessionKey)) c.sendEvent(event, payload)
+      const source = payload && typeof payload === 'object' ? (payload as { source?: unknown }).source : undefined
+      const subscribers = this.hub.subscribersOf(sessionKey)
+      for (const c of subscribers) {
+        if (source === 'tui-owner' && !c.uiKinds?.includes('ask_user_question.v1')) continue
+        c.sendEvent(event, payload)
+      }
       this.hub.onUiChanged(sessionKey)
-    })
+    }, bridge)
     this.hub = new SessionHub(port, this.ui, () => this.allowedProjects(), now, { agentDir: opts.agentDir })
+    this.tuiUiSubscriptions = new TuiOwnerSubscriptionManager({
+      bridge,
+      ui: this.ui,
+      agentDir: opts.agentDir ?? resolveActiveAgentDir,
+      sessionFiles: async () => (await Promise.all(
+        this.allowedProjects().map((projectId) => this.port.listSessions(projectId).catch(() => [])),
+      )).flat().map((row) => row.sessionFile),
+      now,
+    })
+    this.hub.setOwnerSubscriptionHooks({
+      onDiscoveryChange: (appeared, vanished) => this.tuiUiSubscriptions.onBridgeDiscoveryChange(appeared, vanished),
+      onDiscoverySweep: (livePathHashes) => this.tuiUiSubscriptions.onBridgeDiscoverySweep(livePathHashes),
+      ensureSubscribed: (sessionFile) => this.tuiUiSubscriptions.ensureSubscribed(sessionFile),
+      reconcile: () => this.tuiUiSubscriptions.reconcile(),
+    })
     this.assets = new AssetStore(port)
     this.rpc = new RemoteRpc({
       port,
@@ -204,7 +230,7 @@ export class RemoteGateway {
       endpoints: () => this.endpoints(),
       ownerProtocol: () => this.port.hostStatus().ownerProtocol ?? null,
       webPairLink: () => this.webPairLink(),
-      turnRouter: opts.turnRouter ?? createPortTurnRouter(port, undefined, { resolveSessionFence: opts.resolveSessionFence }),
+      turnRouter: opts.turnRouter ?? createPortTurnRouter(port, bridge, { resolveSessionFence: opts.resolveSessionFence }),
     })
   }
 
@@ -284,11 +310,13 @@ export class RemoteGateway {
     this.server = server
     this.wss = wss
     setRemoteTapSink(this.sink)
+    void this.tuiUiSubscriptions.start()
     this.port.log('info', `[remote] gateway listening on :${this.boundPort}`)
   }
 
   async stop(): Promise<void> {
     setRemoteTapSink(null)
+    this.tuiUiSubscriptions.stop()
     for (const c of [...this.conns]) c.close(1001, 'gateway stopped')
     this.conns.clear()
     // suspend, NOT dispose: the hub (and its app-level rows-refresh + watcher target) must survive

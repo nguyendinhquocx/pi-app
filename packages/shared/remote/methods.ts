@@ -462,8 +462,29 @@ export const REMOTE_METHODS = {
   ),
   'settings.cacheWarming.get': method(empty, z.object({ mode: CacheWarmingSchema }).strict(), 'viewer'),
   'settings.cacheWarming.set': method(z.object({ mode: CacheWarmingSchema }).strict(), z.object({ mode: CacheWarmingSchema }).strict(), 'operator'),
-  'ui.respond': method(UiResponseSchema, z.object({ accepted: z.boolean() }).strict(), 'operator'),
-  'ui.cancel': method(z.object({ id: z.string() }).strict(), z.object({ accepted: z.boolean() }).strict(), 'operator'),
+  'ui.respond': method(
+    UiResponseSchema,
+    z.object({
+      accepted: z.boolean(),
+      status: z.enum(['accepted', 'already_answered', 'expired', 'generation_stale', 'not_owner', 'invalid_result', 'submission_conflict', 'rate_limited', 'unauthorized', 'unsupported', 'unknown_state']).optional(),
+      retryAfterMs: z.number().int().nonnegative().optional(),
+    }).strict(),
+    'operator',
+  ),
+  'ui.cancel': method(
+    z.object({ id: z.string(), sessionKey: sessionKey.optional(), submissionId: z.string().optional() }).strict(),
+    z.object({
+      accepted: z.boolean(),
+      status: z.enum(['accepted', 'already_answered', 'expired', 'generation_stale', 'not_owner', 'invalid_result', 'submission_conflict', 'rate_limited', 'unauthorized', 'unsupported', 'unknown_state']).optional(),
+      retryAfterMs: z.number().int().nonnegative().optional(),
+    }).strict(),
+    'operator',
+  ),
+  'ui.activity': method(
+    z.object({ id: z.string(), sessionKey }).strict(),
+    z.object({ accepted: z.boolean() }).strict(),
+    'operator',
+  ),
 } as const
 
 export type RemoteMethod = keyof typeof REMOTE_METHODS

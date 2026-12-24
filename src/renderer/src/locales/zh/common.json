@@ -175,6 +175,7 @@
   "discard": "放弃更改",
   "reverted": "已还原为上次保存",
   "operationFailed": "操作失败",
+  "askSessionOwnerChanged": "此会话已更换所有者（或已移动）。草稿已保留在此处——仅当同一会话再次在您面前时才重新打开。",
   "reload": "重新加载",
   "refresh": "刷新",
   "loading": "加载中…",

@@ -218,6 +218,9 @@ data class SessionSummary(
     val status: String,
     val updatedAt: Long,
     val preview: String? = null,
+    /** TUI-owner pending ask id; only included for clients advertising ask_user_question.v1. */
+    val pendingUiRequestId: String? = null,
+    val pendingUiSource: String? = null,
     val live: String? = null,
     val liveCategory: String? = null,
     val startedAt: Long? = null,

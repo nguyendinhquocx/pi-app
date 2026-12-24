@@ -112,10 +112,15 @@ export interface RemoteHostPort {
    */
   writeAttachmentToDir?(bytes: Uint8Array, name: string, dir: string): Promise<string>
 
+  /** Worker-owned response path; TUI-owner requests must never call this method. */
   respondUi(response: UiResponse): void
-  cancelUi(id: string): void
-  /** Close a dialog the desktop is showing because a remote client answered it. */
-  dismissDesktopUi(id: string): void
+  /** Worker-owned cancel path; TUI-owner requests must never call this method. */
+  cancelUi(id: string, reason?: string): void
+  /** Present a source-aware TUI-owner request in the existing desktop UI host. */
+  showTuiUiRequest?(request: UiRequest): void
+  /** Close a dialog the desktop is showing because a remote client or owner resolved it.
+   *  `meta` carries source/outcome so the renderer can preserve drafts on ownership loss. */
+  dismissDesktopUi(id: string, meta?: { source?: 'worker' | 'tui-owner'; outcome?: string; sessionKey?: string }): void
 
   /** Slash commands for a project folder, from disk and extension probes (never spawns or touches a worker). */
   listCommands(projectId: string): Promise<CommandInfo[]>

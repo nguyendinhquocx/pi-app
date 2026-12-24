@@ -7,6 +7,7 @@ import { sessionFilesEqual } from '@renderer/lib/session-file-key'
 import { shouldShowExtensionNotify } from '@renderer/lib/extension-notify-policy'
 import { signalDesktopAlert } from '@renderer/lib/desktop-alerts'
 import type { AskQuestionPayload } from '@renderer/features/extension-ui/questionnaire-dialog'
+import { clearDrafts } from '@renderer/features/extension-ui/questionnaire-model'
 import type { ImageReviewPayload } from '@renderer/features/extension-ui/image-review-dialog'
 import { traceAudioRenderer } from '@renderer/lib/audio-trace'
 import { alertTrace } from '@renderer/lib/alert-trace'
@@ -33,11 +34,16 @@ function rawToPending(raw: Record<string, unknown>): ExtensionUIPending | null {
   const method = raw.method as string
   const sessionFile = sessionFileFromRaw(raw)
   if (method === 'custom' && raw.kind === 'ask_user_question') {
+    const source = raw.source === 'tui-owner' ? 'tui-owner' : 'worker'
+    const sessionKey = typeof raw.sessionKey === 'string' ? raw.sessionKey : undefined
+    if (source === 'tui-owner' && (raw.schemaVersion !== 1 || !sessionKey)) return null
+    if (raw.schemaVersion === 1 && source !== 'tui-owner') return null
     return {
       id,
       method: 'ask_user_question',
       questions: (raw.questions as AskQuestionPayload[]) || [],
-      sessionFile,
+      sessionFile: sessionFile ?? sessionKey,
+      ...(source === 'tui-owner' ? { source, schemaVersion: 1 as const, sessionKey } : { source }),
     }
   }
   if (method === 'custom' && raw.kind === 'image_review') {
@@ -95,12 +101,25 @@ export function clearExtensionDialogDedupe(): void {
 }
 
 /** Worker 侧对话框超时/中止或 compaction 开始时，清理 Renderer 悬挂状态 */
-export function dismissExtensionDialogState(id?: string): void {
+export function dismissExtensionDialogState(
+  id?: string,
+  meta?: { source?: 'worker' | 'tui-owner'; outcome?: string },
+): void {
   const st = useExtensionUIStore.getState()
   const activeId = st.activePending?.id
   const suspendedId = st.suspended?.requestId
-  if (id && activeId !== id && suspendedId !== id) return
-  if (id) seenDialogIds.delete(id)
+  const tuiSuspendedMatch = id ? Object.values(st.tuiSuspended).some((item) => item.requestId === id) : false
+  if (id && activeId !== id && suspendedId !== id && !tuiSuspendedMatch) return
+  if (id) {
+    seenDialogIds.delete(id)
+    // Ownership loss is terminal but the draft is user data: keep it (mirrors the ack path)
+    // and tell the owner why the form closed instead of silently discarding their answers.
+    if (meta?.source === 'tui-owner' && meta?.outcome === 'not_owner') {
+      toast.error(i18n.t('common:askSessionOwnerChanged'))
+    } else {
+      clearDrafts(id)
+    }
+  }
   if (!id) {
     st.clearAllDialogs()
     return
@@ -121,8 +140,12 @@ export function ensureExtensionUIChannel(): void {
       return
     }
     if (payload.type === 'extension-ui-dismiss' && payload.id) {
-      dismissExtensionDialogState(payload.id)
-      reconcileStaleInteractiveToolRows(payload.id)
+      const before = useExtensionUIStore.getState()
+      const isTui =
+        (before.activePending?.id === payload.id && before.activePending.method === 'ask_user_question' && before.activePending.source === 'tui-owner') ||
+        Object.values(before.tuiSuspended).some((item) => item.requestId === payload.id)
+      dismissExtensionDialogState(payload.id, { source: payload.source, outcome: payload.outcome })
+      if (!isTui) reconcileStaleInteractiveToolRows(payload.id)
     }
   })
 
@@ -162,14 +185,17 @@ export function ensureExtensionUIChannel(): void {
 
     traceAudioRenderer('extension-ui.dialog', { method: p.method, id: p.id })
     const viewFile = useUIStore.getState().historySessionFile
-    const isBackground = !!p.sessionFile && !!viewFile && !sessionFilesEqual(p.sessionFile, viewFile)
+    const isTuiOwner = p.method === 'ask_user_question' && p.source === 'tui-owner'
+    const isBackground = isTuiOwner
+      ? !viewFile || !sessionFilesEqual(p.sessionKey || p.sessionFile, viewFile)
+      : !!p.sessionFile && !!viewFile && !sessionFilesEqual(p.sessionFile, viewFile)
     if (isBackground) {
       useExtensionUIStore.getState().setActivePending(p)
       useExtensionUIStore.getState().suspendActive({ background: true })
     } else {
       useExtensionUIStore.getState().setActivePending(p)
     }
-    if (INTERACTIVE_TOOL_NAMES.has(p.method)) {
+    if (INTERACTIVE_TOOL_NAMES.has(p.method) && !isTuiOwner) {
       linkExtensionDialogToToolRow(p.id, p.method)
     }
 

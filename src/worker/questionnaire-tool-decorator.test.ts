@@ -94,21 +94,59 @@ describe('pi-ask remote questionnaire adapter', () => {
         cancelled: false,
         answers: [
           { questionIndex: 0, question: 'Database?', kind: 'option', answer: 'Postgres' },
-          { questionIndex: 1, question: 'Features?', kind: 'multi', answer: null, selected: ['Auth', 'Search'] },
+          { questionIndex: 1, question: 'Features?', kind: 'multi', answer: null, selected: ['Search', 'Auth'], customText: 'Maybe billing' },
           { questionIndex: 2, question: 'Anything else?', kind: 'custom', answer: 'Later' },
         ],
+        notes: { 'Database?': 'Prefer local-first', 'Features?': 'Keep scope small', 'Anything else?': '' },
+        overallNote: 'Ship only after tests',
       },
     })
 
     await expect(pending).resolves.toMatchObject({
       details: {
         questions,
-        answers: { 'Database?': 'Postgres', 'Features?': 'Auth, Search', 'Anything else?': 'Later' },
-        notes: {},
+        answers: { 'Database?': 'Postgres', 'Features?': 'Auth, Search, Maybe billing', 'Anything else?': 'Later' },
+        notes: { 'Database?': 'Prefer local-first', 'Features?': 'Keep scope small' },
+        overallNote: 'Ship only after tests',
         cancelled: false,
       },
     })
     expect(execute).toHaveBeenCalledOnce()
+    bridge.dispose()
+  })
+
+  it('preserves worker answers and notes when the question text is a prototype key', async () => {
+    const requests: ExtensionUIRequest[] = []
+    const bridge = createBridge(requests)
+    const protoQuestion = [{ question: '__proto__', options: [{ label: 'Keep' }] }]
+    const execute = vi.fn(async (...args: unknown[]) => {
+      const context = args[4] as { ui: { custom: (factory: unknown) => Promise<unknown> } }
+      return { content: [], details: await context.ui.custom(() => ({})) }
+    })
+    const tool = createDecoratedTool(execute as RegisteredTool['definition']['execute'])
+    const pending = tool.definition.execute(
+      'tool-call-proto',
+      { questions: protoQuestion },
+      new AbortController().signal,
+      undefined,
+      { ui: bridge.uiContext } as never,
+    )
+    bridge.handleExtensionUIResponse({
+      id: requests[0]!.id,
+      result: {
+        cancelled: false,
+        answers: [{ questionIndex: 0, question: '__proto__', kind: 'option', answer: 'Keep' }],
+        notes: Object.fromEntries([['__proto__', 'Keep this note']]),
+        overallNote: 'Global note',
+      },
+    })
+    const result = await pending
+    const details = result.details as { answers: Record<string, string>; notes: Record<string, string>; overallNote?: string }
+    expect(Object.hasOwn(details.answers, '__proto__')).toBe(true)
+    expect(details.answers.__proto__).toBe('Keep')
+    expect(Object.hasOwn(details.notes, '__proto__')).toBe(true)
+    expect(details.notes.__proto__).toBe('Keep this note')
+    expect(details.overallNote).toBe('Global note')
     bridge.dispose()
   })
 

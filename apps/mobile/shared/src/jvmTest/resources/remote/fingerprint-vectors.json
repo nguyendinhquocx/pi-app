@@ -1,0 +1,62 @@
+{
+  "source": "src/main/remote/ui-router.ts#uiSubmissionFingerprint + packages/shared/remote/ui.ts#canonicalUiResultJson",
+  "vectors": [
+    {
+      "name": "single-option",
+      "result": {
+        "answers": [
+          { "questionIndex": 0, "kind": "option", "value": "B" }
+        ]
+      },
+      "canonical": "{\"answers\":[{\"kind\":\"option\",\"questionIndex\":0,\"value\":\"B\"}]}",
+      "fingerprint": "9c17e8c55c481d0762c6f540265603af3ab37c821b3dc5dbe2a5456ebca8aa32"
+    },
+    {
+      "name": "multi-selected-labels-and-custom-text",
+      "result": {
+        "answers": [
+          { "questionIndex": 1, "kind": "multi", "selectedLabels": ["Zulu", "Alpha"], "customText": "custom" }
+        ],
+        "notes": { "Pick a route": "Keep both?" },
+        "overallNote": "Shared note"
+      },
+      "canonical": "{\"answers\":[{\"customText\":\"custom\",\"kind\":\"multi\",\"questionIndex\":1,\"selectedLabels\":[\"Zulu\",\"Alpha\"]}],\"notes\":{\"Pick a route\":\"Keep both?\"},\"overallNote\":\"Shared note\"}",
+      "fingerprint": "42a7cece2e5ec5af8ddf6320141921d06d96fc44e9f9e4616a25a2e9314759f2"
+    },
+    {
+      "name": "notes-and-overall-note",
+      "result": {
+        "answers": [
+          { "questionIndex": 0, "kind": "custom", "text": "Free response" }
+        ],
+        "notes": { "Why?": "details" },
+        "overallNote": "shared"
+      },
+      "canonical": "{\"answers\":[{\"kind\":\"custom\",\"questionIndex\":0,\"text\":\"Free response\"}],\"notes\":{\"Why?\":\"details\"},\"overallNote\":\"shared\"}",
+      "fingerprint": "6fcea1042ad9a72bfd7773240ab8a452aa5fe54752204801492b38fda5e1f08e"
+    },
+    {
+      "name": "unicode-control-escaping",
+      "result": {
+        "answers": [
+          { "questionIndex": 0, "kind": "custom", "text": "🌍\u0001\n\"\\t" }
+        ],
+        "notes": { "🌍": "line\r\n" }
+      },
+      "canonical": "{\"answers\":[{\"kind\":\"custom\",\"questionIndex\":0,\"text\":\"🌍\\u0001\\u000a\\\"\\\\t\"}],\"notes\":{\"🌍\":\"line\\u000d\\u000a\"}}",
+      "fingerprint": "28298ac75cc1387dad03038afd97af7242abd291a54980353decd933a0ed3d51"
+    },
+    {
+      "name": "shuffled-key-order",
+      "result": {
+        "overallNote": "order",
+        "notes": { "Z": "last", "A": "first" },
+        "answers": [
+          { "value": "Yes", "kind": "option", "questionIndex": 0 }
+        ]
+      },
+      "canonical": "{\"answers\":[{\"kind\":\"option\",\"questionIndex\":0,\"value\":\"Yes\"}],\"notes\":{\"A\":\"first\",\"Z\":\"last\"},\"overallNote\":\"order\"}",
+      "fingerprint": "1ae44958aef16005bb88b49d28f034fbcf943d50628673da890c592604d7ac2f"
+    }
+  ]
+}

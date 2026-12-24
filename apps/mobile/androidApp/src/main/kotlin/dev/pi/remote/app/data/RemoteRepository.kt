@@ -28,10 +28,13 @@ import dev.pi.remote.protocol.SessionsUpdate
 import dev.pi.remote.protocol.SettingsChanged
 import dev.pi.remote.protocol.ToolDetailResult
 import dev.pi.remote.protocol.TurnPatchEvent
+import dev.pi.remote.protocol.UiAskQuestions
 import dev.pi.remote.protocol.UiDismiss
+import dev.pi.remote.protocol.UiRespondResult
 import dev.pi.remote.protocol.WriterOwnerInfo
 import dev.pi.remote.protocol.UiRequest
 import dev.pi.remote.protocol.UiResponse
+import dev.pi.remote.protocol.uiSubmissionFingerprint
 import dev.pi.remote.sync.ApplyResult
 import dev.pi.remote.sync.SessionSyncResult
 import dev.pi.remote.sync.SessionTimeline
@@ -54,15 +57,18 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 
 /** Templates / components / dialog kinds this build renders natively (sent in host.hello). */
 val CLIENT_CAPS = ClientCaps(
     templates = listOf("bash", "read", "edit", "write", "search", "default", "list", "kv", "media", "tree"),
     piUi = listOf("stat-grid", "chart", "data-table", "card-grid", "diff", "quiz", "decision-tree", "gantt"),
-    uiKinds = listOf("select", "confirm", "input", "editor", "notify", "ask_user_question", "image_review"),
+    uiKinds = listOf("select", "confirm", "input", "editor", "notify", "ask_user_question", "ask_user_question.v1", "image_review"),
 )
 
 data class InboxState(
@@ -99,6 +105,47 @@ val DefinitiveCreateCodes: Set<String> = setOf("forbidden", "bad_request", "unau
 fun classifyCreateError(code: String, message: String?): CreateOutcome =
     if (code in DefinitiveCreateCodes) CreateOutcome.Failed(message ?: "create failed", code = code)
     else CreateOutcome.Unknown
+
+enum class UiSubmissionPhase { OPEN, SUBMITTING, UNKNOWN, OWNER_CHANGED }
+
+data class UiSubmissionProgress(
+    val phase: UiSubmissionPhase = UiSubmissionPhase.OPEN,
+    val submissionId: String? = null,
+    val fingerprint: String? = null,
+    val response: UiResponse? = null,
+    val status: String? = null,
+    val retryAfterMs: Long? = null,
+    /** Locally retained request lets an owner-changed draft survive timeline refreshes. */
+    val request: UiAskQuestions? = null,
+)
+
+internal fun ownerChangedProgressAfterAck(
+    current: UiSubmissionProgress?,
+    request: UiAskQuestions?,
+    ack: UiRespondResult,
+): UiSubmissionProgress? =
+    if (ack.accepted || ack.status != "not_owner") null
+    else (current ?: UiSubmissionProgress()).copy(
+        phase = UiSubmissionPhase.OWNER_CHANGED,
+        status = "not_owner",
+        retryAfterMs = null,
+        request = request ?: current?.request,
+    )
+
+internal fun ownerChangedProgressAfterDismiss(
+    current: UiSubmissionProgress?,
+    request: UiAskQuestions?,
+    outcome: String?,
+): UiSubmissionProgress? =
+    if (outcome != "not_owner") null
+    else (current ?: UiSubmissionProgress()).copy(
+        phase = UiSubmissionPhase.OWNER_CHANGED,
+        status = "not_owner",
+        retryAfterMs = null,
+        request = request ?: current?.request,
+    )
+
+fun uiSubmissionKey(sessionKey: String, requestId: String): String = "${canonicalSessionKey(sessionKey)}\u0000$requestId"
 
 sealed interface SendOutcome {
     /** Accepted; [disposition] is the trusted TUI-inject disposition (spec §D) or null on the legacy lane. */
@@ -141,6 +188,9 @@ class RemoteRepository(
     private val _pendingSends = MutableStateFlow<Map<String, List<PendingSend>>>(emptyMap())
     /** Per-session optimistic bubbles, tracked until a matching host turn is observed. */
     val pendingSends: StateFlow<Map<String, List<PendingSend>>> = _pendingSends
+    private val _uiSubmissions = MutableStateFlow<Map<String, UiSubmissionProgress>>(emptyMap())
+    /** TUI-owned submission state; exact response/id survive reconnects inside this process. */
+    val uiSubmissions: StateFlow<Map<String, UiSubmissionProgress>> = _uiSubmissions
     private val _writerOwners = MutableStateFlow<Map<String, WriterOwnerInfo?>>(emptyMap())
     /** Passive writer-owner hints keyed by canonical session key (spec C); display-only. */
     val writerOwners: StateFlow<Map<String, WriterOwnerInfo?>> = _writerOwners
@@ -267,6 +317,7 @@ class RemoteRepository(
             _timelines.value = emptyMap()
             synchronized(timelineSyncLock) { timelineSync.clear() }
             _pendingSends.value = emptyMap()
+            _uiSubmissions.value = emptyMap()
             resyncing.clear()
             pendingResyncScheduled.clear()
             externalRefreshGate.clear()
@@ -305,6 +356,7 @@ class RemoteRepository(
             _timelines.value = emptyMap()
             synchronized(timelineSyncLock) { timelineSync.clear() }
             _pendingSends.value = emptyMap()
+            _uiSubmissions.value = emptyMap()
             resyncing.clear()
             pendingResyncScheduled.clear()
             externalRefreshGate.clear()
@@ -436,6 +488,8 @@ class RemoteRepository(
                     resetStamps.remove(key)
                     externalRefreshGate.forget(key)
                     notifyGate.forget(key)
+                    before[key]?.pendingUiRequestId?.let { notifier?.clearTuiQuestion(key, it) }
+                    _uiSubmissions.update { states -> states.filterKeys { !it.startsWith("$key\u0000") } }
                 }
                 noticeTransitions(before, updated)
                 maybeExternalRefresh(updated)
@@ -452,12 +506,40 @@ class RemoteRepository(
             "ui.request" -> {
                 val req = RemoteJson.decodeFromJsonElement(UiRequest.serializer(), e.payload)
                 val key = sessionKey(req.sessionKey)
+                clearReplacedOwnerChangedRequests(key, req.id)
+                if (req is UiAskQuestions && req.schemaVersion == 1 && req.source == "tui-owner") {
+                    val routeKey = uiSubmissionKey(key, req.id)
+                    _uiSubmissions.update { states ->
+                        val current = states[routeKey]
+                        if (current?.phase == UiSubmissionPhase.OWNER_CHANGED) states
+                        else states + (routeKey to (current ?: UiSubmissionProgress()).copy(request = req))
+                    }
+                }
                 handleSyncResult(key, withTimelineSync(key) { it.onUiRequest(req) })
             }
             "ui.dismiss" -> {
                 val wire = RemoteJson.decodeFromJsonElement(UiDismiss.serializer(), e.payload)
                 val key = sessionKey(wire.sessionKey)
-                handleSyncResult(key, withTimelineSync(key) { it.onUiDismiss(wire) })
+                var retainOwnerChanged = false
+                if (wire.source == "tui-owner") {
+                    val routeKey = uiSubmissionKey(key, wire.id)
+                    val current = _uiSubmissions.value[routeKey]
+                    val request = current?.request ?: _timelines.value[key]?.pendingUi?.firstOrNull { it.id == wire.id } as? UiAskQuestions
+                    val ownerChanged = ownerChangedProgressAfterDismiss(current, request, wire.outcome)
+                    if (ownerChanged != null) {
+                        _uiSubmissions.update { it + (routeKey to ownerChanged) }
+                        retainOwnerChanged = true
+                    } else {
+                        val receiptMatches = current != null && wire.submissionId == current.submissionId && wire.fingerprint == current.fingerprint
+                        // Only a matching receipt is our success. A terminal event with another receipt
+                        // still means the request was answered elsewhere and must not be retried here.
+                        if (receiptMatches || wire.outcome in setOf("answered_elsewhere", "expired", "generation_stale", "owner_closed", "accepted", "cancelled")) {
+                            _uiSubmissions.update { it - routeKey }
+                        }
+                    }
+                    notifier?.clearTuiQuestion(key, wire.id)
+                }
+                if (!retainOwnerChanged) handleSyncResult(key, withTimelineSync(key) { it.onUiDismiss(wire) })
             }
             "settings.changed" -> {
                 RemoteJson.decodeFromJsonElement(SettingsChanged.serializer(), e.payload)
@@ -543,6 +625,7 @@ class RemoteRepository(
         val timeline = sync.current()?.let { if (it.sessionKey == key) it else it.copy(sessionKey = key) } ?: return null
         _timelines.update { it + (key to timeline) }
         reconcilePendingSends(key, timeline)
+        reconcileUiSubmissions(key, timeline)
         return timeline
     }
 
@@ -566,6 +649,14 @@ class RemoteRepository(
         _pendingSends.update { current ->
             val unmatched = PendingSendReconciler.reconcile(current[key].orEmpty(), timeline)
             if (unmatched.isEmpty()) current - key else current + (key to unmatched)
+        }
+    }
+
+    private fun reconcileUiSubmissions(key: String, timeline: SessionTimeline) {
+        val prefix = "$key\u0000"
+        val pendingIds = timeline.pendingUi.mapTo(HashSet()) { it.id }
+        _uiSubmissions.update { states ->
+            states.filterKeys { route -> !route.startsWith(prefix) || route.removePrefix(prefix) in pendingIds }
         }
     }
 
@@ -958,17 +1049,138 @@ class RemoteRepository(
         (api ?: error("offline")).dequeue(sessionKey(rawKey)).restored.orEmpty()
     }
 
-    suspend fun respondUi(rawKey: String, response: UiResponse): Boolean {
+    suspend fun respondUi(rawKey: String, response: UiResponse): UiRespondResult {
         val key = sessionKey(rawKey)
-        val ok = runCatching { api?.respondUi(response) ?: false }.getOrDefault(false)
-        updateTimeline(key) { TurnStore.removeUi(it, response.id) }
-        return ok
+        val tuiOwned = response.sessionKey != null && response.submissionId != null
+        if (!tuiOwned) {
+            val ack = runCatching { api?.respondUi(response) }.getOrNull() ?: return UiRespondResult(false)
+            if (ack.accepted) updateTimeline(key) { TurnStore.removeUi(it, response.id) }
+            return ack
+        }
+        if (response.cancelled == true) return submitTuiCancellation(key, response.id, response.submissionId!!)
+        val result = response.result ?: return UiRespondResult(false, "invalid_result")
+        val fingerprint = runCatching { uiSubmissionFingerprint(fingerprintResult(result)) }.getOrNull()
+            ?: return UiRespondResult(false, "invalid_result")
+        return submitTuiResponse(key, response, fingerprint)
     }
 
-    suspend fun cancelUi(rawKey: String, id: String) {
+    suspend fun retryUi(rawKey: String, id: String): UiRespondResult {
         val key = sessionKey(rawKey)
-        runCatching { api?.cancelUi(id) }
+        val previous = _uiSubmissions.value[uiSubmissionKey(key, id)]?.response ?: return UiRespondResult(false, "unknown_state")
+        return respondUi(key, previous)
+    }
+
+    suspend fun cancelUi(rawKey: String, id: String, submissionId: String? = null): UiRespondResult {
+        val key = sessionKey(rawKey)
+        if (submissionId != null) return submitTuiCancellation(key, id, submissionId)
+        val ack = runCatching { api?.cancelUi(id) }.getOrNull() ?: return UiRespondResult(false)
+        if (ack.accepted) updateTimeline(key) { TurnStore.removeUi(it, id) }
+        return ack
+    }
+
+    suspend fun activityUi(rawKey: String, id: String): Boolean {
+        val key = sessionKey(rawKey)
+        return runCatching { api?.activityUi(id, key)?.accepted ?: false }.getOrDefault(false)
+    }
+
+    /** Explicitly closes the local, read-only recovery card after the owner fence changed. */
+    fun dismissOwnerChangedUi(rawKey: String, id: String) {
+        val key = sessionKey(rawKey)
+        val routeKey = uiSubmissionKey(key, id)
+        if (_uiSubmissions.value[routeKey]?.phase != UiSubmissionPhase.OWNER_CHANGED) return
         updateTimeline(key) { TurnStore.removeUi(it, id) }
+        _uiSubmissions.update { it - routeKey }
+        notifier?.clearTuiQuestion(key, id)
+    }
+
+    private fun clearReplacedOwnerChangedRequests(key: String, replacementId: String) {
+        val prefix = "$key\u0000"
+        val routeKeys = _uiSubmissions.value
+            .filter { (routeKey, progress) -> routeKey.startsWith(prefix) && progress.phase == UiSubmissionPhase.OWNER_CHANGED }
+            .keys
+            .filter { it.removePrefix(prefix) != replacementId }
+        if (routeKeys.isEmpty()) return
+        val ids = routeKeys.map { it.removePrefix(prefix) }.toSet()
+        updateTimeline(key) { timeline -> ids.fold(timeline) { current, id -> TurnStore.removeUi(current, id) } }
+        _uiSubmissions.update { states -> states - routeKeys.toSet() }
+        ids.forEach { notifier?.clearTuiQuestion(key, it) }
+    }
+
+    fun clearTuiQuestionNotification(rawKey: String, id: String) {
+        notifier?.clearTuiQuestion(sessionKey(rawKey), id)
+    }
+
+    private suspend fun submitTuiCancellation(key: String, id: String, submissionId: String): UiRespondResult {
+        val response = UiResponse(id = id, cancelled = true, sessionKey = key, submissionId = submissionId)
+        val result = buildJsonObject { put("cancelled", true); put("answers", JsonArray(emptyList())) }
+        val fingerprint = uiSubmissionFingerprint(result)
+        return submitTuiResponse(key, response, fingerprint, cancellation = true)
+    }
+
+    private suspend fun submitTuiResponse(
+        key: String,
+        response: UiResponse,
+        fingerprint: String,
+        cancellation: Boolean = false,
+    ): UiRespondResult {
+        val routeKey = uiSubmissionKey(key, response.id)
+        val submissionId = response.submissionId ?: return UiRespondResult(false, "invalid_result")
+        val current = _uiSubmissions.value[routeKey] ?: UiSubmissionProgress()
+        if (current.phase == UiSubmissionPhase.OWNER_CHANGED) return UiRespondResult(false, "not_owner")
+        if (current.phase == UiSubmissionPhase.SUBMITTING) return UiRespondResult(false, "unknown_state")
+        if (current.phase == UiSubmissionPhase.UNKNOWN && (current.submissionId != submissionId || current.fingerprint != fingerprint)) {
+            return UiRespondResult(false, "unknown_state")
+        }
+        if (current.phase == UiSubmissionPhase.OPEN && current.submissionId == submissionId && current.fingerprint != fingerprint) {
+            return UiRespondResult(false, "submission_conflict")
+        }
+        val request = current.request ?: _timelines.value[key]?.pendingUi?.firstOrNull { it.id == response.id } as? UiAskQuestions
+        _uiSubmissions.update { it + (routeKey to UiSubmissionProgress(UiSubmissionPhase.SUBMITTING, submissionId, fingerprint, response, request = request)) }
+        val a = api ?: run {
+            setUiProgressIfCurrent(routeKey, submissionId, fingerprint, UiSubmissionProgress(UiSubmissionPhase.OPEN, submissionId, fingerprint, response, "offline", request = request))
+            return UiRespondResult(false, "unsupported")
+        }
+        val ack = try {
+            if (cancellation) a.cancelUi(response.id, key, submissionId) else a.respondUi(response)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            setUiProgressIfCurrent(routeKey, submissionId, fingerprint, UiSubmissionProgress(UiSubmissionPhase.UNKNOWN, submissionId, fingerprint, response, "unknown_state", request = request))
+            return UiRespondResult(false, "unknown_state")
+        }
+        // ui.dismiss may race the RPC response; do not resurrect a request the receipt already closed.
+        if (_uiSubmissions.value[routeKey]?.submissionId != submissionId) return ack
+        val ownerChanged = ownerChangedProgressAfterAck(_uiSubmissions.value[routeKey], request, ack)
+        if (ownerChanged != null) {
+            _uiSubmissions.update { it + (routeKey to ownerChanged) }
+            notifier?.clearTuiQuestion(key, response.id)
+        } else if (ack.accepted) {
+            setUiProgressIfCurrent(routeKey, submissionId, fingerprint, UiSubmissionProgress(UiSubmissionPhase.SUBMITTING, submissionId, fingerprint, response, ack.status ?: "accepted", request = request))
+        } else when (ack.status) {
+            "invalid_result", "rate_limited" -> setUiProgressIfCurrent(
+                routeKey, submissionId, fingerprint,
+                UiSubmissionProgress(UiSubmissionPhase.OPEN, submissionId, fingerprint, response, ack.status, ack.retryAfterMs, request),
+            )
+            "already_answered", "expired", "generation_stale", "unauthorized", "unsupported" -> {
+                updateTimeline(key) { TurnStore.removeUi(it, response.id) }
+                _uiSubmissions.update { it - routeKey }
+                notifier?.clearTuiQuestion(key, response.id)
+            }
+            else -> setUiProgressIfCurrent(routeKey, submissionId, fingerprint, UiSubmissionProgress(UiSubmissionPhase.UNKNOWN, submissionId, fingerprint, response, ack.status ?: "unknown_state", ack.retryAfterMs, request))
+        }
+        return ack
+    }
+
+    private fun setUiProgressIfCurrent(routeKey: String, submissionId: String, fingerprint: String, next: UiSubmissionProgress) {
+        _uiSubmissions.update { states ->
+            val current = states[routeKey]
+            if (current?.submissionId == submissionId && current.fingerprint == fingerprint) states + (routeKey to next) else states
+        }
+    }
+
+    private fun fingerprintResult(result: kotlinx.serialization.json.JsonElement): kotlinx.serialization.json.JsonElement = when (result) {
+        is JsonObject -> JsonObject(result.filterKeys { it != "cancelled" })
+        else -> result
     }
 
     suspend fun models(rawKey: String): ModelListResult? = runCatching { api?.models(sessionKey(rawKey)) }.getOrNull()
@@ -993,7 +1205,11 @@ class RemoteRepository(
         for (s in after) {
             val previous = before[s.sessionKey]
             val openAndVisible = foreground && isActiveOpen(s.sessionKey)
-            if (notifyGate.shouldNotify(s.sessionKey, previous?.status, s.status, s.updatedAt, s.settledOutcome, s.settledAt, previous?.settledAt, openAndVisible, completionsOn)) n.notifySession(s)
+            previous?.pendingUiRequestId?.let { previousId ->
+                if (previousId != s.pendingUiRequestId) n.clearTuiQuestion(s.sessionKey, previousId)
+            }
+            if (notifyGate.shouldNotify(s.sessionKey, previous?.status, s.status, s.updatedAt, s.settledOutcome, s.settledAt, previous?.settledAt, openAndVisible, completionsOn, s.pendingUiSource)) n.notifySession(s)
+            if (notifyGate.shouldNotifyTuiAsk(s.sessionKey, s.pendingUiSource, s.pendingUiRequestId, foreground)) n.notifySession(s)
             backstopKeepAliveGate.observe(s.sessionKey, previous?.status, s.status, s.settledOutcome, System.currentTimeMillis())
         }
         updateKeepAlive()
@@ -1011,9 +1227,17 @@ class RemoteRepository(
         val n = notifier ?: return
         val completionsOn = completionsEnabled()
         for (s in fresh) {
-            val prev = cached[s.sessionKey] ?: continue
+            val prev = cached[s.sessionKey]
+            if (prev == null) {
+                if (notifyGate.shouldNotifyTuiAsk(s.sessionKey, s.pendingUiSource, s.pendingUiRequestId, foreground)) n.notifySession(s)
+                continue
+            }
             val openAndVisible = foreground && isActiveOpen(s.sessionKey)
-            if (notifyGate.shouldNotify(s.sessionKey, prev.status, s.status, s.updatedAt, s.settledOutcome, s.settledAt, prev.settledAt, openAndVisible, completionsOn)) n.notifySession(s)
+            prev.pendingUiRequestId?.let { previousId ->
+                if (previousId != s.pendingUiRequestId) n.clearTuiQuestion(s.sessionKey, previousId)
+            }
+            if (notifyGate.shouldNotify(s.sessionKey, prev.status, s.status, s.updatedAt, s.settledOutcome, s.settledAt, prev.settledAt, openAndVisible, completionsOn, s.pendingUiSource)) n.notifySession(s)
+            if (notifyGate.shouldNotifyTuiAsk(s.sessionKey, s.pendingUiSource, s.pendingUiRequestId, foreground)) n.notifySession(s)
             backstopKeepAliveGate.observe(s.sessionKey, prev.status, s.status, s.settledOutcome, System.currentTimeMillis())
         }
         updateKeepAlive()

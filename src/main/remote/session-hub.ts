@@ -22,6 +22,8 @@ import type { UiRouter } from './ui-router'
 /** A connected, authenticated remote client as the hub sees it. */
 export interface HubClient {
   readonly id: string
+  /** Capabilities negotiated by this exact connection in host.hello. */
+  uiKinds?: readonly string[]
   sendEvent(event: RemoteEvent, payload: unknown): void
   queuePatches(sessionKey: string, patches: TurnPatch[]): void
 }
@@ -414,6 +416,12 @@ export class SessionHub {
   /** Monotonic hub ownership epoch; bumps when a re-resolution changes the served answer. */
   private ownerEpochCounter = 0
   private agentDirCache: string | undefined
+  private ownerSubscriptionHooks?: {
+    onDiscoveryChange(appeared: string[], vanished: string[]): void
+    onDiscoverySweep(livePathHashes: string[]): void
+    ensureSubscribed(sessionFile: string): Promise<void> | void
+    reconcile(): Promise<void> | void
+  }
 
   constructor(
     private readonly port: RemoteHostPort,
@@ -436,12 +444,28 @@ export class SessionHub {
       onExternalChange: (file) => this.onExternalChange(file),
       onWatchTick: (stamps) => this.onWatchTick(stamps),
       onBridgeDiscoveryChange: (appeared, vanished) => this.onBridgeDiscoveryChange(appeared, vanished),
+      onBridgeDiscoverySweep: (livePathHashes) => this.onBridgeDiscoverySweep(livePathHashes),
       fastPathSessionFiles: () => this.fastPathSessionFiles(),
     })
     // Keep rows fresh even with no phone connected so the observation set covers newly created
     // TUI sessions; header scan only (no preview enrichment), cheap at 30s.
     this.rowsRefreshTimer = setInterval(() => void this.refreshRowsQuiet(), ROWS_REFRESH_MS)
     this.rowsRefreshTimer.unref?.()
+  }
+
+  /** Gateway-owned lifecycle hook for the typed TUI UI subscription manager. */
+  setOwnerSubscriptionHooks(hooks: {
+    onDiscoveryChange(appeared: string[], vanished: string[]): void
+    onDiscoverySweep(livePathHashes: string[]): void
+    ensureSubscribed(sessionFile: string): Promise<void> | void
+    reconcile(): Promise<void> | void
+  } | undefined): void {
+    this.ownerSubscriptionHooks = hooks
+  }
+
+  /** A legacy id-only worker RPC may act only for a client subscribed to that exact session. */
+  isSubscribed(client: HubClient, sessionKey: string): boolean {
+    return this.entries.get(normalizeSessionFileKey(sessionKey))?.subscribers.has(client) ?? false
   }
 
   // ── Writer ownership (spec C / T5) ──
@@ -553,6 +577,7 @@ export class SessionHub {
    * `writerOwnerFor` epoch-consistent after an observed flip.
    */
   onBridgeDiscoveryChange(appeared: string[], vanished: string[]): void {
+    this.ownerSubscriptionHooks?.onDiscoveryChange(appeared, vanished)
     const hashes = new Set([...appeared, ...vanished])
     if (!hashes.size) return
     this.leaseSnap = null // one fresh registry scan shared by every affected session below
@@ -568,6 +593,11 @@ export class SessionHub {
       }
       if (hashes.has(hash)) this.writerOwnerFor(file, { notifyOnFirst: true, shared: true })
     }
+  }
+
+  /** Full owner-bridge discovery sweep from the existing 3-second watcher tick. */
+  onBridgeDiscoverySweep(livePathHashes: string[]): void {
+    this.ownerSubscriptionHooks?.onDiscoverySweep(livePathHashes)
   }
 
   /** Header-scan refresh of all allowed projects' rows; keeps previous rows on failure. */
@@ -598,6 +628,9 @@ export class SessionHub {
         }
       }
     }
+    // Keep owner subscriptions aligned with refreshed/allowlisted rows without adding a timer;
+    // the subscription manager uses the watcher/start/watchList lifecycle and its cached row set.
+    void this.ownerSubscriptionHooks?.reconcile()
   }
 
   /** A transport stopped (e.g. Remote Gateway disabled): drop clients, keep app-level file watching. */
@@ -1256,6 +1289,7 @@ export class SessionHub {
       this.now() - e.lastSettledOutcomeAt <= SETTLED_OUTCOME_FRESH_MS
     const settledAt = !running && !ask && settledFresh ? e.lastSettledOutcomeAt : undefined
     const settledOutcome = settledAt !== undefined ? e?.lastSettledOutcome : undefined
+    const tuiAsk = ask ? this.ui.sourceFor(ask) === 'tui-owner' : false
     const status: SessionSummary['status'] = ask ? 'needsInput' : running ? 'running' :
       e?.lastFailure || settledOutcome === 'failed' ? 'failed' : 'idle'
     const out: SessionSummary = {
@@ -1265,8 +1299,9 @@ export class SessionHub {
       title: row.title,
       status,
       updatedAt: Math.floor(Math.max(row.updatedAt, e?.updatedAt ?? 0)),
+      ...(tuiAsk ? { pendingUiRequestId: ask?.id, pendingUiSource: 'tui-owner' as const } : {}),
     }
-    const preview = ask ? uiPreview(ask) : status === 'failed' ? e?.lastFailure : e?.lastAnswer ?? extra?.preview ?? (row.firstMessage ? firstLine(row.firstMessage) : undefined)
+    const preview = tuiAsk ? 'Li đang chờ câu trả lời' : ask ? uiPreview(ask) : status === 'failed' ? e?.lastFailure : e?.lastAnswer ?? extra?.preview ?? (row.firstMessage ? firstLine(row.firstMessage) : undefined)
     if (preview) out.preview = preview
     if (settledOutcome && settledAt !== undefined) {
       out.settledOutcome = settledOutcome
@@ -1288,7 +1323,7 @@ export class SessionHub {
     return out
   }
 
-  async listSummaries(projectId?: string): Promise<SessionSummary[]> {
+  async listSummaries(projectId?: string, uiKinds: readonly string[] = []): Promise<SessionSummary[]> {
     const projects = projectId ? (this.allowedProjectFor(projectId) ? [this.allowedProjectFor(projectId)!] : []) : this.allowedProjects()
     if (projectId && !projects.length) throw new RpcFail('forbidden', 'project is not allowed')
     const listed = (await Promise.all(projects.map((p) => this.loadRows(p).catch(() => [] as HostSessionRow[])))).flat()
@@ -1308,12 +1343,13 @@ export class SessionHub {
       return allowedKeys.has(pk)
     })
     const rows = [...listed, ...announced]
-    const pending = this.ui.pendingBySession()
+    const pending = this.ui.pendingBySession(uiKinds)
     return rows.map((r) => this.summaryFor(r, pending)).sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
   async watchList(client: HubClient, projectId?: string): Promise<SessionSummary[]> {
-    const sessions = await this.listSummaries(projectId)
+    const sessions = await this.listSummaries(projectId, client.uiKinds)
+    void this.ownerSubscriptionHooks?.reconcile()
     this.listWatchers.set(client, { ...(projectId ? { projectId } : {}) })
     void this.enrich(sessions)
     return sessions
@@ -1362,12 +1398,12 @@ export class SessionHub {
     this.removedDirty.clear()
     if (!keys.length && !removed.length) return
     externalWatchTrace('flush', `keys=${keys.length} removed=${removed.length} listWatchers=${this.listWatchers.size}`)
-    const pending = this.ui.pendingBySession()
-    const summaries = keys
+    const rows = keys
       .map((k) => this.rows.get(k))
       .filter((r): r is HostSessionRow => !!r && this.isAllowedProject(r.projectId))
-      .map((r) => this.summaryFor(r, pending))
     for (const [client, filter] of this.listWatchers) {
+      const pending = this.ui.pendingBySession(client.uiKinds)
+      const summaries = rows.map((r) => this.summaryFor(r, pending))
       const mine = filter.projectId ? summaries.filter((s) => normalizeSessionFileKey(s.projectId) === normalizeSessionFileKey(filter.projectId!)) : summaries
       const gone = removed
         .filter(([, projectId]) => !filter.projectId || normalizeSessionFileKey(projectId) === normalizeSessionFileKey(filter.projectId))
@@ -1443,6 +1479,7 @@ export class SessionHub {
 
   async open(client: HubClient, sessionKey: string, cursor?: Cursor): Promise<OpenResult> {
     const { entry, projectId } = await this.authorize(sessionKey)
+    void this.ownerSubscriptionHooks?.ensureSubscribed(entry.sessionFile)
     if (!entry.seeded) {
       entry.seeded = true
       // An external-running entry already carries the file-derived running state; probing the
@@ -1462,7 +1499,7 @@ export class SessionHub {
       if (canReplay) {
         const patches = entry.ring.filter((p) => p.seq > cursor.seq)
         this.subscribe(client, entry)
-        return { ...base, seq: entry.seq, kind: 'replay', patches, state: entry.projector.sessionState, pendingUi: this.ui.pendingFor(entry.key) }
+        return { ...base, seq: entry.seq, kind: 'replay', patches, state: entry.projector.sessionState, pendingUi: this.ui.pendingFor(entry.key, client.uiKinds) }
       }
     }
 
@@ -1483,7 +1520,7 @@ export class SessionHub {
       turns: turns.slice(-PAGE_SIZE),
       hasOlder: turns.length > PAGE_SIZE,
       state: entry.projector.sessionState,
-      pendingUi: this.ui.pendingFor(entry.key),
+      pendingUi: this.ui.pendingFor(entry.key, client.uiKinds),
     }
   }
 

@@ -1045,16 +1045,23 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
               <ExtensionDialogs
                 requests={timeline.pendingUi}
                 sessionKey={sessionKey}
+                hostId={activeHostId ?? ''}
                 actions={{
                   onRespond: async (id, response) => {
-                    if (!active) return
-                    const result = await rpc(active.conn, 'ui.respond', { id, ...response })
-                    if (result.accepted) useWorkbench.getState().dismissUi(active.hostId, sessionKey, id)
+                    if (!active) return { accepted: false, status: 'unauthorized' }
+                    return await rpc(active.conn, 'ui.respond', { id, ...response })
                   },
-                  onCancel: async (id) => {
-                    if (!active) return
-                    const result = await rpc(active.conn, 'ui.cancel', { id })
-                    if (result.accepted) useWorkbench.getState().dismissUi(active.hostId, sessionKey, id)
+                  onCancel: async (id, details) => {
+                    if (!active) return { accepted: false, status: 'unauthorized' }
+                    return await rpc(active.conn, 'ui.cancel', { id, ...(details ?? {}) })
+                  },
+                  onActivity: async (id, activitySessionKey) => {
+                    if (!active) return false
+                    const result = await rpc(active.conn, 'ui.activity', { id, sessionKey: activitySessionKey })
+                    return result.accepted
+                  },
+                  onResolved: (id, resolvedSessionKey) => {
+                    if (active) useWorkbench.getState().dismissUi(active.hostId, resolvedSessionKey, id)
                   },
                 }}
               />

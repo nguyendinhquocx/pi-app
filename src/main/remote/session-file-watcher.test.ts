@@ -729,6 +729,37 @@ describe('SessionFileWatcher fast-path (T6)', () => {
     }
   })
 
+  it('emits the live owner hash sweep every full 3s tick, including unchanged sets, but not fast ticks', async () => {
+    const d = await mkdtemp(join(tmpdir(), 'lix-watcher-sweep-'))
+    const bridgeD = join(d, 'owner-bridge')
+    const sessionFile = join(d, 'session.jsonl')
+    await mkdir(bridgeD, { recursive: true })
+    await writeFile(sessionFile, 'a', 'utf8')
+    const sweeps: string[][] = []
+    const un = registerExternalChangeTarget({
+      observedSessionFiles: () => [sessionFile],
+      onExternalChange: async (file) => ({ status: 'processed', signal: { sessionFile: file, running: false } }),
+      onWatchTick: async () => [],
+      onBridgeDiscoverySweep: (live) => sweeps.push(live),
+      fastPathSessionFiles: () => [sessionFile],
+    })
+    const w = new SessionFileWatcher(() => {}, () => 0, () => bridgeD)
+    try {
+      await w.tick()
+      expect(sweeps).toEqual([[]])
+      await writeFile(join(bridgeD, 'owner-a.json'), '{}', 'utf8')
+      await w.tick()
+      await w.tick()
+      expect(sweeps).toEqual([[], ['owner-a'], ['owner-a']])
+      await w.tickFastPath()
+      expect(sweeps).toHaveLength(3)
+    } finally {
+      un()
+      w.stop()
+      await rm(d, { recursive: true, force: true })
+    }
+  })
+
   it('SLO harness: file-change -> reconcile latency, fast (1s cadence+gate) vs baseline (3s poll + 5s gate)', async () => {
     const offsets = [100, 900, 1500, 2100, 2900] // write phase after the t=0 seed tick
     async function measure(fast: boolean, writeAtMs: number): Promise<number> {

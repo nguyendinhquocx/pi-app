@@ -40,6 +40,8 @@ export interface ExternalChangeTarget {
    * (the hub) implement it; the first tick only seeds the baseline and never fires.
    */
   onBridgeDiscoveryChange?(appeared: string[], vanished: string[]): void
+  /** Every complete 3-second full tick, report the live set even when it did not change. */
+  onBridgeDiscoverySweep?(livePathHashes: string[]): void
   /**
    * Fast-path eligibility (spec C/T6): session files the watcher should re-read/re-resolve at
    * the 1s fast cadence instead of the 5s gate. Optional — absent or empty means baseline
@@ -404,7 +406,7 @@ export class SessionFileWatcher {
     // poll, fast or full, see the accumulated appear/vanish correctly).
     const remainingAfter = deadlineAt - this.now()
     if (remainingAfter > 0) {
-      await this.pollBridgeDiscovery(remainingAfter)
+      await this.pollBridgeDiscovery(remainingAfter, false)
     } else {
       externalWatchTrace('fastpath', `tick budget exhausted; discovery poll deferred to next tick`)
     }
@@ -633,7 +635,7 @@ export class SessionFileWatcher {
    * unreadable dir reads as empty: every previously seen bridge vanished (TUI closed while
    * the dir was removed, or the dir never existed). Never throws into the poll loop.
    */
-  private async pollBridgeDiscovery(timeoutMs: number = STAT_TIMEOUT_MS): Promise<void> {
+  private async pollBridgeDiscovery(timeoutMs: number = STAT_TIMEOUT_MS, emitFullSweep = true): Promise<void> {
     if (!this.bridgeDir) return
     let dir: string | null
     try {
@@ -666,6 +668,15 @@ export class SessionFileWatcher {
     }
     const prev = this.bridgeSeen
     this.bridgeSeen = now
+    if (emitFullSweep) {
+      for (const target of targets) {
+        try {
+          target.onBridgeDiscoverySweep?.([...now])
+        } catch (error) {
+          externalWatchTrace('bridge', `onBridgeDiscoverySweep threw: ${String(error).slice(0, 120)}`)
+        }
+      }
+    }
     if (!prev) return
     const appeared: string[] = []
     const vanished: string[] = []

@@ -94,6 +94,13 @@ describe('HostConnection (spec T3)', () => {
     expect(states).toContain('online')
   })
 
+  it('advertises the TUI questionnaire v1 kind while retaining the legacy worker kind', async () => {
+    let helloParams: unknown
+    const { conn } = await onlineConn({ 'host.hello': (params) => { helloParams = params; return HELLO } })
+    expect((helloParams as { caps: { uiKinds: string[] } }).caps.uiKinds).toEqual(['ask_user_question', 'ask_user_question.v1'])
+    conn.stop()
+  })
+
   it('wrong device key → hs_err → never online, state reconnecting', async () => {
     const wrongDevice = { ...device, hostPub: base64UrlEncode(generateKeyPair().pub) }
     const { conn } = await onlineConn({}, {}, wrongDevice)

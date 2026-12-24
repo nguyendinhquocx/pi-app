@@ -34,17 +34,18 @@ function matchedQuestionTool(extension: Extension, cwd: string): MatchedQuestion
 function toPiAskResult(
   questions: ExtensionUIQuestion[],
   questionnaire: ExtensionUIQuestionnaireResult | null,
-): { questions: ExtensionUIQuestion[]; answers: Record<string, string>; notes: Record<string, string>; cancelled: boolean } {
-  const answers: Record<string, string> = {}
+): { questions: ExtensionUIQuestion[]; answers: Record<string, string>; notes: Record<string, string>; overallNote?: string; cancelled: boolean } {
+  const answers = Object.create(null) as Record<string, string>
+  const notes = Object.create(null) as Record<string, string>
   if (
     !questionnaire ||
     typeof questionnaire !== 'object' ||
     typeof questionnaire.cancelled !== 'boolean' ||
     !Array.isArray(questionnaire.answers)
   ) {
-    return { questions, answers, notes: {}, cancelled: true }
+    return { questions, answers, notes, cancelled: true }
   }
-  if (questionnaire.cancelled) return { questions, answers, notes: {}, cancelled: true }
+  if (questionnaire.cancelled) return { questions, answers, notes, cancelled: true }
 
   for (const [questionIndex, question] of questions.entries()) {
     const answer = questionnaire.answers.find((item) => item && item.questionIndex === questionIndex)
@@ -52,7 +53,9 @@ function toPiAskResult(
     if (answer.kind === 'multi') {
       const selected = new Set(Array.isArray(answer.selected) ? answer.selected.filter((label): label is string => typeof label === 'string') : [])
       const labels = question.options.map((option) => option.label).filter((label) => selected.has(label))
-      if (labels.length > 0) answers[question.question] = labels.join(', ')
+      const customText = typeof answer.customText === 'string' && answer.customText.trim() ? answer.customText : ''
+      const values = [...labels, ...(customText ? [customText] : [])]
+      if (values.length > 0) answers[question.question] = values.join(', ')
       continue
     }
     if (answer.kind === 'option') {
@@ -61,13 +64,19 @@ function toPiAskResult(
       }
       continue
     }
-    if (answer.kind === 'custom' && typeof answer.answer === 'string' && answer.answer.length > 0) {
+    if (answer.kind === 'custom' && typeof answer.answer === 'string' && answer.answer.trim()) {
       answers[question.question] = answer.answer
     }
   }
 
-  // The Web questionnaire has no note/image controls yet; keep the pi-ask result schema valid.
-  return { questions, answers, notes: {}, cancelled: false }
+  if (questionnaire.notes && typeof questionnaire.notes === 'object' && !Array.isArray(questionnaire.notes)) {
+    for (const [question, note] of Object.entries(questionnaire.notes)) {
+      if (typeof note === 'string' && note.trim()) notes[question] = note
+    }
+  }
+  const overallNote = typeof questionnaire.overallNote === 'string' && questionnaire.overallNote.trim()
+    ? questionnaire.overallNote : undefined
+  return { questions, answers, notes, ...(overallNote ? { overallNote } : {}), cancelled: false }
 }
 
 function createPiAskRemoteUI(

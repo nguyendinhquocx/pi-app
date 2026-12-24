@@ -24,7 +24,7 @@ const pending = { id: 'dialog-1', method: 'confirm' as const, title: 'Confirm', 
 describe('extension UI cancellation', () => {
   beforeEach(() => {
     invoke.mockClear()
-    useExtensionUIStore.setState({ activePending: null, suspended: null })
+    useExtensionUIStore.setState({ activePending: null, suspended: null, tuiSuspended: {}, tuiSubmissions: {} })
   })
 
   it('should_cancel_suspended_dialog_when_session_context_resets', () => {
@@ -92,7 +92,43 @@ describe('extension UI cancellation', () => {
     expect(useExtensionUIStore.getState().suspended?.requestId).toBe('bg-1')
   })
 
-  it('should_keep_background_suspension_when_foreground_dialog_is_answered', () => {
+  it('keeps TUI suspension separate from worker pruning and session reset', () => {
+    const sessionKey = '/sessions/tui-owner.jsonl'
+    const tuiPending = {
+      id: 'tui-request-1', method: 'ask_user_question' as const, source: 'tui-owner' as const, schemaVersion: 1 as const,
+      sessionKey, sessionFile: sessionKey, questions: [{ question: 'Database?', options: [{ label: 'SQLite' }] }],
+    }
+    useExtensionUIStore.getState().setActivePending(tuiPending)
+    useExtensionUIStore.getState().suspendActive({})
+
+    expect(useExtensionUIStore.getState().suspended).toBeNull()
+    expect(Object.values(useExtensionUIStore.getState().tuiSuspended)).toMatchObject([
+      { requestId: 'tui-request-1', sessionKey, pending: tuiPending },
+    ])
+
+    useExtensionUIStore.getState().pruneStaleSuspension()
+    useExtensionUIStore.getState().resetForSessionContext()
+    expect(Object.values(useExtensionUIStore.getState().tuiSuspended)).toHaveLength(1)
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('does not cancel TUI suspended asks when a worker session is cancelled; terminal dismiss clears matching ask', () => {
+    const sessionKey = '/sessions/tui-owner.jsonl'
+    const tuiPending = {
+      id: 'tui-request-2', method: 'ask_user_question' as const, source: 'tui-owner' as const, schemaVersion: 1 as const,
+      sessionKey, sessionFile: sessionKey, questions: [{ question: 'Database?', options: [{ label: 'SQLite' }] }],
+    }
+    useExtensionUIStore.getState().setActivePending(tuiPending)
+    useExtensionUIStore.getState().suspendActive({})
+    useExtensionUIStore.getState().cancelForSession(sessionKey)
+
+    expect(invoke).not.toHaveBeenCalled()
+    expect(Object.values(useExtensionUIStore.getState().tuiSuspended)).toHaveLength(1)
+    useExtensionUIStore.getState().dismissById('tui-request-2')
+    expect(useExtensionUIStore.getState().tuiSuspended).toEqual({})
+  })
+
+  it('keeps background suspension when a foreground dialog is answered', () => {
     const background = {
       id: 'bg-1',
       method: 'confirm' as const,

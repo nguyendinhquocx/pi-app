@@ -65,11 +65,18 @@ const api = {
     return () => ipcRenderer.off(EXT_UI_CHANNEL, handler)
   },
 
-  onExtensionUIDismiss(callback: (payload: { type: string; id?: string; reason?: string }) => void): () => void {
-    const handler = (_event: unknown, data: { type: string; id?: string; reason?: string }): void =>
+  onExtensionUIDismiss(callback: (payload: { type: string; id?: string; reason?: string; source?: 'worker' | 'tui-owner'; outcome?: string; sessionKey?: string }) => void): () => void {
+    const handler = (_event: unknown, data: { type: string; id?: string; reason?: string; source?: 'worker' | 'tui-owner'; outcome?: string; sessionKey?: string }): void =>
       callback(data)
     ipcRenderer.on(EXT_UI_DISMISS_CHANNEL, handler)
     return () => ipcRenderer.off(EXT_UI_DISMISS_CHANNEL, handler)
+  },
+
+  /** Activity is an opaque control pulse; callers never include questionnaire text or drafts. */
+  activityExtensionUI(request: { id: string; sessionKey: string }): Promise<unknown> {
+    const channel = 'ipc:extension.activityUI'
+    if (!isAllowedIpcChannel(channel)) return Promise.reject(new Error(`IPC channel not allowed: ${channel}`))
+    return ipcRenderer.invoke(channel, request)
   },
 
   onAppUpdateAvailable(callback: (info: unknown) => void): () => void {

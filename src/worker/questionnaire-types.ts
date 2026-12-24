@@ -16,9 +16,13 @@ export type ExtensionUIQuestionAnswer = {
   kind: 'option' | 'multi' | 'custom'
   answer: string | null
   selected?: string[]
+  /** Additive worker parity field for selected labels plus custom text on multi-select. */
+  customText?: string
 }
 
 export type ExtensionUIQuestionnaireResult = {
   cancelled: boolean
   answers: ExtensionUIQuestionAnswer[]
+  notes?: Record<string, string>
+  overallNote?: string
 }

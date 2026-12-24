@@ -531,7 +531,7 @@ export class HostConnection {
     try {
       this.hello = await this.request('host.hello', {
         app: { name: 'Li Web', version: '1.0.0', platform: 'browser' },
-        caps: { templates: [], piUi: [], uiKinds: [] },
+        caps: { templates: [], piUi: [], uiKinds: ['ask_user_question', 'ask_user_question.v1'] },
       })
       if (this.hello.hostId !== this.hostId) {
         this.onSocketClose(`hello host identity mismatch (expected ${this.hostId}, received ${this.hello.hostId})`)

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -24,6 +25,7 @@ import dev.pi.remote.protocol.SessionSummary
  * connection (the app otherwise disconnects 30 s after leaving the screen) so the result arrives.
  */
 internal fun notificationText(context: Context, s: SessionSummary): String = when {
+    s.pendingUiSource == "tui-owner" -> context.getString(R.string.notif_tui_ask_body)
     s.status == "needsInput" -> context.getString(R.string.notif_needs, s.preview.orEmpty()).trimEnd('：', ':', ' ')
     s.status == "failed" || s.settledOutcome == "failed" -> context.getString(R.string.notif_failed, s.preview.orEmpty()).trimEnd('：', ':', ' ')
     s.settledOutcome == "cancelled" -> context.getString(R.string.notif_cancelled)
@@ -40,7 +42,12 @@ class RunNotifier(private val context: Context) {
     private fun allowed() = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    fun notifySession(s: SessionSummary) = runCatching { post(s) }.onFailure { android.util.Log.w("PiRemote", "notify failed", it) }
+    fun notifySession(s: SessionSummary) = runCatching {
+        if (s.pendingUiSource == "tui-owner") {
+            val requestId = s.pendingUiRequestId?.takeIf { it.isNotBlank() } ?: return@runCatching
+            postTuiQuestion(s.sessionKey, requestId)
+        } else post(s)
+    }.onFailure { android.util.Log.w("PiRemote", "notify failed", it) }
 
     private fun post(s: SessionSummary) {
         if (!allowed()) return
@@ -57,8 +64,26 @@ class RunNotifier(private val context: Context) {
         NotificationManagerCompat.from(context).notify(s.sessionKey.hashCode(), n)
     }
 
-    /** Opening a session clears its notification. */
+    private fun postTuiQuestion(sessionKey: String, requestId: String) {
+        if (!allowed()) return
+        val n = NotificationCompat.Builder(context, CHANNEL_RUNS)
+            .setSmallIcon(R.drawable.ic_stat_pi)
+            .setContentTitle(context.getString(R.string.notif_tui_ask_title))
+            .setContentText(context.getString(R.string.notif_tui_ask_body))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(context.getString(R.string.notif_tui_ask_body)))
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setContentIntent(tuiQuestionOpenIntent(context, sessionKey, requestId))
+            .build()
+        NotificationManagerCompat.from(context).notify(tuiQuestionTag(requestId), sessionKey.hashCode(), n)
+    }
+
+    /** Opening a session clears its worker notification. */
     fun clear(sessionKey: String) = NotificationManagerCompat.from(context).cancel(sessionKey.hashCode())
+
+    /** Clearing this notification never cancels the pending UI request. */
+    fun clearTuiQuestion(sessionKey: String, requestId: String) =
+        NotificationManagerCompat.from(context).cancel(tuiQuestionTag(requestId), sessionKey.hashCode())
 
     fun keepAlive(running: Int) {
         val i = Intent(context, KeepAliveService::class.java)
@@ -74,7 +99,28 @@ class RunNotifier(private val context: Context) {
         const val CHANNEL_RUNS = "runs"
         const val CHANNEL_KEEPALIVE = "keepalive"
         const val ACTION_OPEN = "dev.pi.remote.OPEN_SESSION"
+        const val ACTION_OPEN_TUI_ASK = "dev.pi.remote.OPEN_TUI_ASK"
         const val EXTRA_SESSION = "session"
+        const val EXTRA_UI_REQUEST = "ui_request"
+
+        internal fun tuiQuestionTag(requestId: String) = "tui-ui:$requestId"
+
+        internal fun tuiQuestionIntent(context: Context, sessionKey: String, requestId: String): Intent =
+            Intent(context, MainActivity::class.java)
+                .setAction(ACTION_OPEN_TUI_ASK)
+                .setData(Uri.Builder().scheme("lix").authority("notification").appendPath("tui-ui")
+                    .appendPath(sessionKey.hashCode().toString()).appendPath(requestId).build())
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(EXTRA_SESSION, sessionKey)
+                .putExtra(EXTRA_UI_REQUEST, requestId)
+
+        internal fun tuiQuestionOpenIntent(context: Context, sessionKey: String, requestId: String): PendingIntent =
+            PendingIntent.getActivity(
+                context,
+                sessionKey.hashCode(),
+                tuiQuestionIntent(context, sessionKey, requestId),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
 
         fun openIntent(context: Context, sessionKey: String?): PendingIntent {
             val i = Intent(context, MainActivity::class.java).setAction(ACTION_OPEN).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)

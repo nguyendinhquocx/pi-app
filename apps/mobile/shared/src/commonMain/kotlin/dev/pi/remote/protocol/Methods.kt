@@ -155,7 +155,9 @@ data class CapabilityRow(
 @Serializable data class CapabilitySetParams(val sessionKey: String, val id: String, val on: Boolean)
 @Serializable data class CapabilitySetResult(val enabled: List<String>)
 @Serializable data class CacheWarmingValue(val mode: String)
-@Serializable data class UiCancelParams(val id: String)
+@Serializable data class UiCancelParams(val id: String, val sessionKey: String? = null, val submissionId: String? = null)
+@Serializable data class UiActivityParams(val id: String, val sessionKey: String)
+@Serializable data class UiRespondResult(val accepted: Boolean, val status: String? = null, val retryAfterMs: Long? = null)
 @Serializable data class Accepted(val accepted: Boolean)
 
 @Serializable data class SessionsUpdate(val sessions: List<SessionSummary>, val removed: List<String>? = null)
@@ -231,8 +233,9 @@ object RemoteMethods {
         "capability.set" to (CapabilitySetParams.serializer() to CapabilitySetResult.serializer()),
         "settings.cacheWarming.get" to (Empty.serializer() to CacheWarmingValue.serializer()),
         "settings.cacheWarming.set" to (CacheWarmingValue.serializer() to CacheWarmingValue.serializer()),
-        "ui.respond" to (UiResponse.serializer() to Accepted.serializer()),
-        "ui.cancel" to (UiCancelParams.serializer() to Accepted.serializer()),
+        "ui.respond" to (UiResponse.serializer() to UiRespondResult.serializer()),
+        "ui.cancel" to (UiCancelParams.serializer() to UiRespondResult.serializer()),
+        "ui.activity" to (UiActivityParams.serializer() to Accepted.serializer()),
         // T2 additions (owner protocol surface + files/terminal/session ops).
         "file.read" to (FileReadParams.serializer() to FileReadResult.serializer()),
         "file.create" to (FileCreateParams.serializer() to FilePathResult.serializer()),

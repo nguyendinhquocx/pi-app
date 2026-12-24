@@ -175,6 +175,7 @@
   "discard": "Discard",
   "reverted": "Reverted to last saved",
   "operationFailed": "Operation failed",
+  "askSessionOwnerChanged": "This session changed owner (or moved). Your draft is kept here — reopen it only when the same session is in front of you again.",
   "reload": "Reload",
   "refresh": "Refresh",
   "loading": "Loading…",

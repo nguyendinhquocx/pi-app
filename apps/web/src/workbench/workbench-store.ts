@@ -47,6 +47,7 @@ import type { OpenResult } from '@shared/remote'
 import type { BackoffOptions } from '../transport/reconnect'
 import type { DeviceKeyRecord } from '../transport/device-keys'
 import type { WebUiRequest } from '../transport/web-ui-request'
+import type { UiResponse } from '@shared/remote'
 
 /**
  * Workbench state (spec T4): per-host session namespaces NEVER merge — every host owns an
@@ -68,9 +69,40 @@ export type HostSlice = {
   timelines: Record<string, SessionTimeline>
 }
 
+export type QuestionnaireSubmission = {
+  submissionId: string
+  fingerprint: string
+  mode: 'respond' | 'cancel'
+  response: Omit<UiResponse, 'id'>
+  phase: 'OPEN' | 'SUBMITTING' | 'UNKNOWN'
+  retryAfterUntil?: number
+}
+
+/** Per-process draft state survives dialog unmounts while never entering the transcript. */
+export type QuestionnaireUiState = {
+  selected: Record<number, string[]>
+  custom: Record<number, string>
+  notes: Record<number, string>
+  overallNote: string
+  deferred: boolean
+  submission?: QuestionnaireSubmission
+  retryAfterUntil?: number
+  terminalStatus?: 'not_owner'
+  error?: string
+}
+
+export function questionnaireUiKey(hostId: string, sessionKey: string, id: string): string {
+  return `${hostId}\0${sessionKey}\0${id}`
+}
+
+export function emptyQuestionnaireUiState(): QuestionnaireUiState {
+  return { selected: {}, custom: {}, notes: {}, overallNote: '', deferred: false }
+}
+
 export type WorkbenchState = {
   slices: Record<string, HostSlice>
   activeHostId: string | null
+  questionnaireUi: Record<string, QuestionnaireUiState>
   /** Global notice line (connection-level), separate from in-session state. */
   notice: { level: 'info' | 'warning' | 'error'; text: string } | null
 }
@@ -88,6 +120,8 @@ export type WorkbenchActions = {
   setTimeline(hostId: string, sessionKey: string, timeline: SessionTimeline): void
   appendUi(hostId: string, sessionKey: string, req: Parameters<typeof addUi>[1]): void
   dismissUi(hostId: string, sessionKey: string, id: string): void
+  handleUiDismiss(hostId: string, dismiss: EventPayload<'ui.dismiss'>): void
+  updateQuestionnaireUi(hostId: string, sessionKey: string, id: string, update: (current: QuestionnaireUiState) => QuestionnaireUiState): void
   /** Apply turn.patch with gap detection; returns false when a gap opened (caller re-opens). */
   applyPatch(hostId: string, sessionKey: string, patches: Parameters<typeof applyAll>[1]): boolean
   prependOlderTurns(hostId: string, sessionKey: string, older: Parameters<typeof prependOlder>[1], hasOlder: boolean): void
@@ -116,6 +150,7 @@ const emptySlice = (): HostSlice => ({
 export const useWorkbench = create<WorkbenchStore>((set, get) => ({
   slices: {},
   activeHostId: null,
+  questionnaireUi: {},
   notice: null,
   ensureSlice(hostId) {
     if (!get().slices[hostId]) set((s) => ({ slices: { ...s.slices, [hostId]: emptySlice() } }))
@@ -193,7 +228,53 @@ export const useWorkbench = create<WorkbenchStore>((set, get) => ({
     const slice = get().slices[hostId]
     const t = slice?.timelines[sessionKey]
     if (!t) return
-    get().setTimeline(hostId, sessionKey, removeUi(t, id))
+    const key = questionnaireUiKey(hostId, sessionKey, id)
+    set((state) => {
+      const questionnaireUi = { ...state.questionnaireUi }
+      delete questionnaireUi[key]
+      return {
+        questionnaireUi,
+        slices: { ...state.slices, [hostId]: { ...state.slices[hostId], timelines: { ...state.slices[hostId].timelines, [sessionKey]: removeUi(t, id) } } },
+      }
+    })
+  },
+  handleUiDismiss(hostId, dismiss) {
+    const request = get().slices[hostId]?.timelines[dismiss.sessionKey]?.pendingUi.find((item) => item.id === dismiss.id)
+    if (!request) return
+    const tuiOwnerRequest = request.method === 'custom' && request.kind === 'ask_user_question' && request.schemaVersion === 1
+    if (tuiOwnerRequest && dismiss.source !== 'tui-owner') return
+    if (!tuiOwnerRequest && dismiss.source === 'tui-owner') return
+    if (tuiOwnerRequest && !dismiss.outcome) return
+    if (tuiOwnerRequest && (dismiss.outcome === 'accepted' || dismiss.outcome === 'cancelled') &&
+      (!dismiss.submissionId || !dismiss.fingerprint)) return
+    const key = questionnaireUiKey(hostId, dismiss.sessionKey, dismiss.id)
+    const current = get().questionnaireUi[key]
+    if (tuiOwnerRequest && (dismiss.outcome === 'accepted' || dismiss.outcome === 'cancelled') && current?.submission &&
+      dismiss.submissionId === current.submission.submissionId && dismiss.fingerprint !== current.submission.fingerprint) {
+      // A terminal event with the same submission id but a different fingerprint is not proof
+      // for this frozen payload; keep the form UNKNOWN for an explicit reconciliation attempt.
+      return
+    }
+    if (request.method === 'custom' && request.kind === 'ask_user_question' && request.schemaVersion === 1 && dismiss.outcome === 'not_owner') {
+      get().updateQuestionnaireUi(hostId, dismiss.sessionKey, dismiss.id, (state) => ({
+        ...state,
+        deferred: true,
+        terminalStatus: 'not_owner',
+        error: 'Session đã đổi chủ; nội dung được giữ lại nhưng không thể gửi.',
+        submission: state.submission ? { ...state.submission, phase: 'UNKNOWN' } : undefined,
+      }))
+      return
+    }
+    get().dismissUi(hostId, dismiss.sessionKey, dismiss.id)
+  },
+  updateQuestionnaireUi(hostId, sessionKey, id, update) {
+    set((state) => {
+      const requestIsPending = state.slices[hostId]?.timelines[sessionKey]?.pendingUi.some((item) => item.id === id)
+      if (!requestIsPending) return state
+      const key = questionnaireUiKey(hostId, sessionKey, id)
+      const current = state.questionnaireUi[key] ?? emptyQuestionnaireUiState()
+      return { questionnaireUi: { ...state.questionnaireUi, [key]: update(current) } }
+    })
   },
   applyPatch(hostId, sessionKey, patches) {
     const slice = get().slices[hostId]
@@ -231,9 +312,12 @@ export const useWorkbench = create<WorkbenchStore>((set, get) => ({
     set((s) => {
       const slices = { ...s.slices }
       delete slices[hostId]
+      const questionnairePrefix = `${hostId}\0`
+      const questionnaireUi = Object.fromEntries(Object.entries(s.questionnaireUi).filter(([key]) => !key.startsWith(questionnairePrefix)))
       return {
         slices,
         activeHostId: s.activeHostId === hostId ? null : s.activeHostId,
+        questionnaireUi,
         notice: s.notice,
       }
     })
@@ -410,7 +494,7 @@ export function connectStore(conn: HostConnection, hostId: string, store: { getS
       }
       if (event === 'ui.dismiss') {
         const p = payload as EventPayload<'ui.dismiss'>
-        store.getState().dismissUi(H, p.sessionKey, p.id)
+        store.getState().handleUiDismiss(H, p)
         return
       }
       if (event === 'host.notice') {

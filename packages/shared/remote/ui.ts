@@ -40,6 +40,9 @@ export const UiRequestSchema = z.union([
       ...base,
       method: z.literal('custom'),
       kind: z.literal('ask_user_question'),
+      /** Present only for typed TUI-owner requests; legacy worker requests omit it. */
+      schemaVersion: z.literal(1).optional(),
+      source: z.literal('tui-owner').optional(),
       questions: z.array(UiQuestionSchema),
       toolCallId: z.string().optional(),
     })
@@ -64,6 +67,10 @@ export type UiRequest = z.infer<typeof UiRequestSchema>
 export const UiResponseSchema = z
   .object({
     id: z.string(),
+    /** Required by the TUI-owner route; legacy worker clients may omit it. */
+    sessionKey: z.string().optional(),
+    /** Immutable id for one complete-form submission. Required for TUI-owner requests. */
+    submissionId: z.string().optional(),
     value: z.string().optional(),
     confirmed: z.boolean().optional(),
     cancelled: z.boolean().optional(),
@@ -72,7 +79,53 @@ export const UiResponseSchema = z
   .strict()
 export type UiResponse = z.infer<typeof UiResponseSchema>
 
+/** Shared TS canonicalization used by host and clients before SHA-256 receipt matching. */
+export function canonicalUiResultJson(value: unknown): string {
+  if (value === null || value === undefined) throw new Error('null_or_missing')
+  if (typeof value === 'string') {
+    let out = '"'
+    for (let index = 0; index < value.length; index++) {
+      const unit = value.charCodeAt(index)
+      if (unit === 0x22) out += '\\"'
+      else if (unit === 0x5c) out += '\\\\'
+      else if (unit <= 0x1f) out += `\\u${unit.toString(16).padStart(4, '0')}`
+      else if (unit >= 0xd800 && unit <= 0xdbff) {
+        const next = value.charCodeAt(index + 1)
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error('invalid_unicode_scalar')
+        out += value[index] + value[index + 1]
+        index++
+      } else if (unit >= 0xdc00 && unit <= 0xdfff) throw new Error('invalid_unicode_scalar')
+      else out += value[index]
+    }
+    return out + '"'
+  }
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) throw new Error('non_integer_number')
+    return String(value)
+  }
+  if (Array.isArray(value)) return `[${value.map(canonicalUiResultJson).join(',')}]`
+  if (typeof value !== 'object') throw new Error('non_json_value')
+  const record = value as Record<string, unknown>
+  const compareCodePoints = (a: string, b: string): number => {
+    const aa = Array.from(a, (c) => c.codePointAt(0)!)
+    const bb = Array.from(b, (c) => c.codePointAt(0)!)
+    for (let i = 0; i < Math.min(aa.length, bb.length); i++) if (aa[i] !== bb[i]) return (aa[i] as number) - (bb[i] as number)
+    return aa.length - bb.length
+  }
+  const keys = Object.keys(record).sort(compareCodePoints)
+  return `{${keys.map((key) => `${canonicalUiResultJson(key)}:${canonicalUiResultJson(record[key])}`).join(',')}}`
+}
+
 export const UiDismissSchema = z
-  .object({ id: z.string(), sessionKey: z.string(), by: z.enum(['desktop', 'remote', 'system']) })
+  .object({
+    id: z.string(),
+    sessionKey: z.string(),
+    by: z.enum(['desktop', 'remote', 'system']),
+    source: z.enum(['worker', 'tui-owner']).optional(),
+    outcome: z.enum(['accepted', 'cancelled', 'answered_elsewhere', 'expired', 'generation_stale', 'not_owner', 'owner_closed']).optional(),
+    submissionId: z.string().optional(),
+    fingerprint: z.string().optional(),
+  })
   .strict()
 export type UiDismiss = z.infer<typeof UiDismissSchema>

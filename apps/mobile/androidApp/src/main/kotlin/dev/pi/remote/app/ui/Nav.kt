@@ -27,17 +27,26 @@ import dev.pi.remote.app.ui.session.DraftScreen
 import dev.pi.remote.app.ui.session.SessionScreen
 
 @Composable
-fun PiRemoteNav(repo: RemoteRepository, incomingLink: String?, onLinkConsumed: () -> Unit, incomingSession: String? = null, onSessionConsumed: () -> Unit = {}) {
+fun PiRemoteNav(
+    repo: RemoteRepository,
+    incomingLink: String?,
+    onLinkConsumed: () -> Unit,
+    incomingSession: String? = null,
+    onSessionConsumed: () -> Unit = {},
+    incomingUiRequestId: String? = null,
+    onUiRequestConsumed: () -> Unit = {},
+) {
     val nav = rememberNavController()
     val active by repo.active.collectAsState()
     val start = remember { if (active == null) "hosts" else "inbox" }
 
-    LaunchedEffect(incomingSession) {
+    LaunchedEffect(incomingSession, incomingUiRequestId) {
         val key = incomingSession ?: return@LaunchedEffect
         if (repo.active.value != null) {
             nav.navigate("session/${Uri.encode(key)}") { popUpTo("inbox") { inclusive = false }; launchSingleTop = true }
         }
         onSessionConsumed()
+        onUiRequestConsumed()
     }
     LaunchedEffect(incomingLink) {
         if (incomingLink != null && nav.currentDestination?.route != "hosts") nav.navigate("hosts")
@@ -83,7 +92,10 @@ fun PiRemoteNav(repo: RemoteRepository, incomingLink: String?, onLinkConsumed: (
             composable("session/{key}") { entry ->
                 val key = Uri.decode(entry.arguments?.getString("key").orEmpty())
                 SessionScreen(
-                    repo = repo, sessionKey = key, onBack = { nav.popBackStack() },
+                    repo = repo,
+                    sessionKey = key,
+                    incomingUiRequestId = incomingUiRequestId,
+                    onBack = { nav.popBackStack() },
                     onOpenSession = { next -> nav.navigate("session/${Uri.encode(next)}") { popUpTo("inbox") { inclusive = false } } },
                 )
             }

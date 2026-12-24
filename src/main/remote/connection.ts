@@ -42,6 +42,8 @@ export type ConnectionDeps = {
 export class RemoteConnection implements RpcCaller {
   readonly id = `c_${base64UrlEncode(randomBytes(6))}`
   deviceId = ''
+  /** Per-connection typed questionnaire compatibility, set by host.hello. */
+  uiKinds: readonly string[] = []
   /** Debug fields (spec T5 UAT): set at construction/upgrade so the host log can attribute cycles. */
   remoteIp = ''
   handshakePath = ''

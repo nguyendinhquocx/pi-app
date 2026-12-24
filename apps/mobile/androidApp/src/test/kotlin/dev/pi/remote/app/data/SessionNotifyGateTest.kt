@@ -92,6 +92,25 @@ class SessionNotifyGateTest {
     }
 
     @Test
+    fun tuiAskFirstSightUsesSessionAndRequestIdentityEvenWithoutPriorStatus() {
+        val g = gate()
+        assertTrue(g.shouldNotifyTuiAsk("session-a", "tui-owner", "request-1", appForeground = false))
+        assertFalse(g.shouldNotifyTuiAsk("session-a", "tui-owner", "request-1", appForeground = false))
+        assertTrue(g.shouldNotifyTuiAsk("session-a", "tui-owner", "request-2", appForeground = false))
+        assertTrue(g.shouldNotifyTuiAsk("session-b", "tui-owner", "request-1", appForeground = false))
+        assertFalse(g.shouldNotifyTuiAsk("session-a", "worker", "request-3", appForeground = false))
+    }
+
+    @Test
+    fun tuiAskDoesNotPostSystemNotificationWhileAppIsForeground() {
+        val g = gate()
+        assertFalse(g.shouldNotifyTuiAsk("session-a", "tui-owner", "request-1", appForeground = true))
+        // First sight while the app is open is consumed; backgrounding later does not repost it.
+        assertFalse(g.shouldNotifyTuiAsk("session-a", "tui-owner", "request-1", appForeground = false))
+        assertTrue(g.shouldNotifyTuiAsk("session-a", "tui-owner", "request-2", appForeground = false))
+    }
+
+    @Test
     fun longCompletionCanCatchUpEvenWhenRunDurationExceedsTwoMinutes() {
         val g = gate()
         // The host's outcome timestamp is fresh even though updatedAt delta includes a >2m run.

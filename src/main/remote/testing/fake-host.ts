@@ -366,7 +366,7 @@ export class FakeHost implements RemoteHostPort {
   cancelUi(id: string): void {
     this.calls.cancelled.push(id)
   }
-  dismissDesktopUi(id: string): void {
+  dismissDesktopUi(id: string, _meta?: { source?: 'worker' | 'tui-owner'; outcome?: string; sessionKey?: string }): void {
     this.calls.dismissedDesktop.push(id)
   }
   commands: CommandInfo[] = [

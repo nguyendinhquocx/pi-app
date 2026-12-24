@@ -71,7 +71,9 @@ export class RemoteRpc {
   constructor(private readonly ctx: RpcContext) {
     const { port, hub, ui } = ctx
     this.handlers = {
-      'host.hello': async (caller) => ({
+      'host.hello': async (caller, p) => {
+        caller.uiKinds = [...p.caps.uiKinds]
+        return {
         hostId: ctx.hostId(),
         hostName: port.hostName(),
         version: port.appVersion(),
@@ -83,7 +85,8 @@ export class RemoteRpc {
         ...(ctx.endpoints ? { endpoints: ctx.endpoints() } : {}),
         ...(ctx.ownerProtocol?.() ? { ownerProtocol: ctx.ownerProtocol()! } : {}),
         ...(ctx.webPairLink?.() ? { webPairLink: ctx.webPairLink()! } : {}),
-      }),
+        }
+      },
       'project.list': async () => ({
         projects: port
           .trustedProjects()
@@ -407,9 +410,52 @@ export class RemoteRpc {
         return { enabled }
       },
       'extensions.list': async () => ({ extensions: await port.listExtensions() }),
-      'ui.respond': async (_c, p) => ({ accepted: ui.respond(p) }),
-      'ui.cancel': async (_c, p) => ({ accepted: ui.cancel(p.id) }),
+      'ui.respond': async (caller, p) => {
+        const route = await this.authorizeUiRoute(caller, p.id, p.sessionKey)
+        if (!route) return { accepted: false }
+        if (route.source === 'tui-owner' && (!p.sessionKey || !p.submissionId)) {
+          throw new RpcFail('bad_request', 'TUI-owned UI responses require sessionKey and submissionId')
+        }
+        const ack = await ui.respondFromRemote({ ...p, ...(p.sessionKey ? { sessionKey: p.sessionKey } : {}) }, route.sessionKey, route.source)
+        return ack
+      },
+      'ui.cancel': async (caller, p) => {
+        const route = await this.authorizeUiRoute(caller, p.id, p.sessionKey)
+        if (!route) return { accepted: false }
+        if (route.source === 'tui-owner' && (!p.sessionKey || !p.submissionId)) {
+          throw new RpcFail('bad_request', 'TUI-owned UI cancellation requires sessionKey and submissionId')
+        }
+        return ui.cancelFromRemote(p.id, route.sessionKey, p.submissionId, route.source)
+      },
+      'ui.activity': async (_caller, p) => {
+        await hub.authorize(p.sessionKey)
+        return { accepted: await ui.activity(p.id, p.sessionKey) }
+      },
     }
+  }
+
+  /**
+   * Authorize a source-aware UI route before forwarding any response body. Legacy id-only worker
+   * clients get a metadata-only route lookup, then session authorization/subscription, then a
+   * second route lookup. A TUI-owned ID never falls through to the worker path.
+   */
+  private async authorizeUiRoute(caller: RpcCaller, id: string, sessionKey?: string): Promise<{ source: 'worker' | 'tui-owner'; sessionKey: string } | undefined> {
+    if (sessionKey) {
+      await this.ctx.hub.authorize(sessionKey)
+      const route = this.ctx.ui.routeForId(id)
+      if (!route || normalizeSessionFileKey(route.sessionKey) !== normalizeSessionFileKey(sessionKey)) return undefined
+      const checked = this.ctx.ui.routeForId(id)
+      if (!checked || checked.source !== route.source || normalizeSessionFileKey(checked.sessionKey) !== normalizeSessionFileKey(sessionKey)) return undefined
+      return route
+    }
+    const route = this.ctx.ui.routeForId(id)
+    if (!route) return undefined
+    if (route.source === 'tui-owner') throw new RpcFail('bad_request', 'TUI-owned UI methods require sessionKey')
+    await this.ctx.hub.authorize(route.sessionKey)
+    if (!this.ctx.hub.isSubscribed(caller, route.sessionKey)) throw new RpcFail('forbidden', 'client is not subscribed to this session')
+    const checked = this.ctx.ui.routeForId(id)
+    if (!checked || checked.source !== 'worker' || normalizeSessionFileKey(checked.sessionKey) !== normalizeSessionFileKey(route.sessionKey)) return undefined
+    return checked
   }
 
   /**

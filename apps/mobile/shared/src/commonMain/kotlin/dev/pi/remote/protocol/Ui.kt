@@ -90,6 +90,9 @@ data class UiAskQuestions(
     override val timeout: Long? = null,
     override val method: String,
     val kind: String,
+    /** Present for typed TUI-owner asks; absent on legacy worker-owned requests. */
+    val schemaVersion: Int? = null,
+    val source: String? = null,
     val questions: List<UiQuestion>,
     val toolCallId: String? = null,
 ) : UiRequest
@@ -136,7 +139,19 @@ data class UiResponse(
     val confirmed: Boolean? = null,
     val cancelled: Boolean? = null,
     val result: JsonElement? = null,
+    /** Required by the TUI-owner route; legacy worker responses may omit it. */
+    val sessionKey: String? = null,
+    /** Immutable id for one full-form submission; required by TUI-owner. */
+    val submissionId: String? = null,
 )
 
 @Serializable
-data class UiDismiss(val id: String, val sessionKey: String, val by: String)
+data class UiDismiss(
+    val id: String,
+    val sessionKey: String,
+    val by: String,
+    val source: String? = null,
+    val outcome: String? = null,
+    val submissionId: String? = null,
+    val fingerprint: String? = null,
+)
