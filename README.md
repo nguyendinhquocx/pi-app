@@ -189,7 +189,9 @@ Install and enable extensions exactly as for terminal pi:
 pi install npm:<package>      # or: pi install git:github.com/<owner>/<repo>
 ```
 
-then make sure the package is enabled in `~/.pi/agent/settings.json` → `packages` and start a new session. **Settings → Extensions** shows what the current worker loaded; **Settings → Adapters** holds each adapter's desktop options. To override or add an adapter, put a `.json` adapter file in `~/.pi/desktop/adapters/` (or `<project>/.pi/desktop/adapters/`, which takes precedence) — see the [authoring guide](./doc/adapter-authoring-guide.md).
+then make sure the package is enabled in `~/.pi/agent/settings.json` → `packages` and start a new session. **Settings → Extensions** shows what the current worker loaded; **Settings → Adapters** holds each adapter's desktop options.
+
+Questionnaire dialogs opened by a terminal session (for example `ask_user`) are also shown on Desktop, Web and Android paired to the same host, so you can answer the full form — including per-question and overall text notes — from whichever surface is at hand; the typed result returns to the waiting terminal call. To override or add an adapter, put a `.json` adapter file in `~/.pi/desktop/adapters/` (or `<project>/.pi/desktop/adapters/`, which takes precedence) — see the [authoring guide](./doc/adapter-authoring-guide.md).
 
 <details>
 <summary>Voice input</summary>
