@@ -155,6 +155,7 @@ describe('ExtensionDialogs (spec T4)', () => {
       sessionKey: SESSION_KEY,
       submissionId: response.submissionId,
       result: {
+        cancelled: false,
         answers: [
           { questionIndex: 0, kind: 'option', value: 'Postgres' },
           { questionIndex: 1, kind: 'multi', selectedLabels: ['Auth', 'Search'], customText: 'Deploy' },
@@ -164,6 +165,50 @@ describe('ExtensionDialogs (spec T4)', () => {
       },
     })
     expect(JSON.stringify(response)).not.toContain(':null')
+  })
+
+  it('submits the actual TUI v1 form through the host validator with an overall note', async () => {
+    const request = askRequest({ schemaVersion: 1, source: 'tui-owner', questions: [
+      { question: 'Pet?', options: [{ label: 'Cat' }, { label: 'Dog' }] },
+      { question: 'Brain?', options: [{ label: 'Dancer' }, { label: 'Doctor' }] },
+      { question: 'Midnight?', options: [{ label: 'Family' }, { label: 'Sleep' }] },
+    ] })
+    // Dynamic test-only imports avoid pulling Electron main modules into the web TS project.
+    const routerPath = '../../../../src/main/remote/ui-router'
+    const hostPath = '../../../../src/main/remote/testing/fake-host'
+    const { UiRouter, uiSubmissionFingerprint } = await import(/* @vite-ignore */ routerPath)
+    const { FakeHost } = await import(/* @vite-ignore */ hostPath)
+    const binding = { pathHash: 'test-path', sessionId: 'test-session', leaseId: 'test-lease', ownerEpoch: 1, generation: 1 }
+    let browserFingerprint: string | undefined
+    const forward = vi.fn(async (input: { result: unknown; submissionId: string; binding: typeof binding }) => {
+      browserFingerprint = useWorkbench.getState().questionnaireUi[questionnaireUiKey(HOST_ID, SESSION_KEY, request.id)]?.submission?.fingerprint
+      return { accepted: true, status: 'accepted', submissionId: input.submissionId,
+        fingerprint: uiSubmissionFingerprint(input.result), binding: input.binding }
+    })
+    const router = new UiRouter(new FakeHost(), () => {}, { respondUi: forward } as never)
+    expect(router.onTuiRequest(SESSION_KEY, binding, {
+      requestId: request.id, binding, kind: 'ask_user_question', schemaVersion: 1,
+      payload: { questions: request.questions },
+    })).toBe(true)
+    const onRespond = vi.fn((id: string, response: Omit<UiResponse, 'id'>) =>
+      router.respondFromRemote({ id, ...response }, SESSION_KEY, 'tui-owner'))
+    renderQuestionnaire(request, { onRespond })
+    const user = userEvent.setup()
+    await user.click(screen.getByLabelText('Cat'))
+    await user.click(screen.getByLabelText('Dancer'))
+    await user.click(screen.getByLabelText('Family'))
+    await user.type(screen.getByLabelText('Ghi chú chung'), 'Nói chung khá ổn')
+    await user.click(screen.getByRole('button', { name: 'Gửi câu trả lời' }))
+    await waitFor(() => expect(forward).toHaveBeenCalledOnce())
+    expect(forward.mock.calls[0]?.[0].result).toEqual({
+      answers: [
+        { questionIndex: 0, kind: 'option', value: 'Cat' },
+        { questionIndex: 1, kind: 'option', value: 'Dancer' },
+        { questionIndex: 2, kind: 'option', value: 'Family' },
+      ],
+      overallNote: 'Nói chung khá ổn',
+    })
+    expect(browserFingerprint).toBe(uiSubmissionFingerprint(forward.mock.calls[0]![0].result))
   })
 
   it('keeps keyboard focus in option → per-question note → overall note → submit order', async () => {

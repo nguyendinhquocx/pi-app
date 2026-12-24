@@ -8,6 +8,8 @@ import type { TimelineItem } from '@renderer/stores/ui-store-types'
 import { bindOptimisticSendToTui, clearOptimisticTuiSend } from '../tui-optimistic-send'
 import { lastAssistantId, type TuiDisposition } from '../tui-send-notice'
 import { scheduleExternalSlimReload, slimReloadExternalUpdate } from '../session-timeline-sync'
+import { focusSessionSync } from '../session-shell'
+import { applyLiveSnapshotToView, applyWorkerPollIfCurrent, type WorkerLiveSnapshot } from '../session-worker-sync'
 
 /**
  * Slim reload of an externally updated session: merge by entry anchor, keep loaded pages,
@@ -201,6 +203,115 @@ describe('slimReloadExternalUpdate', () => {
     const res = await slimReloadExternalUpdate(FILE)
     expect(res.applied).toBe(true)
     expect(invokeMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not treat an explicitly unbound running snapshot as a local worker', async () => {
+    useUIStore.setState({ workerLiveSnapshot: { sessionId: 's1', sessionFile: FILE, status: 'running', bound: false } })
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+  })
+
+  it('keeps following disk updates after focusing an externally running TUI without a desktop worker', async () => {
+    useUIStore.setState({ workerLiveSnapshot: { sessionId: 's1', sessionFile: FILE, status: 'idle', bound: false } })
+    useUIStore.getState().setSessionRuntimeRunning(FILE, true)
+    focusSessionSync('s1', FILE)
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result).toEqual({ applied: true, followed: true })
+    expect(useUIStore.getState().timelineItems.some((item) => item.sessionEntryId === 'e45')).toBe(true)
+  })
+
+  it('clears a stale local-worker guard when an authoritative unbound poll precedes focus', async () => {
+    useUIStore.setState({ workerLiveSnapshot: { sessionId: 's1', sessionFile: FILE, status: 'running' } })
+    useUIStore.getState().setSessionRuntimeRunning(FILE, true)
+    applyLiveSnapshotToView(FILE, { sessionId: null, sessionFile: FILE, status: 'idle', bound: false }, useUIStore.getState())
+    expect(useUIStore.getState().workerLiveSnapshot.bound).toBe(false)
+    expect(useUIStore.getState().sessionRuntimeRunning[FILE]).toBe(true)
+    focusSessionSync('s1', FILE)
+    const result = await slimReloadExternalUpdate(FILE)
+    expect(result.applied).toBe(true)
+    expect(useUIStore.getState().timelineItems.some((item) => item.sessionEntryId === 'e45')).toBe(true)
+  })
+
+  it('discards an old unbound poll that resolves after a local worker starts', async () => {
+    const poll = deferred<WorkerLiveSnapshot>()
+    const baseline = useUIStore.getState().workerLiveSnapshot
+    const pending = applyWorkerPollIfCurrent(FILE, baseline, poll.promise, useUIStore.getState)
+    useUIStore.getState().setWorkerLiveSnapshot({ sessionId: 's1', sessionFile: FILE, status: 'running', bound: true })
+    poll.resolve({ sessionId: null, sessionFile: FILE, status: 'idle', bound: false })
+    expect(await pending).toBe(false)
+    expect(useUIStore.getState().workerLiveSnapshot).toMatchObject({ status: 'running', bound: true })
+    expect(await slimReloadExternalUpdate(FILE)).toMatchObject({ applied: false, reason: 'local-turn-active' })
+  })
+
+  it('discards a startup poll when focus changes to a different running session', async () => {
+    const poll = deferred<WorkerLiveSnapshot>()
+    const baseline = useUIStore.getState().workerLiveSnapshot
+    const pending = applyWorkerPollIfCurrent(FILE, baseline, poll.promise, useUIStore.getState)
+    const other = 'C:/work/proj/.pi/sessions/other.jsonl'
+    focusSessionSync('s2', other)
+    useUIStore.getState().setWorkerLiveSnapshot({ sessionId: 's2', sessionFile: other, status: 'running', bound: true })
+    poll.resolve({ sessionId: 's1', sessionFile: FILE, status: 'idle', bound: false })
+    expect(await pending).toBe(false)
+    expect(useUIStore.getState().workerLiveSnapshot).toMatchObject({ sessionFile: other, status: 'running', bound: true })
+  })
+
+  it('discards a poll if watcher runtime changes before it resolves', async () => {
+    const poll = deferred<WorkerLiveSnapshot>()
+    const baseline = useUIStore.getState().workerLiveSnapshot
+    const pending = applyWorkerPollIfCurrent(FILE, baseline, poll.promise, useUIStore.getState)
+    useUIStore.getState().setSessionRuntimeRunning(FILE, true)
+    poll.resolve({ sessionId: 's1', sessionFile: FILE, status: 'idle', bound: true })
+    expect(await pending).toBe(false)
+    expect(useUIStore.getState().sessionRuntimeRunning[FILE]).toBe(true)
+  })
+
+  it('discards a cancelled poll and permits retry after a rejected poll', async () => {
+    const baseline = useUIStore.getState().workerLiveSnapshot
+    const idle: WorkerLiveSnapshot = { sessionId: null, sessionFile: FILE, status: 'idle', bound: false }
+    expect(await applyWorkerPollIfCurrent(FILE, baseline, Promise.resolve(idle), useUIStore.getState, () => true)).toBe(false)
+    await expect(applyWorkerPollIfCurrent(FILE, baseline, Promise.reject(new Error('offline')), useUIStore.getState)).rejects.toThrow('offline')
+    expect(await applyWorkerPollIfCurrent(FILE, baseline, Promise.resolve(idle), useUIStore.getState)).toBe(true)
+  })
+
+  it('discards an unbound poll started before local bootstrap', async () => {
+    const poll = deferred<WorkerLiveSnapshot>()
+    const baseline = useUIStore.getState().workerLiveSnapshot
+    const pending = applyWorkerPollIfCurrent(FILE, baseline, poll.promise, useUIStore.getState)
+    useUIStore.setState({ agentTurnBootstrapping: true, optimisticPendingUserText: 'new local send' })
+    poll.resolve({ sessionId: null, sessionFile: FILE, status: 'idle', bound: false })
+    expect(await pending).toBe(false)
+    expect(useUIStore.getState().workerLiveSnapshot).toBe(baseline)
+  })
+
+  it.each(['old-first', 'new-first'])('applies only the newest overlapping poll (%s)', async (order) => {
+    const oldPoll = deferred<WorkerLiveSnapshot>()
+    const newPoll = deferred<WorkerLiveSnapshot>()
+    const baseline = useUIStore.getState().workerLiveSnapshot
+    const oldResult = applyWorkerPollIfCurrent(FILE, baseline, oldPoll.promise, useUIStore.getState)
+    const newResult = applyWorkerPollIfCurrent(FILE, baseline, newPoll.promise, useUIStore.getState)
+    const idle: WorkerLiveSnapshot = { sessionId: null, sessionFile: FILE, status: 'idle', bound: false }
+    const running: WorkerLiveSnapshot = { sessionId: 's1', sessionFile: FILE, status: 'running', bound: true }
+    if (order === 'old-first') {
+      oldPoll.resolve(idle)
+      expect(await oldResult).toBe(false)
+      newPoll.resolve(running)
+      expect(await newResult).toBe(true)
+    } else {
+      newPoll.resolve(running)
+      expect(await newResult).toBe(true)
+      oldPoll.resolve(idle)
+      expect(await oldResult).toBe(false)
+    }
+    expect(useUIStore.getState().workerLiveSnapshot).toMatchObject({ status: 'running', bound: true })
+  })
+
+  it('preserves local worker evidence after switching A → B → A', async () => {
+    focusSessionSync('s1', FILE)
+    useUIStore.getState().setWorkerLiveSnapshot({ sessionId: 's1', sessionFile: FILE, status: 'running', bound: true })
+    focusSessionSync('s2', 'C:/work/proj/.pi/sessions/other.jsonl')
+    focusSessionSync('s1', FILE)
+    expect(useUIStore.getState().workerLiveSnapshot).toMatchObject({ sessionFile: FILE, status: 'running', bound: true })
+    expect(await slimReloadExternalUpdate(FILE)).toMatchObject({ applied: false, reason: 'local-turn-active' })
   })
 
   it('does not apply during a genuine local turn (optimistic send with no live TUI tracking)', async () => {

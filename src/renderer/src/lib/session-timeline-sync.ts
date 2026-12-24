@@ -164,11 +164,11 @@ export type ExternalSlimReloadResult = {
  * persisted rows by fetching them (owner UAT 2026-12-14 deadlock).
  */
 function localWorkerRunningFor(
-  store: { workerLiveSnapshot: { sessionFile: string | null; status: string } },
+  store: { workerLiveSnapshot: { sessionFile: string | null; status: string; bound?: boolean } },
   sessionFile: string,
 ): boolean {
   const snap = store.workerLiveSnapshot
-  return snap.sessionFile != null && snap.status === 'running' && sessionFilesEqual(snap.sessionFile, sessionFile)
+  return snap.bound !== false && snap.sessionFile != null && snap.status === 'running' && sessionFilesEqual(snap.sessionFile, sessionFile)
 }
 
 /**

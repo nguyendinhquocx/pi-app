@@ -284,10 +284,9 @@ describe('session-worker-sync', () => {
         reconcileSessionRuntimeIdle,
       } as Parameters<typeof applyLiveSnapshotToView>[2],
     )
-    // The vacuous sample is ignored completely: watcher running flag, run/tool state
-    // and the stored snapshot all survive (same principle as the bootstrapping guard).
+    // Record the no-slot evidence, but never clear watcher-owned running or tool state.
     expect(reconcileSessionRuntimeIdle).not.toHaveBeenCalled()
-    expect(setWorkerLiveSnapshot).not.toHaveBeenCalled()
+    expect(setWorkerLiveSnapshot).toHaveBeenCalledWith({ sessionId: null, sessionFile: '/tui.jsonl', status: 'idle', bound: false })
     expect(setRunState).not.toHaveBeenCalled()
   })
 

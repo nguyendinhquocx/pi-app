@@ -30,7 +30,7 @@ import { ipcClient } from '@renderer/lib/ipc-client'
 import { useVoiceInput } from './use-voice-input'
 import { ComposerVoiceMicButton, ComposerVoiceInputOverlay } from './composer-voice-ui'
 import {
-  applyLiveSnapshotToView,
+  applyWorkerPollIfCurrent,
   fetchWorkerLiveSnapshot,
   isSessionPreviewComposeLocked,
   isViewingWorkerBoundSession,
@@ -337,14 +337,13 @@ export function Composer() {
       const s = useUIStore.getState()
       // Drop stale polls after user switched sessions
       if (s.historySessionFile !== historySessionFile) return
-      void fetchWorkerLiveSnapshot(s.currentWorkspace, historySessionFile)
-        .then((snap) => {
-          if (cancelled) return
-          const now = useUIStore.getState()
-          if (now.historySessionFile !== historySessionFile) return
-          applyLiveSnapshotToView(historySessionFile, snap, now)
-        })
-        .catch(() => {})
+      void applyWorkerPollIfCurrent(
+        historySessionFile,
+        s.workerLiveSnapshot,
+        fetchWorkerLiveSnapshot(s.currentWorkspace, historySessionFile),
+        useUIStore.getState,
+        () => cancelled,
+      ).catch(() => {})
     }
     const shouldPoll = () => {
       if (typeof document !== 'undefined' && document.hidden) return false

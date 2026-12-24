@@ -63,6 +63,10 @@ class FakeBridge {
   neverAckPrompt = false
   abortDelayMs = 0
   abortError: string | null = null
+  ownerSubscribeCalls = 0
+  ownerSubscribeWrongLease = false
+  ownerSubscribeUnsupported = false
+  ownerSubscribeDelayMs = 0
   uiSubscribeUnsupported = false
   uiEventBeforeSubscribeAck: Record<string, unknown> | undefined
   uiRespondFingerprint = 'a'.repeat(64)
@@ -240,6 +244,12 @@ class FakeBridge {
                 this.write(socket, { type: 'response', id: parsed.id, method: 'owner.abort', success: true, data: { accepted: true } })
               }
             })
+          } else if (parsed.type === 'owner.subscribe') {
+            this.ownerSubscribeCalls++
+            this.later(this.ownerSubscribeDelayMs, () => this.write(socket, this.ownerSubscribeUnsupported
+              ? { type: 'response', id: parsed.id, method: parsed.type, success: false, error: { code: 'unknown_method', message: 'unsupported' } }
+              : { type: 'response', id: parsed.id, method: parsed.type, success: true,
+                data: { ...this.statusData(), ...(this.ownerSubscribeWrongLease ? { leaseId: 'wrong-lease' } : {}) } }))
           } else if (parsed.type === 'owner.ui.subscribe') {
             this.uiSubscribeCalls++
             if (this.uiSubscribeUnsupported) {
@@ -752,6 +762,7 @@ describe('typed owner UI bridge', () => {
     await expect(client.activityUi(sessionFile, 'ask-1', subscription.binding)).resolves.toBe(true)
     expect(bridge.uiActivityCalls[0]).toMatchObject({ type: 'owner.ui.activity', requestId: 'ask-1', binding: subscription.binding })
     expect(bridge.connections).toBe(1)
+    expect(bridge.ownerSubscribeCalls).toBe(1)
     expect(bridge.uiSubscribeCalls).toBe(1)
     expect(bridge.uiReceiptCalls).toBe(1)
     subscription.unsubscribe()
@@ -776,6 +787,90 @@ describe('typed owner UI bridge', () => {
     unsubscribe()
     if (first.supported) first.unsubscribe()
     second.unsubscribe()
+    client.close()
+  })
+
+  it('refuses an overlapping subscriber without resetting the first cursor', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    const seen: unknown[] = []
+    const first = await client.subscribeUi(sessionFile, (event) => seen.push(event))
+    expect(first.supported).toBe(true)
+    await expect(client.subscribeUi(sessionFile, () => {})).rejects.toMatchObject({ code: 'rate_limited' })
+    expect(bridge.ownerSubscribeCalls).toBe(1)
+    expect(bridge.uiSubscribeCalls).toBe(1)
+    bridge.emitOwnerEvent(6, { type: 'extension_ui_request', requestId: 'after-overlap' })
+    await waitFor(() => seen.length === 1)
+    expect(seen[0]).toMatchObject({ seq: 6, event: { requestId: 'after-overlap' } })
+    if (first.supported) first.unsubscribe()
+    client.close()
+  })
+
+  it('keeps the new reservation when an old unsubscribe is called twice with a reused callback', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    const seen: unknown[] = []
+    const callback = (event: unknown) => seen.push(event)
+    const first = await client.subscribeUi(sessionFile, callback)
+    if (!first.supported) throw new Error('expected first subscription')
+    first.unsubscribe()
+    const second = await client.subscribeUi(sessionFile, callback)
+    if (!second.supported) throw new Error('expected second subscription')
+    first.unsubscribe()
+    await expect(client.subscribeUi(sessionFile, () => {})).rejects.toMatchObject({ code: 'rate_limited' })
+    expect(bridge.ownerSubscribeCalls).toBe(2)
+    bridge.emitOwnerEvent(6, { type: 'extension_ui_request', requestId: 'still-subscribed' })
+    await waitFor(() => seen.length === 1)
+    expect(seen[0]).toMatchObject({ event: { requestId: 'still-subscribed' } })
+    second.unsubscribe()
+    client.close()
+  })
+
+  it('blocks a second consumer while the first handshake is in flight', async () => {
+    await writeDiscovery()
+    bridge.ownerSubscribeDelayMs = 100
+    const client = makeClient({ ackDeadlineMs: 1000 })
+    const firstPromise = client.subscribeUi(sessionFile, () => {})
+    await waitFor(() => bridge.ownerSubscribeCalls === 1)
+    await expect(client.subscribeUi(sessionFile, () => {})).rejects.toMatchObject({ code: 'rate_limited' })
+    const first = await firstPromise
+    expect(first.supported).toBe(true)
+    expect(bridge.ownerSubscribeCalls).toBe(1)
+    expect(bridge.uiSubscribeCalls).toBe(1)
+    if (first.supported) first.unsubscribe()
+    client.close()
+  })
+
+  it('releases the reservation after an owner handshake timeout and permits a fresh retry', async () => {
+    await writeDiscovery()
+    bridge.ownerSubscribeDelayMs = 180
+    const client = makeClient({ ackDeadlineMs: 80 })
+    await expect(client.subscribeUi(sessionFile, () => {})).rejects.toMatchObject({ code: 'unknown_state' })
+    bridge.ownerSubscribeDelayMs = 0
+    const retry = await client.subscribeUi(sessionFile, () => {})
+    expect(retry.supported).toBe(true)
+    expect(bridge.ownerSubscribeCalls).toBe(2)
+    if (retry.supported) retry.unsubscribe()
+    client.close()
+  })
+
+  it('treats an old bridge without owner.subscribe as local-only', async () => {
+    await writeDiscovery()
+    bridge.ownerSubscribeUnsupported = true
+    const client = makeClient()
+    await expect(client.subscribeUi(sessionFile, () => {})).resolves.toEqual({ supported: false })
+    expect(bridge.ownerSubscribeCalls).toBe(1)
+    expect(bridge.uiSubscribeCalls).toBe(0)
+    client.close()
+  })
+
+  it('rejects a changed owner binding before attempting UI subscription', async () => {
+    await writeDiscovery()
+    bridge.ownerSubscribeWrongLease = true
+    const client = makeClient()
+    await expect(client.subscribeUi(sessionFile, () => {})).rejects.toMatchObject({ code: 'generation_stale' })
+    expect(bridge.ownerSubscribeCalls).toBe(1)
+    expect(bridge.uiSubscribeCalls).toBe(0)
     client.close()
   })
 

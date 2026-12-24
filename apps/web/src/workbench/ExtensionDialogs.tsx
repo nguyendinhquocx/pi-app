@@ -137,7 +137,9 @@ function buildQuestionnaireResult(request: AskQuestionRequest, draft: Questionna
     ...(Object.keys(notes).length ? { notes } : {}),
     ...(draft.overallNote.trim() ? { overallNote: draft.overallNote } : {}),
   }
-  return { result: tuiV1 ? fingerprintValue : { cancelled: false, ...fingerprintValue }, fingerprintValue }
+  // The client→host contract requires an explicit cancellation flag. The host
+  // strips `cancelled: false` before forwarding/fingerprinting the owner result.
+  return { result: { cancelled: false, ...fingerprintValue }, fingerprintValue }
 }
 
 function questionnairePayloadError(built: BuiltQuestionnaire, draft: QuestionnaireUiState): string | null {

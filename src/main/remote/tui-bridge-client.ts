@@ -885,10 +885,45 @@ export class BridgeClient {
     const probe = await this.ensureVerified(sessionFile, { mutation: true })
     const conn = probe.state === 'verified-owner' ? this.connections.get(probe.pathHash) : undefined
     if (!conn || conn.dead) throw new BridgeClientError('owner_unavailable', 'owner bridge is not connected', probe.state)
-    conn.uiListeners.add(onEvent)
-    const unsubscribe = () => conn.uiListeners.delete(onEvent)
+    // owner.subscribe resets the server's event cursor and disables UI delivery.
+    // Never renegotiate while another consumer (including an in-flight attempt)
+    // owns this connection; that consumer must unsubscribe first.
+    if (conn.uiListeners.size > 0) throw new BridgeClientError('rate_limited', 'owner UI subscription already active')
+    // Each subscription owns a distinct listener identity, even when callers reuse
+    // the same callback. A stale unsubscribe must never remove a newer reservation.
+    const listener = (event: OwnerUiEvent) => onEvent(event)
+    conn.uiListeners.add(listener)
+    let active = true
+    const unsubscribe = () => {
+      if (!active) return
+      active = false
+      conn.uiListeners.delete(listener)
+    }
     let frame: BridgeResponseFrame
     try {
+      // UI subscription is layered on the versioned owner event stream. A status
+      // probe authenticates the socket but does not subscribe it to that stream.
+      const owner = await this.sendRequest(conn, {
+        type: 'owner.subscribe',
+        id: `owner-subscribe-${randomUUID()}`,
+        protocolVersion: OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION,
+      }, this.ackDeadlineMs, () => {})
+      if (owner.success !== true) {
+        const error = parseBridgeError(owner)
+        if (error && ['unknown_method', 'not_supported', 'unsupported'].includes(error.code)) {
+          unsubscribe()
+          return { supported: false }
+        }
+      }
+      const status = isRecord(owner.data) ? owner.data : undefined
+      if (owner.success !== true || !status || status.protocolVersion !== OWNER_BRIDGE_CLIENT_PROTOCOL_VERSION ||
+        status.isOwner !== true || status.ownerKind !== 'tui' || status.sessionId !== conn.binding.sessionId ||
+        status.pathHash !== conn.binding.pathHash || status.leaseId !== conn.binding.leaseId ||
+        status.ownerEpoch !== conn.binding.ownerEpoch ||
+        (status.generation !== undefined && status.generation !== conn.binding.generation)) {
+        this.invalidateConnection(probe.pathHash)
+        throw new BridgeClientError('generation_stale', 'owner.subscribe failed or owner binding changed')
+      }
       frame = await this.sendRequest(conn, {
         type: 'owner.ui.subscribe',
         id: `ui-subscribe-${randomUUID()}`,

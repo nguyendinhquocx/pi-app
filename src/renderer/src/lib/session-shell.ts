@@ -242,11 +242,10 @@ export function bindViewToUiStore(view: SessionView): void {
         : { status, activeTool: undefined, activeToolStatus: undefined, activeRunId: undefined },
     )
   }
-  useUIStore.getState().setWorkerLiveSnapshot({
-    sessionId: view.sessionId ?? target.workerLiveSnapshot.sessionId,
-    sessionFile: view.sessionKey,
-    status: runUI,
-  })
+  // `runUI` includes external TUI activity. It must not be written into the
+  // desktop worker snapshot: doing so fabricates a running local worker and
+  // causes the external timeline reload to discard the actual disk tail.
+  // The session-scoped worker snapshot is maintained by worker events/polls.
 }
 
 /**

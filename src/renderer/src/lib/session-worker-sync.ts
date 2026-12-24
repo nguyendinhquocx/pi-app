@@ -195,9 +195,48 @@ type ViewStore = {
   historySessionFile: string | null
   runState: RunState
   agentTurnBootstrapping?: boolean
+  optimisticPendingUserText?: string | null
+  streamingAssistantId?: string | null
+  sessionRuntimeRunning?: Record<string, boolean>
+  workerLiveSnapshot?: WorkerLiveSnapshot
   setWorkerLiveSnapshot: (snap: WorkerLiveSnapshot) => void
   setRunState: (patch: Partial<RunState>) => void
   reconcileSessionRuntimeIdle?: (sessionFile: string) => void
+}
+
+let workerPollSequence = 0
+const latestWorkerPoll = new Map<string, number>()
+
+/** Apply only the newest poll if session, worker and local-send state did not change in flight. */
+export async function applyWorkerPollIfCurrent(
+  sessionFile: string,
+  baseline: WorkerLiveSnapshot,
+  poll: Promise<WorkerLiveSnapshot>,
+  getStore: () => ViewStore,
+  cancelled: () => boolean = () => false,
+): Promise<boolean> {
+  const key = normalizeSessionFileKey(sessionFile)
+  const sequence = ++workerPollSequence
+  latestWorkerPoll.set(key, sequence)
+  const started = getStore()
+  const startRunState = started.runState
+  const startBootstrap = started.agentTurnBootstrapping
+  const startPending = started.optimisticPendingUserText
+  const startStreaming = started.streamingAssistantId
+  const startRuntime = runtimeRunningForSession(sessionFile, started.sessionRuntimeRunning)
+  try {
+    const snap = await poll
+    const now = getStore()
+    if (cancelled() || latestWorkerPoll.get(key) !== sequence ||
+      !sessionFilesEqual(now.historySessionFile, sessionFile) || now.workerLiveSnapshot !== baseline ||
+      now.runState !== startRunState || now.agentTurnBootstrapping !== startBootstrap ||
+      now.optimisticPendingUserText !== startPending || now.streamingAssistantId !== startStreaming ||
+      runtimeRunningForSession(sessionFile, now.sessionRuntimeRunning) !== startRuntime) return false
+    applyLiveSnapshotToView(sessionFile, snap, now)
+    return true
+  } finally {
+    if (latestWorkerPoll.get(key) === sequence) latestWorkerPoll.delete(key)
+  }
 }
 
 /**
@@ -236,6 +275,15 @@ export function applyLiveSnapshotToView(
     sessionFile: normalized.sessionFile ?? viewSessionFile ?? null,
   }
 
+  // An unbound idle says nothing about the external session's run state, but it
+  // DOES prove there is no desktop slot. Record that fact so a stale local-worker
+  // snapshot cannot suppress external disk reload forever; leave watcher-owned
+  // running state and local optimistic markers untouched.
+  if (boundSnap.status !== 'running' && boundSnap.bound === false) {
+    store.setWorkerLiveSnapshot(boundSnap)
+    return
+  }
+
   // A first-send poll can race ahead of the worker's run.started event. Ignore
   // that idle sample completely; once a run id exists, a later idle is terminal.
   if (
@@ -243,14 +291,6 @@ export function applyLiveSnapshotToView(
     store.agentTurnBootstrapping === true &&
     !store.runState.activeRunId
   ) {
-    return
-  }
-
-  // A vacuous idle (bound:false — no desktop pool slot for this session) carries no
-  // evidence about the viewed session: ignore the sample completely, like the
-  // bootstrapping guard above. Otherwise the 2s composer poll would clear both the
-  // watcher-owned running flag and the live run/tool state for TUI-owned sessions.
-  if (boundSnap.status !== 'running' && boundSnap.bound === false) {
     return
   }
 

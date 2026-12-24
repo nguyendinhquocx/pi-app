@@ -242,6 +242,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    let disposed = false
     const unsubEvents = onAppEvent((event) => {
       if (event.type === 'sdk-runtime-changed' || event.type === 'adapter-catalog-changed') {
         invalidateAdapterSnapshots()
@@ -282,10 +283,13 @@ export default function App() {
       }
       useUIStore.getState().processEvent(event)
     })
-    void import('@renderer/lib/session-worker-sync').then(({ fetchWorkerLiveSnapshot }) => {
-      fetchWorkerLiveSnapshot()
-        .then((snap) => useUIStore.getState().setWorkerLiveSnapshot(snap))
-        .catch(() => {})
+    void import('@renderer/lib/session-worker-sync').then(({ fetchWorkerLiveSnapshot, applyWorkerPollIfCurrent }) => {
+      if (disposed) return
+      const store = useUIStore.getState()
+      const sessionFile = store.historySessionFile
+      if (!sessionFile) return
+      void applyWorkerPollIfCurrent(sessionFile, store.workerLiveSnapshot,
+        fetchWorkerLiveSnapshot(store.currentWorkspace, sessionFile), useUIStore.getState, () => disposed).catch(() => {})
     })
     const unsubExit = onWorkerExit((info) => {
       console.warn('Worker exited:', info)
@@ -308,6 +312,7 @@ export default function App() {
     }
     window.addEventListener('pi-desktop:open-session', onOpenSession)
     return () => {
+      disposed = true
       window.removeEventListener('pi-desktop:open-session', onOpenSession)
       unsubEvents()
       unsubExit()
