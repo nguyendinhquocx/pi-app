@@ -83,6 +83,23 @@ function safeStorageAvailable(): boolean {
     return false
   }
 }
+
+/** Admin control-plane token shared by the loopback gateway and trusted main-process callers. */
+export function remoteAdminToken(): string {
+  const file = join(app.getPath('userData'), ADMIN_TOKEN_FILE)
+  try {
+    // Harden an existing/legacy token file before reading its secret bytes.
+    chmodSync(file, 0o600)
+    const stored = readFileSync(file, 'utf8').trim()
+    if (stored) return stored
+  } catch {
+    /* missing or unreadable → re-create below */
+  }
+  const token = base64UrlEncode(randomBytes(32))
+  writeFileSync(file, token, { mode: 0o600 })
+  chmodSync(file, 0o600)
+  return token
+}
 /** Same scale as the desktop thinking picker (renderer `THINKING_LEVELS`). */
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 const comparable = (p: string) => normalizeSessionFileKey(p).replace(/\/+$/, '').toLowerCase()
@@ -596,24 +613,8 @@ export function createElectronRemoteHost(
       }
     },
 
-    // Admin control-plane token (spec Li TUI pair panel T1): 32 random bytes base64url in a 0600
-    // file next to the host key, created on first use and re-created if the file was deleted —
-    // the local pair panel (Li TUI) reads this file directly; requests carry it as Bearer.
-    adminToken: () => {
-      const file = join(app.getPath('userData'), ADMIN_TOKEN_FILE)
-      try {
-        // Harden an existing/legacy token file before reading its secret bytes.
-        chmodSync(file, 0o600)
-        const stored = readFileSync(file, 'utf8').trim()
-        if (stored) return stored
-      } catch {
-        /* missing or unreadable → re-create below */
-      }
-      const token = base64UrlEncode(randomBytes(32))
-      writeFileSync(file, token, { mode: 0o600 })
-      chmodSync(file, 0o600)
-      return token
-    },
+    // Same 0600 userData token used by local admin-control-plane callers; never sent to renderer.
+    adminToken: remoteAdminToken,
 
     log(level, message) {
       if (level === 'error') console.error(message)

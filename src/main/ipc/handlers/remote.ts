@@ -9,6 +9,9 @@ import {
   setRemoteEnabled,
   setRemotePort,
   setRemoteProjects,
+  createRemoteShare,
+  listRemoteShares,
+  revokeRemoteShare,
 } from '../../remote-gateway-service'
 
 /** Settings → 手机连接. */
@@ -25,4 +28,23 @@ export function registerRemoteHandlers(): void {
     z.object({ id: z.string(), role: z.enum(['viewer', 'operator']) }),
     async (req) => setRemoteDeviceRole(req.id, req.role),
   )
+  registerHandler('ipc:remote.shares.list', async () => listRemoteShares())
+  registerHandlerWithSchema(
+    'ipc:remote.shares.create',
+    z.object({
+      sessionKey: z.string().min(1).max(4096),
+      mode: z.enum(['viewer', 'operator']),
+      pass: z.string().min(1).max(1024).optional(),
+      expMinutes: z.number().int().min(5).max(7 * 24 * 60),
+    }).superRefine((req, ctx) => {
+      if (req.mode === 'operator' && !req.pass) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pass'], message: 'pass_required' })
+      }
+      if (req.mode === 'viewer' && req.pass !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pass'], message: 'pass_not_allowed_for_viewer' })
+      }
+    }),
+    async (req) => createRemoteShare(req),
+  )
+  registerHandlerWithSchema('ipc:remote.shares.revoke', z.object({ id: z.string().min(1).max(64) }), async (req) => revokeRemoteShare(req.id))
 }

@@ -213,6 +213,9 @@ export const IPC_INVOKE_CHANNELS = [
   'ipc:remote.revokeDevice',
   'ipc:remote.removeDevice',
   'ipc:remote.setDeviceRole',
+  'ipc:remote.shares.list',
+  'ipc:remote.shares.create',
+  'ipc:remote.shares.revoke',
 ] as const
 
 export type IpcInvokeChannel = (typeof IPC_INVOKE_CHANNELS)[number]

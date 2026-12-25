@@ -1,8 +1,11 @@
 import QRCode from 'qrcode'
 import type { Role, UiResponse } from '@shared/remote'
+import { normalizeSessionFileKey } from '@shared/session-file-key'
 import { resolveActiveAgentDir } from './agent-dir'
+import { invokeHandler } from './ipc/registry'
 import { RemoteGateway, type GatewayStatus } from './remote/gateway'
-import { createElectronRemoteHost } from './remote-host-electron'
+import { createElectronRemoteHost, remoteAdminToken } from './remote-host-electron'
+import type { ShareSummary } from './remote/share-store'
 import { createServeRouteRefresher } from './remote/serve-route-refresher'
 import { agentDirSessionFenceResolver } from './remote/turn-router'
 import { detectTailnetName, detectTailnetServeHostname } from './remote/tailnet'
@@ -46,6 +49,97 @@ function refreshTailnet(): Promise<string | null> {
 }
 
 export type RemoteStatus = GatewayStatus & { qrSvg?: string }
+
+export type RemoteShareSummary = Omit<ShareSummary, 'sessionKey'> & { sessionLabel: string }
+export type CreateRemoteShareInput = { sessionKey: string; mode: Role; pass?: string; expMinutes: number }
+
+type ShareAdminListResponse = { shares: ShareSummary[] }
+type ShareAdminCreateResponse = { link: string; share: ShareSummary & { sessionLabel: string } }
+type ListedSession = { sessionFile: string; title: string; firstMessage?: string }
+
+async function requestShareAdmin<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const gw = instance()
+  if (!gw.listening) throw new Error('remote_gateway_offline')
+  const response = await fetch(`http://127.0.0.1:${gw.boundPort}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${remoteAdminToken()}`,
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+  const text = await response.text()
+  let payload: unknown
+  try {
+    payload = text ? JSON.parse(text) : {}
+  } catch {
+    payload = {}
+  }
+  if (!response.ok) {
+    const code = payload && typeof payload === 'object' && typeof (payload as { error?: unknown }).error === 'string'
+      ? (payload as { error: string }).error
+      : `remote_admin_http_${response.status}`
+    throw new Error(code)
+  }
+  return payload as T
+}
+
+let sessionLabelCache: { expiresAt: number; labels: Map<string, string> } | null = null
+async function resolveShareSessionLabels(shares: ShareSummary[]): Promise<Map<string, string>> {
+  const now = Date.now()
+  if (sessionLabelCache && sessionLabelCache.expiresAt > now) return sessionLabelCache.labels
+  const gw = instance()
+  const projectRows = await Promise.all(gw.allowedProjects().map(async (workspaceId) => {
+    try {
+      const result = await invokeHandler<{ sessions?: ListedSession[] }>('ipc:session.list', { workspaceId })
+      return result.sessions ?? []
+    } catch {
+      return []
+    }
+  }))
+  const labels = new Map<string, string>()
+  for (const row of projectRows.flat()) {
+    const key = normalizeSessionFileKey(row.sessionFile).toLowerCase()
+    const label = row.title?.trim() || row.firstMessage?.trim()
+    if (key && label) labels.set(key, label)
+  }
+  for (const share of shares) {
+    const key = normalizeSessionFileKey(share.sessionKey).toLowerCase()
+    if (!labels.has(key)) labels.set(key, 'Session không còn trong danh sách')
+  }
+  sessionLabelCache = { expiresAt: now + 5_000, labels }
+  return labels
+}
+
+function shareForRenderer(share: ShareSummary, sessionLabel: string): RemoteShareSummary {
+  const { sessionKey: _sessionKey, ...safe } = share
+  return { ...safe, sessionLabel }
+}
+
+/** Share API calls stay in Main and use the same loopback + 0600 Bearer admin token as Li TUI. */
+export async function listRemoteShares(): Promise<{ shares: RemoteShareSummary[] }> {
+  const gw = instance()
+  const response = gw.listening
+    ? await requestShareAdmin<ShareAdminListResponse>('/admin/v1/shares')
+    : { shares: gw.shares.list() }
+  const labels = await resolveShareSessionLabels(response.shares)
+  return { shares: response.shares.map((share) => shareForRenderer(share, labels.get(normalizeSessionFileKey(share.sessionKey).toLowerCase()) ?? 'Session không còn trong danh sách')) }
+}
+
+export async function createRemoteShare(input: CreateRemoteShareInput): Promise<{ link: string; share: RemoteShareSummary }> {
+  const response = await requestShareAdmin<ShareAdminCreateResponse>('/admin/v1/shares', 'POST', input)
+  sessionLabelCache = null
+  return { link: response.link, share: shareForRenderer(response.share, response.share.sessionLabel) }
+}
+
+export async function revokeRemoteShare(id: string): Promise<{ ok: true }> {
+  const gw = instance()
+  const ok = gw.listening
+    ? (await requestShareAdmin<{ ok: boolean }>(`/admin/v1/shares/${encodeURIComponent(id)}`, 'DELETE')).ok
+    : gw.revokeShare(id)
+  if (!ok) throw new Error('share_not_found')
+  return { ok: true }
+}
 
 async function withQr(status: GatewayStatus): Promise<RemoteStatus> {
   if (!status.pairing) return status
