@@ -345,8 +345,9 @@ describe('guest RPC scope', () => {
   it('serves only attachment paths referenced by the shared session timeline', async () => {
     const sharedPath = await host.saveAttachment(Buffer.from('shared-image'), 'shared.png')
     const sharedTextPath = await host.saveAttachment(Buffer.from('shared-note'), 'notes.txt')
+    const punctuatedTextPath = await host.saveAttachment(Buffer.from('punctuated-note'), 'notes-punct.txt')
     const privatePath = await host.saveAttachment(Buffer.from('private-image'), 'private.png')
-    host.sessions.get(session)!.items[0].text = `Please inspect ${sharedPath}\n\"${sharedTextPath}\"`
+    host.sessions.get(session)!.items[0].text = `Please inspect ${sharedPath}\n\"${sharedTextPath}\"\nSee ${punctuatedTextPath}).`
     host.sessions.get(otherSession)!.items[0].text = `Do not expose ${privatePath}`
     const { offer } = await createShare('viewer')
     const dispatch = rpcDispatch()
@@ -357,6 +358,9 @@ describe('guest RPC scope', () => {
     })
     await expect(dispatch(caller, 'attachment.get', { path: sharedTextPath })).resolves.toMatchObject({
       data: Buffer.from('shared-note').toString('base64'),
+    })
+    await expect(dispatch(caller, 'attachment.get', { path: punctuatedTextPath })).resolves.toMatchObject({
+      data: Buffer.from('punctuated-note').toString('base64'),
     })
     await expect(dispatch(caller, 'attachment.get', { path: privatePath })).rejects.toMatchObject({ code: 'forbidden' })
   })
@@ -370,6 +374,24 @@ describe('guest RPC scope', () => {
     await client.waitForClose()
     await third
     expect(client.closeCode).toBe(4008)
+  })
+
+  it('forgets scope violations after the minute window using the gateway clock', async () => {
+    const { offer } = await createShare('viewer')
+    const caller = fakeCaller(offer.shareId, 'viewer', 'scope-violation-window')
+    const close = vi.fn()
+    caller.close = close
+    const dispatch = rpcDispatch()
+    const violate = () => dispatch(caller, 'project.list', {}).catch((error: unknown) => error)
+
+    expect(errorCode(await violate())).toBe('forbidden')
+    expect(errorCode(await violate())).toBe('forbidden')
+    now += 60_001
+    expect(errorCode(await violate())).toBe('forbidden')
+    expect(close).not.toHaveBeenCalled()
+    expect(errorCode(await violate())).toBe('forbidden')
+    expect(errorCode(await violate())).toBe('forbidden')
+    expect(close).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -424,8 +446,17 @@ describe('guest hello and event isolation', () => {
 
     const conn = liveGuestConnection(offer.shareId)
     await gw.hub.authorize(otherSession)
-    const entries = (gw.hub as unknown as { entries: Map<string, { subscribers: Set<unknown> }> }).entries
-    entries.get(normalizeSessionFileKey(otherSession))!.subscribers.add(conn)
+    const hubInternals = gw.hub as unknown as {
+      entries: Map<string, { subscribers: Set<unknown> }>
+      listWatchers: Map<unknown, { projectId?: string }>
+      dirty: Set<string>
+      flushList: () => void
+    }
+    hubInternals.entries.get(normalizeSessionFileKey(otherSession))!.subscribers.add(conn)
+    hubInternals.listWatchers.set(conn, { projectId: '/work/pi-app' })
+    hubInternals.dirty.add(normalizeSessionFileKey(session))
+    hubInternals.flushList()
+    expect(guest.events.some((event) => event.m === 'sessions.update')).toBe(false)
 
     await host.playRun(otherSession, 'private session activity', { ask: true })
     gw.sink.settingsChanged('capabilities', session)

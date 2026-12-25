@@ -39,6 +39,8 @@ export type RpcContext = {
   /** Optional guest-share checks; ordinary RemoteRpc embedders remain unchanged. */
   getShare?: (shareId: string) => Pick<ShareRecord, 'sessionKey' | 'mode' | 'exp' | 'revokedAt'> | undefined
   isShareActive?: (shareId: string) => boolean
+  /** Optional clock seam for bounded per-connection violation windows. */
+  now?: () => number
 }
 
 /** Per-connection remote terminals: only the opener drives them; closed on disconnect. */
@@ -489,7 +491,7 @@ export class RemoteRpc {
   }
 
   private guestScopeViolation(caller: RpcCaller, message: string): never {
-    const now = Date.now()
+    const now = this.ctx.now?.() ?? Date.now()
     const recent = (this.guestScopeViolations.get(caller.id) ?? []).filter((at) => now - at < GUEST_SCOPE_VIOLATION_WINDOW_MS)
     const shouldDisconnect = recent.length === GUEST_SCOPE_VIOLATION_LIMIT - 1
     recent.push(now)

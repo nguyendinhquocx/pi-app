@@ -274,6 +274,7 @@ export class RemoteGateway {
       webPairLink: () => this.webPairLink(),
       getShare: (shareId) => this.shares.get(shareId),
       isShareActive: (shareId) => this.isShareActive(shareId),
+      now,
       turnRouter: opts.turnRouter ?? createPortTurnRouter(port, bridge, { resolveSessionFence: opts.resolveSessionFence }),
     })
   }
@@ -282,7 +283,7 @@ export class RemoteGateway {
   private guestSessionEventAllowed(client: HubClient, sessionKey: string): boolean {
     if (!client.shareId) return true
     const share = this.shares.get(client.shareId)
-    return !!share && this.shares.isActive(client.shareId) &&
+    return !!share && share.revokedAt === undefined && share.exp > this.now() &&
       normalizeSessionFileKey(share.sessionKey) === normalizeSessionFileKey(sessionKey)
   }
 

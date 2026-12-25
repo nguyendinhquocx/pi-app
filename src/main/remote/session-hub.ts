@@ -147,7 +147,7 @@ function attachmentRefsFromText(text: string): Set<string> {
     if (path) refs.add(path)
   }
   for (const match of text.matchAll(/\S*pi-clipboard-\S*/g)) {
-    const path = match[0].replace(/^@/, '').replace(/[),;!?]+$/, '')
+    const path = match[0].replace(/^@/, '').replace(/[),.;!?]+$/, '')
     if (path) refs.add(path)
   }
   return refs
