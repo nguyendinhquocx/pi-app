@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { canonicalUiResultJson, type UiRequest, type UiResponse } from '@shared/remote'
 import { resolveAdapter, fallbackRawPayload, FALLBACK_NOTICE } from '../extensions/adapter-registry'
@@ -14,17 +14,18 @@ export type DialogActions = {
   onResolved(id: string, sessionKey: string): void
 }
 
-export function ExtensionDialogs({ requests, sessionKey, hostId = '', actions }: { requests: WebUiRequest[]; sessionKey: string; hostId?: string; actions: DialogActions }) {
+export function ExtensionDialogs({ requests, sessionKey, hostId = '', actions, readOnly = false }: { requests: WebUiRequest[]; sessionKey: string; hostId?: string; actions: DialogActions; readOnly?: boolean }) {
   const visible = requests.filter((request) => request.sessionKey === sessionKey && request.method !== 'notify')
   if (visible.length === 0) return null
   return (
     <div className="extension-dialogs" role="region" aria-label="Extension dialogs">
-      {visible.map((request) => <DialogCard key={request.id} request={request} hostId={hostId} actions={actions} />)}
+      {visible.map((request) => <DialogCard key={request.id} request={request} hostId={hostId} actions={actions} readOnly={readOnly} />)}
     </div>
   )
 }
 
-function DialogCard({ request, hostId, actions }: { request: WebUiRequest; hostId: string; actions: DialogActions }) {
+function DialogCard({ request, hostId, actions, readOnly }: { request: WebUiRequest; hostId: string; actions: DialogActions; readOnly: boolean }) {
+  if (readOnly) return <ReadOnlyDialog request={request} />
   const adapter = resolveAdapter(request)
   const respond = (response: Omit<UiResponse, 'id'>) => void actions.onRespond(request.id, response).then((ack) => {
     if (ack?.accepted) actions.onResolved(request.id, request.sessionKey)
@@ -65,6 +66,46 @@ function DialogCard({ request, hostId, actions }: { request: WebUiRequest; hostI
   }
   if (request.method === 'custom' && request.kind === 'image_review') return <ImageReview request={request} onRespond={respond} onCancel={cancel} />
   return null
+}
+
+function ReadOnlyDialog({ request }: { request: WebUiRequest }) {
+  let title = 'Yêu cầu của host'
+  let body: ReactNode = null
+  if (request.method === 'select') {
+    title = request.title
+    body = <ul>{request.options.map((option) => <li key={option}>{option}</li>)}</ul>
+  } else if (request.method === 'confirm') {
+    title = request.title
+    body = <p>{request.message}</p>
+  } else if (request.method === 'input' || request.method === 'editor') {
+    title = request.title
+  } else if (request.method === 'custom' && request.kind === 'ask_user_question') {
+    title = 'Câu hỏi cần trả lời'
+    body = <ol>{request.questions.map((question, index) => (
+      <li key={index}>
+        <strong>{question.question}</strong>
+        {question.header && <p>{question.header}</p>}
+        <ul>{question.options.map((option) => (
+          <li key={option.label}>{option.label}{option.description ? ` — ${option.description}` : ''}</li>
+        ))}</ul>
+      </li>
+    ))}</ol>
+  } else if (request.method === 'custom' && request.kind === 'image_review') {
+    title = request.title
+    body = <><p>{request.question}</p>{request.context && <p>{request.context}</p>}<ul>{request.options.map((option) => <li key={option}>{option}</li>)}</ul></>
+  } else if (request.method === 'custom' && request.kind === 'unknown_custom') {
+    title = request.extensionName
+    body = <p>{request.toolName} · {request.rawKind}</p>
+  } else {
+    return null
+  }
+  return (
+    <section className="ext-dialog guest-readonly" aria-label="Yêu cầu chỉ xem">
+      <strong>{title}</strong>
+      <p>Chủ phiên cần phản hồi. Guest đang ở chế độ chỉ xem nên không thể trả lời hoặc huỷ yêu cầu.</p>
+      {body}
+    </section>
+  )
 }
 
 type InputRequest = Extract<UiRequest, { method: 'input' | 'editor' }>

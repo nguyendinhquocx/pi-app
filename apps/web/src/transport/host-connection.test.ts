@@ -145,6 +145,49 @@ describe('HostConnection (spec T3)', () => {
     conn.stop()
   })
 
+  it('share handshake errors are terminal and do not retry an expired offer', async () => {
+    const sockets: Array<{
+      readyState: number
+      onopen: (() => void) | null
+      onmessage: ((event: MessageEvent) => void) | null
+      onclose: ((event: CloseEvent) => void) | null
+      onerror: (() => void) | null
+      send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void
+      close(): void
+    }> = []
+    const socketFactory = vi.fn(() => {
+      const socket = {
+        readyState: 1,
+        onopen: null as (() => void) | null,
+        onmessage: null as ((event: MessageEvent) => void) | null,
+        onclose: null as ((event: CloseEvent) => void) | null,
+        onerror: null as (() => void) | null,
+        send(data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+          if (typeof data === 'string' && JSON.parse(data).t === 'hs1') {
+            socket.onmessage?.({ data: JSON.stringify({ t: 'hs_err', code: 'share_expired' }) } as MessageEvent)
+          }
+        },
+        close() {},
+      }
+      sockets.push(socket)
+      return socket as unknown as import('./host-connection').SocketLike
+    })
+    const conn = new HostConnection({
+      endpoint: 'wss://lii.quoc.app/ws',
+      device,
+      share: { id: 'share_1', token: 'share-token-abcdefghijklmnop' },
+      socketFactory,
+      backoff: { baseMs: 1, jitter: 0, maxAttempts: 5 },
+    })
+    conn.start()
+    sockets[0].onopen?.()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(conn.state).toBe('error')
+    expect(conn.errorDetail).toContain('share_expired')
+    expect(socketFactory).toHaveBeenCalledTimes(1)
+    conn.dispose()
+  })
+
   it('typed RPC resolves with the schema-parsed result', async () => {
     const { conn } = await onlineConn({
       'session.stats': () => ({ context: { tokens: 10, messages: 2, breakdown: [] }, usage: null }),

@@ -3,7 +3,7 @@ import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { base64UrlDecode, base64UrlEncode, Hs2Schema } from '@shared/remote'
-import { clientFinishHs2, clientHs1, keyPairFromPrivate, SecureChannel } from '@shared/remote/crypto'
+import { clientFinishHs2, clientHs1, hostOpenHs1, keyPairFromPrivate, SecureChannel } from '@shared/remote/crypto'
 import { sendHs1, webDeviceIdentity } from './handshake'
 
 /**
@@ -90,6 +90,22 @@ describe('browser crypto conformance vs Android golden vectors', () => {
     const viaSend = outcome.finish(vectors.hs2)
     expect(viaSend.ok).toBe(true)
     if (viaSend.ok) expect(viaSend.payload).toEqual(vectors.hs2Payload)
+  })
+
+  it('sends the share id, token, and pass inside the encrypted hs1 payload', () => {
+    const sent: string[] = []
+    const hostStatic = keyPairFromPrivate(base64UrlDecode(vectors.hostStaticPriv))
+    const share = { id: 'share_guest', token: 'share-token-abcdefghijklmnop', pass: 'correct horse battery' }
+    const outgoing = sendHs1({
+      ws: { send: (data: string) => sent.push(data) } as unknown as WebSocket,
+      device: { priv: vectors.clientStaticPriv, pub: vectors.clientStaticPub },
+      hostPub: vectors.hostStaticPub,
+      share,
+      ephemeral: keyPairFromPrivate(base64UrlDecode(vectors.clientEphemeralPriv)),
+    })
+    expect(outgoing.finish(vectors.hs2).ok).toBe(true)
+    const opened = hostOpenHs1(hostStatic, JSON.parse(sent[0]))
+    expect(opened.payload.share).toEqual(share)
   })
 
   it('wrong host key: hs2 fails to decrypt (wrong-host guard, spec acceptance)', () => {

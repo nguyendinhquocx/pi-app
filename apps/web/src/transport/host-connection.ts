@@ -74,9 +74,11 @@ type SocketHandlers = {
 
 export type HostConnectionOptions = {
   endpoint: string
-  device: DeviceKeyRecord
+  device: Pick<DeviceKeyRecord, 'hostId' | 'hostPub' | 'priv' | 'pub'>
   /** Pair token only for the first pairing; absent for established keys. */
   pairToken?: string
+  /** Guest share credential; pass stays in memory for this connection's reconnects only. */
+  share?: { id: string; token: string; pass?: string }
   socketFactory?: (url: string) => SocketLike
   backoff?: BackoffOptions
   pingIntervalMs?: number
@@ -141,6 +143,7 @@ export class HostConnection {
   private readonly eventSubscribers = new Set<(event: RemoteEvent, payload: EventPayload<RemoteEvent>) => void>()
   private readonly stateSubscribers = new Set<(state: ConnState, detail?: string) => void>()
   private pendingPairToken?: string
+  private readonly guestShare?: { id: string; token: string; pass?: string }
 
   constructor(options: HostConnectionOptions) {
     this.hostId = options.device.hostId
@@ -154,6 +157,7 @@ export class HostConnection {
     this.backoff = new ReconnectBackoff(options.backoff ?? {})
     this.events = options.events ?? {}
     this.pendingPairToken = options.pairToken
+    this.guestShare = options.share
   }
 
   get online(): boolean {
@@ -405,6 +409,7 @@ export class HostConnection {
       device: this.opts.device,
       hostPub: this.opts.device.hostPub,
       ...(this.pendingPairToken ? { pairToken: this.pendingPairToken } : {}),
+      ...(this.guestShare ? { share: this.guestShare } : {}),
     })
     // Install the finisher BEFORE the bytes hit the socket: a same-process host can answer
     // hs2 synchronously inside `send` (see prepareHs1 doc).
@@ -430,7 +435,9 @@ export class HostConnection {
       const outcome = this.finisher?.(raw) ?? { ok: false as const, code: 'bad' as const }
       if (!outcome.ok) {
         const detail = outcome.code === 'hs_err' ? `handshake refused: ${outcome.code_detail}` : 'handshake failed (wrong host key?)'
-        return this.onSocketClose(detail)
+        const terminalShareError = this.guestShare && outcome.code === 'hs_err' &&
+          ['share_invalid', 'share_expired', 'share_revoked', 'share_pass_required', 'share_rate_limited'].includes(outcome.code_detail ?? '')
+        return this.onSocketClose(detail, !!terminalShareError)
       }
       if (outcome.payload.hostId !== this.hostId) {
         return this.onSocketClose(`handshake host identity mismatch (expected ${this.hostId}, received ${outcome.payload.hostId})`)
@@ -558,7 +565,7 @@ export class HostConnection {
     }
   }
 
-  private onSocketClose(detail: string): void {
+  private onSocketClose(detail: string, terminal = false): void {
     if (this.stopped) return
     console.warn('[li-web] socket close:', detail)
     // Close handlers can fire twice (hs_err text then socket close, or error + close). Only the
@@ -577,6 +584,10 @@ export class HostConnection {
     }
     this.ws = null
     if (this.stopped) return
+    if (terminal) {
+      this.setState('error', detail)
+      return
+    }
     this.setState('reconnecting', detail)
     const delay = this.backoff.nextDelay()
     if (delay === null) {

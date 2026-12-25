@@ -109,6 +109,15 @@ function isAllowedShareEndpoint(endpoint: string): boolean {
   }
 }
 
+function isPublicShareEndpoint(endpoint: string): boolean {
+  try {
+    const host = new URL(endpoint).hostname
+    return !isPrivateHost(host) && !isPrivateMappedIpv4(host) && !isLocalHostname(host)
+  } catch {
+    return false
+  }
+}
+
 function chooseEndpointWithGuard(
   endpoints: readonly string[],
   policy: EndpointPolicy,
@@ -131,7 +140,32 @@ export function chooseEndpoint(endpoints: readonly string[], policy: EndpointPol
   return chooseEndpointWithGuard(endpoints, policy, isAllowedEndpoint)
 }
 
-/** Share-offer path only: also permits public WSS endpoints whose exact path is `/ws`. */
+/**
+ * Share-offer path only: also permits public WSS endpoints whose exact path is `/ws`.
+ * Public endpoints lead so guests outside the owner's private network do not waste the
+ * first connection attempt on a tailnet/LAN address. The caller may try the remainder on
+ * failure, subject to the browser's local-network permission gate.
+ */
+export function chooseShareEndpoints(endpoints: readonly string[], policy: EndpointPolicy): string[] {
+  return [...new Set(endpoints.filter(isAllowedShareEndpoint))]
+    .filter((endpoint) => !policy.secure || endpoint.startsWith('wss:'))
+    .sort((a, b) => {
+      const publicOrder = Number(!isPublicShareEndpoint(a)) - Number(!isPublicShareEndpoint(b))
+      if (publicOrder) return publicOrder
+      const protocolOrder = rank(a, b)
+      if (protocolOrder) return protocolOrder
+      return a.startsWith('wss:') ? serveScore(a) - serveScore(b) : 0
+    })
+}
+
+/** Best share endpoint for callers that only need one candidate. */
 export function chooseShareEndpoint(endpoints: readonly string[], policy: EndpointPolicy): EndpointChoice {
-  return chooseEndpointWithGuard(endpoints, policy, isAllowedShareEndpoint)
+  const candidates = chooseShareEndpoints(endpoints, policy)
+  if (candidates[0]) return { ok: true, endpoint: candidates[0] }
+  return { ok: false, reason: policy.secure ? 'mixed_content' : 'no_valid_endpoint' }
+}
+
+/** Private/tailnet/LAN share endpoints can trigger Chrome's local-network access prompt. */
+export function isShareLocalNetworkEndpoint(endpoint: string): boolean {
+  return isAllowedEndpoint(endpoint)
 }

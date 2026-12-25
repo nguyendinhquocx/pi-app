@@ -25,6 +25,22 @@ import { normalizeSessionFileKey } from '@shared/session-file-key'
 
 export type WorkbenchConnection = { hostId: string; conn: HostConnection }
 
+export type WorkbenchGuest = {
+  sessionKey: string
+  sessionLabel: string
+  mode: 'viewer' | 'operator'
+  status?: { kind: string; message?: string }
+  passRequired?: boolean
+  passValue?: string
+  onPassChange?(value: string): void
+  onConnectWithPass?(pass: string): void
+  onInvalid?(code: string, message?: string): void
+  onReconnect?(): void
+}
+
+/** Operator host-menu entry event: W5 owns navigation; the settings panel is implemented separately. */
+export const OPEN_INSPECTOR_SETTINGS_EVENT = 'li-web-open-inspector-settings'
+
 /**
  * `clientCaps: ["tuiInject"]` is declared per request, read from the live hello at call
  * time (spec B2): after a reconnect the fresh hello re-declares automatically, and an
@@ -106,7 +122,11 @@ function trapTabKey(event: KeyboardEvent, container: HTMLElement | null): void {
   }
 }
 
-export function Workbench({ connections, hostPicker }: { connections: WorkbenchConnection[]; hostPicker?: ReactNode }) {
+export function Workbench({ connections, hostPicker, guest }: { connections: WorkbenchConnection[]; hostPicker?: ReactNode; guest?: WorkbenchGuest }) {
+  const guestMode = !!guest
+  const guestSessionKey = guest?.sessionKey
+  const guestSessionLabel = guest?.sessionLabel
+  const guestReadOnly = guest?.mode === 'viewer'
   const slices = useWorkbench((s) => s.slices)
   const activeHostId = useWorkbench((s) => s.activeHostId)
   const setActiveHost = useWorkbench((s) => s.setActiveHost)
@@ -167,8 +187,10 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   const inspectorToggleRef = useRef<HTMLButtonElement | null>(null)
   const historyGeneration = useRef(0)
   const restoreAttemptedRef = useRef<Set<string>>(new Set())
+  const guestOpenedConnectionRef = useRef<HostConnection | null>(null)
+  const guestCursorRef = useRef<{ epoch: string; seq: number } | null>(null)
   const sessionContextGeneration = useRef(0)
-  const wiredHosts = useRef(new Set<string>())
+  const wiredHosts = useRef(new Map<string, HostConnection>())
   const hostStatusLoading = useRef(new Set<string>())
 
   const active = activeHostId ? connections.find((c) => c.hostId === activeHostId) ?? null : null
@@ -268,6 +290,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     return () => window.removeEventListener('resize', updateViewportWidth)
   }, [])
 
+  useEffect(() => {
+    if (guestMode) return
+    const openSettings = () => {
+      setInspectorTab('settings')
+      setInspectorMounted(true)
+      setLayout((current) => ({ ...current, inspectorOpen: true }))
+    }
+    window.addEventListener(OPEN_INSPECTOR_SETTINGS_EVENT, openSettings)
+    return () => window.removeEventListener(OPEN_INSPECTOR_SETTINGS_EVENT, openSettings)
+  }, [guestMode])
+
   // Host switch invalidates all outstanding history page requests, even if the user switches
   // away and back to the same session before the old RPC response arrives.
   useEffect(() => { historyGeneration.current += 1 }, [activeHostId])
@@ -319,13 +352,15 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // Wire each live host once; listeners stay host-scoped so session paths never merge.
   useEffect(() => {
     for (const item of connections) {
-      if (wiredHosts.current.has(item.hostId)) continue
+      if (wiredHosts.current.get(item.hostId) === item.conn) continue
+      // Guest endpoint failover may replace a failed connection for the same host. Rebind
+      // without discarding the already-rendered session timeline/cursor.
       connectStore(item.conn, item.hostId)
       useWorkbench.getState().setConnState(item.hostId, item.conn.state, item.conn.errorDetail)
       if (item.conn.hello) useWorkbench.getState().setSessionInfo(item.hostId, { role: item.conn.hello.role, ownerProtocol: item.conn.hello.ownerProtocol ?? null })
-      wiredHosts.current.add(item.hostId)
+      wiredHosts.current.set(item.hostId, item.conn)
     }
-    for (const hostId of [...wiredHosts.current]) {
+    for (const hostId of [...wiredHosts.current.keys()]) {
       if (!connections.some((item) => item.hostId === hostId)) {
         useWorkbench.getState().resetHost(hostId)
         wiredHosts.current.delete(hostId)
@@ -340,6 +375,10 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   const autoFallbackRef = useRef<string | null>(null)
   useEffect(() => {
     if (connections.length === 0) return
+    if (guestMode) {
+      if (activeHostId !== connections[0].hostId) setActiveHost(connections[0].hostId)
+      return
+    }
     let saved: string | null = null
     try { saved = localStorage.getItem(LAST_HOST_KEY) } catch { /* private mode */ }
     const savedMatch = saved ? connections.find((c) => c.hostId === saved) : undefined
@@ -352,7 +391,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       autoFallbackRef.current = connections[0].hostId
       setActiveHost(connections[0].hostId)
     }
-  }, [activeHostId, connections, setActiveHost])
+  }, [activeHostId, connections, guestMode, setActiveHost])
 
   // Model picker on the new-session view: model.list needs a sessionKey, so borrow the first
   // one (same trick as the terminal) — the catalog is host/project-level in practice.
@@ -360,7 +399,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   // Stale-response guards mirror refreshSessionContext: a host switch (which does not bump
   // the session generation) must still discard an in-flight foreign catalog (GLM/Luna/Gemini R4).
   useEffect(() => {
-    if (sessionKey || !active || models.length > 0) return
+    if (guestMode || sessionKey || !active || models.length > 0) return
     const borrowed = slice?.sessions?.[0]?.sessionKey
     if (!borrowed) return
     const requestHostId = active.hostId
@@ -373,7 +412,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       setModels(r.models.map((m) => ({ id: m.id, name: m.name ?? m.id, provider: m.provider, group: m.group })))
       setDraftThinkingLevels(r.availableThinking ?? [])
     }).catch(() => undefined)
-  }, [sessionKey, active, models.length, slice?.sessions])
+  }, [guestMode, sessionKey, active, models.length, slice?.sessions])
 
   const refreshSessionContext = useCallback(
     async (conn: HostConnection, hostId: string, sk: string, generation: number) => {
@@ -387,7 +426,9 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       const pickSeqAtStart = modelPickSeqRef.current
       const [statsR, cmdsR, modelsR, branchesR] = await Promise.allSettled([
         rpc(conn, 'session.stats', { sessionKey: sk }),
-        rpc(conn, 'command.list', { sessionKey: sk }),
+        // Guest scope deliberately excludes command.list (project-wide catalog). The
+        // composer gets no host commands in guest mode; slash command text stays local.
+        guestMode ? Promise.resolve({ commands: [] as CommandInfo[] }) : rpc(conn, 'command.list', { sessionKey: sk }),
         rpc(conn, 'model.list', { sessionKey: sk }),
         rpc(conn, 'session.branches', { sessionKey: sk }),
       ])
@@ -424,11 +465,11 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         setBranches(branchesR.value.branches)
       }
     },
-    [],
+    [guestMode],
   )
 
   const openSession = useCallback(
-    async (conn: HostConnection, hostId: string, sk: string) => {
+    async (conn: HostConnection, hostId: string, sk: string, cursor?: { epoch: string; seq: number }) => {
       const contextGeneration = ++sessionContextGeneration.current
       // Reopening the same session can restore the same first anchor; use a generation token so
       // page responses from the previous open still cannot append after that reopen.
@@ -439,15 +480,20 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
       try {
         const session = useWorkbench.getState().slices[hostId]?.sessions?.find((item) => item.sessionKey === sk)
         if (session) useWorkbench.getState().selectProject(hostId, session.projectId)
-        const opened = await openSessionInStore(conn, hostId, sk)
+        const opened = await openSessionInStore(conn, hostId, sk, cursor)
+        if (guestMode && sk === guestSessionKey && opened.current) {
+          guestCursorRef.current = { epoch: opened.result.epoch, seq: opened.result.seq }
+          guestOpenedConnectionRef.current = conn
+        }
         const current = useWorkbench.getState()
         if (!opened.current || current.activeHostId !== hostId || current.slices[hostId]?.selectedSessionKey !== sk) return
         await refreshSessionContext(conn, hostId, sk, contextGeneration)
       } catch (e) {
         useWorkbench.getState().setNotice('error', e instanceof Error ? e.message : String(e))
+        if (guestMode && e instanceof RpcRejectedError) guest?.onInvalid?.(e.rpcError.code, e.rpcError.message)
       }
     },
-    [refreshSessionContext],
+    [guest?.onInvalid, guestMode, guestSessionKey, refreshSessionContext],
   )
 
   // `strict` rethrows after the notice: the draft-send path must treat a failed refresh
@@ -456,6 +502,17 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   const refreshSessions = useCallback(
     async (conn: HostConnection, opts?: { strict?: boolean }) => {
       try {
+        if (guestSessionKey) {
+          // ShareOffer is the sole session authority. Never enumerate projects or watchList
+          // in the guest lane; session.open installs its own scoped watch for reconnects.
+          const current = useWorkbench.getState().slices[conn.hostId]
+          const timeline = current?.timelines[guestSessionKey]
+          if (guestOpenedConnectionRef.current !== conn || current?.selectedSessionKey !== guestSessionKey || !timeline) {
+            const cursor = guestCursorRef.current && timeline ? { epoch: guestCursorRef.current.epoch, seq: timeline.seq } : undefined
+            await openSession(conn, conn.hostId, guestSessionKey, cursor)
+          }
+          return
+        }
         // One unfiltered watch registers every allowed project. Repeated project-specific
         // watchList calls replace the host's watcher scope and silently leave only the last one.
         const [projectResult, watched] = await Promise.all([
@@ -469,7 +526,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         if (opts?.strict) throw e
       }
     },
-    [setSessions],
+    [guestSessionKey, openSession, setSessions],
   )
 
   const activeConnState = activeHostId ? slices[activeHostId]?.state : null
@@ -513,6 +570,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   }, [active, activeConnState, sessionKey, openSession])
 
   useEffect(() => {
+    if (guestMode) return
     for (const item of connections) {
       if (!item.conn.online || hostStatuses[item.hostId] || hostStatusLoading.current.has(item.hostId)) continue
       hostStatusLoading.current.add(item.hostId)
@@ -520,7 +578,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
         setHostStatuses((current) => ({ ...current, [item.hostId]: { appVersion: status.appVersion, sdkVersion: status.sdkVersion } }))
       }).catch(() => undefined).finally(() => hostStatusLoading.current.delete(item.hostId))
     }
-  }, [connections, hostStatuses, slices])
+  }, [connections, guestMode, hostStatuses, slices])
 
   const refreshFiles = useCallback(async (conn: HostConnection, sk: string, path = '.') => {
     const result = await rpc(conn, 'file.list', { sessionKey: sk, path })
@@ -528,18 +586,18 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
   }, [])
 
   useEffect(() => {
-    if (!active || !sessionKey) {
+    if (guestMode || !active || !sessionKey) {
       setFiles([])
       return
     }
     void refreshFiles(active.conn, sessionKey).catch(() => setFiles([]))
-  }, [active, sessionKey, refreshFiles])
+  }, [active, guestMode, sessionKey, refreshFiles])
 
   // Restore the last session used on this host after a reload (owner UAT 2026-12-10):
   // once per host per mount, only when that session still exists in the loaded list;
   // a remembered session that no longer exists is forgotten, leaving the landing view.
   useEffect(() => {
-    if (!active || sessionKey) return
+    if (guestMode || !active || sessionKey) return
     const hostId = active.hostId
     if (restoreAttemptedRef.current.has(hostId)) return
     const sliceNow = useWorkbench.getState().slices[hostId]
@@ -554,7 +612,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     } else {
       forgetLastSession(hostId, last)
     }
-  }, [active, sessionKey, slice?.state, slice?.sessions, openSession])
+  }, [active, guestMode, sessionKey, slice?.state, slice?.sessions, openSession])
 
   // Single local-draft entry shared by every create surface (rail pencil, topbar
   // compose, slash /new — UAT3 audit): bump the draft generation (invalidating any
@@ -923,10 +981,18 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
     return <div className="workbench-empty">Chưa ghép nối host nào — ghép nối từ LiX desktop để bắt đầu.</div>
   }
 
+  const guestPassRetry = guest?.passRequired ? (
+    <form onSubmit={(event) => { event.preventDefault(); if (guest.passValue) guest.onConnectWithPass?.(guest.passValue) }} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+      <label htmlFor="guest-retry-pass">Mật khẩu chia sẻ</label>
+      <input id="guest-retry-pass" type="password" autoComplete="current-password" value={guest.passValue ?? ''} onChange={(event) => guest.onPassChange?.(event.target.value)} style={{ minHeight: 40 }} />
+      <button type="submit" disabled={!guest.passValue}>Kết nối</button>
+    </form>
+  ) : null
+
   return (
     <div className="workbench">
       <div className="workbench-topbar">
-        <button
+        {!guestMode && <button
           ref={mobileToggleRef}
           className="mobile-session-toggle"
           aria-label={mobileSessionListOpen ? 'Đóng danh sách phiên' : 'Mở danh sách phiên'}
@@ -939,8 +1005,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           }}
         >
           <Menu size={18} aria-hidden="true" />
-        </button>
-        <button
+        </button>}
+        {!guestMode && <button
           className="rail-toggle"
           aria-label={layout.railOpen ? 'Thu gọn danh sách phiên' : 'Mở danh sách phiên'}
           aria-controls="session-rail"
@@ -949,8 +1015,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           onClick={() => setLayout((l) => ({ ...l, railOpen: !l.railOpen }))}
         >
           <Menu size={18} aria-hidden="true" />
-        </button>
-        <button
+        </button>}
+        {!guestMode && <button
           className={layout.railOpen ? 'topbar-compose rail-open' : 'topbar-compose'}
           aria-label="Tạo phiên mới"
           title="Tạo phiên mới"
@@ -962,9 +1028,11 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           }}
         >
           <SquarePen size={18} aria-hidden="true" />
-        </button>
+        </button>}
         <div className="topbar-spacer" />
-        <button
+        {guestMode && <span className="guest-session-label" style={{ minWidth: 0, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>{guestSessionLabel || guestSessionKey}</span>}
+        {guestMode && <span className="guest-mode-label" aria-label={guestReadOnly ? 'Chỉ xem' : 'Chỉnh sửa'} style={{ flex: 'none', border: '1px solid var(--border-base)', borderRadius: 999, padding: '3px 9px', color: 'var(--text-secondary)', background: 'var(--bg-1)', fontSize: 11 }}>{guestReadOnly ? 'Chỉ xem' : 'Chỉnh sửa'}</span>}
+        {!guestMode && <button
           ref={inspectorToggleRef}
           className="inspector-toggle"
           aria-label={layout.inspectorOpen ? 'Đóng Inspector' : 'Mở Inspector'}
@@ -978,21 +1046,37 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           }}
         >
           {layout.inspectorOpen ? <PanelRightClose size={18} aria-hidden="true" /> : <PanelRightOpen size={18} aria-hidden="true" />}
-        </button>
+        </button>}
       </div>
       {notice && <div className={`banner ${notice.level}`} role="status">{notice.text}</div>}
       {slice?.state === 'connecting' || slice?.state === 'handshaking' ? <div className="banner" role="status">Đang kết nối tới host…</div> : null}
       {slice?.state === 'reconnecting' && <div className="banner warning" role="status">Mất kết nối — đang thử lại…</div>}
-      {slice?.state === 'error' && <div className="banner error" role="alert">{slice.detail ?? 'Không kết nối được tới host.'}</div>}
-      {slice?.state === 'closed' && <div className="banner warning" role="status">Kết nối host đã đóng.</div>}
+      {slice?.state === 'error' && (guestMode ? (
+        <div className="banner error" role="alert">
+          <span>{guest?.status?.message ?? `Host offline hoặc gateway không truy cập được. ${slice.detail ?? 'Kiểm tra host/mạng rồi kết nối lại.'}`}</span>
+          <button type="button" onClick={() => guest?.onReconnect?.()}>Kết nối lại</button>
+          {guestPassRetry}
+        </div>
+      ) : <div className="banner error" role="alert">{slice.detail ?? 'Không kết nối được tới host.'}</div>)}
+      {slice?.state === 'closed' && (guestMode ? (
+        <div className="banner warning" role={guest?.status?.kind === 'permission' || guest?.status?.kind === 'error' ? 'alert' : 'status'}>
+          <span>{guest?.status?.message ?? 'Kết nối host đã đóng.'}</span>
+          <button type="button" onClick={() => guest?.onReconnect?.()}>Kết nối lại</button>
+          {guestPassRetry}
+        </div>
+      ) : <div className="banner warning" role="status">Kết nối host đã đóng.</div>)}
       {slice?.detail?.includes('writer_conflict') && <div className="banner warning">Phiên đang có writer khác — chỉ xem cho tới khi handoff.</div>}
       <div
-        className={`workbench-main ${layout.railOpen ? 'rail-open' : 'rail-closed'} ${layout.inspectorOpen ? 'inspector-open' : 'inspector-closed'} ${mobileSessionListOpen ? 'session-drawer-open' : ''}`.trim()}
-        style={{ '--rail-w': `${layoutWidths.railWidth}px`, '--inspector-w': `${layoutWidths.inspectorWidth}px` } as CSSProperties}
+        className={guestMode ? 'workbench-main guest-locked rail-closed inspector-closed' : `workbench-main ${layout.railOpen ? 'rail-open' : 'rail-closed'} ${layout.inspectorOpen ? 'inspector-open' : 'inspector-closed'} ${mobileSessionListOpen ? 'session-drawer-open' : ''}`.trim()}
+        style={{
+          '--rail-w': `${layoutWidths.railWidth}px`,
+          '--inspector-w': `${layoutWidths.inspectorWidth}px`,
+          ...(guestMode ? { gridTemplateColumns: 'minmax(0, 1fr)', gridTemplateRows: 'minmax(0, 1fr)' } : {}),
+        } as CSSProperties}
       >
-        {mobileSessionListOpen && viewportWidth <= MOBILE_BREAKPOINT && <div className="scrim session-scrim" aria-hidden="true" onClick={() => setMobileSessionListOpen(false)} />}
-        {layout.inspectorOpen && inspectorIsModal && <div className="scrim inspector-scrim" aria-hidden="true" onClick={() => setLayout((l) => ({ ...l, inspectorOpen: false }))} />}
-        <SessionRail
+        {!guestMode && mobileSessionListOpen && viewportWidth <= MOBILE_BREAKPOINT && <div className="scrim session-scrim" aria-hidden="true" onClick={() => setMobileSessionListOpen(false)} />}
+        {!guestMode && layout.inspectorOpen && inspectorIsModal && <div className="scrim inspector-scrim" aria-hidden="true" onClick={() => setLayout((l) => ({ ...l, inspectorOpen: false }))} />}
+        {!guestMode && <SessionRail
           footer={hostPicker}
           mobileOpen={mobileSessionListOpen && viewportWidth <= MOBILE_BREAKPOINT}
           hostId={activeHostId ?? ''}
@@ -1003,8 +1087,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           selectedSessionKey={sessionKey}
           className={`${layout.railOpen ? '' : 'rail-collapsed'} ${mobileSessionListOpen ? 'mobile-visible' : ''}`.trim()}
           actions={{ ...railActions, onOpen: (key) => { railActions.onOpen(key); setMobileSessionListOpen(false) } }}
-        />
-        {layout.railOpen && (
+        />}
+        {!guestMode && layout.railOpen && (
           <ResizeSeparator
             className="rail-sep"
             label="Độ rộng panel phiên"
@@ -1015,7 +1099,8 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
           />
         )}
         <div className="workbench-center">
-          {!sessionKey && (
+          {!sessionKey && guestMode && <div className="session-loading" role="status">Đang mở phiên được chia sẻ…</div>}
+          {!sessionKey && !guestMode && (
             <div className="empty-session">
               <Composer
                 key={`${activeHostId ?? ''}:draft:${draftGeneration}`}
@@ -1046,6 +1131,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                 requests={timeline.pendingUi}
                 sessionKey={sessionKey}
                 hostId={activeHostId ?? ''}
+                readOnly={guestReadOnly}
                 actions={{
                   onRespond: async (id, response) => {
                     if (!active) return { accepted: false, status: 'unauthorized' }
@@ -1090,7 +1176,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   (page) => useWorkbench.getState().prependOlderTurns(active.hostId, sk, page.turns, page.hasOlder),
                 )
               }} />
-              <Composer
+              {!guestReadOnly && <Composer
                 key={`composer:${activeHostId}:${sessionKey}`}
                 sessionKey={sessionKey}
                 running={timeline.state.running}
@@ -1136,12 +1222,12 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
                   setSessionMeta((m) => ({ ...m, thinking: level }))
                 }}
                 actions={composerActions}
-                onNewDraft={() => enterLocalDraft(slice?.selectedProjectId ?? slice?.projects?.[0]?.id ?? '')}
-              />
+                {...(!guestMode ? { onNewDraft: () => enterLocalDraft(slice?.selectedProjectId ?? slice?.projects?.[0]?.id ?? '') } : {})}
+              />}
             </>
           )}
         </div>
-        {layout.inspectorOpen && (
+        {!guestMode && layout.inspectorOpen && (
           <ResizeSeparator
             className="inspector-sep"
             label="Độ rộng Inspector"
@@ -1152,7 +1238,7 @@ export function Workbench({ connections, hostPicker }: { connections: WorkbenchC
             onChange={(w) => setLayout((l) => ({ ...l, inspectorWidth: clampWidth(w, INSPECTOR_MIN, layoutWidths.inspectorMax) }))}
           />
         )}
-        {inspectorMounted && <Inspector {...inspectorProps} modal={layout.inspectorOpen && inspectorIsModal} />}
+        {!guestMode && inspectorMounted && <Inspector {...inspectorProps} modal={layout.inspectorOpen && inspectorIsModal} />}
       </div>
     </div>
   )

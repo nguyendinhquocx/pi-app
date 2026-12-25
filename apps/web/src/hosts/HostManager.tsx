@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import type { PairOffer } from '@shared/remote'
-import { chooseEndpoint, pagePolicy, queryLocalNetworkPermission, type LocalNetworkPermission } from '../transport/endpoint'
+import { chooseEndpoint, chooseShareEndpoints, isShareLocalNetworkEndpoint, pagePolicy, queryLocalNetworkPermission, type LocalNetworkPermission } from '../transport/endpoint'
 import { createDeviceKey, IdbDeviceKeyStore, type DeviceKeyStore } from '../transport/device-keys'
+import { getOrCreateGuestKey } from '../transport/guest-keys'
 import { HostConnection, type ConnState } from '../transport/host-connection'
 import type { HostConnectionOptions } from '../transport/host-connection'
 import { HostStore } from './host-store'
 import { pairFromFragment, parsePairLink } from './pair'
+import { clearGuestOffer, clearGuestTabMarker, guestTabNeedsOriginalLink, markGuestTab, parseShareFragment, readStoredShareOffer, saveGuestOffer, type GuestEntry } from './share'
 import { QrScanner, qrScanSupported } from './QrScanner'
 import { useWorkbench } from '../workbench/workbench-store'
-import { Workbench, applyTheme, loadTheme, type WorkbenchConnection } from '../workbench/Workbench'
+import { OPEN_INSPECTOR_SETTINGS_EVENT, Workbench, applyTheme, loadTheme, type WorkbenchConnection, type WorkbenchGuest } from '../workbench/Workbench'
 
 /**
  * Host management keeps the real HostStore/connection/pairing behavior while presenting the
@@ -19,6 +21,28 @@ import { Workbench, applyTheme, loadTheme, type WorkbenchConnection } from '../w
 
 type HostView = { hostId: string; hostName: string }
 type HostStateView = { state: ConnState; detail: string | null; permissionRequired?: boolean; permissionDenied?: boolean }
+type GuestStatus = {
+  kind: 'ready' | 'connecting' | 'reconnecting' | 'online' | 'permission' | 'error'
+  message?: string
+  code?: 'wrong_pass' | 'pass_required' | 'rate_limited' | 'host_offline' | 'retry_exhausted'
+  endpoint?: string
+  permission?: LocalNetworkPermission
+}
+
+function initialGuestEntry(): GuestEntry {
+  const hash = window.location.hash
+  if (hash.startsWith('#s=')) return parseShareFragment(hash)
+  // A new pair link in this tab is a deliberate operator flow, not a resumed guest offer.
+  if (hash.startsWith('#pair=')) return null
+  const stored = readStoredShareOffer()
+  if (stored?.kind === 'offer' && chooseShareEndpoints(stored.offer.endpoints, pagePolicy()).length === 0) {
+    return { kind: 'error', code: 'no_endpoint', message: 'Không có endpoint chia sẻ hợp lệ. Hãy mở lại link gốc hoặc xin link mới.' }
+  }
+  if (!stored && ((window.history.state as { liWebGuestShare?: boolean } | null)?.liWebGuestShare || guestTabNeedsOriginalLink())) {
+    return { kind: 'error', code: 'broken_link', message: 'Tab này không có ngữ cảnh link chia sẻ. Hãy mở lại link gốc do chủ phiên gửi.' }
+  }
+  return stored
+}
 
 const FOCUSABLE = 'button:not([disabled]):not([tabindex="-1"]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
@@ -77,6 +101,68 @@ export function ModalDialog({ open, onClose, label, children }: {
   )
 }
 
+function GuestGate({ entry, status, pass, passOpen, onPassChange, onClosePass, onOpenPass, onConnect }: {
+  entry: Exclude<GuestEntry, null>
+  status: GuestStatus
+  pass: string
+  passOpen: boolean
+  onPassChange(value: string): void
+  onClosePass(): void
+  onOpenPass(): void
+  onConnect(): void
+}) {
+  if (entry.kind === 'error') {
+    const title = entry.code === 'expired' ? 'Link đã hết hạn'
+      : entry.code === 'revoked' ? 'Link đã bị thu hồi'
+        : entry.code === 'session_deleted' ? 'Phiên đã bị xoá'
+          : entry.code === 'no_endpoint' ? 'Không thể kết nối link này'
+            : 'Link chia sẻ bị lỗi'
+    return (
+      <main className="empty-state">
+        <section className="empty-state-inner" aria-labelledby="guest-error-heading">
+          <h2 id="guest-error-heading">{title}</h2>
+          <p role="alert">{entry.message}</p>
+          <p>Hãy mở lại link gốc do chủ phiên gửi hoặc xin chủ phiên tạo link mới.</p>
+        </section>
+      </main>
+    )
+  }
+
+  const offer = entry.offer
+  const busy = status.kind === 'connecting' || status.kind === 'reconnecting'
+  return (
+    <main className="empty-state">
+      <section className="empty-state-inner" aria-labelledby="guest-heading">
+        <h2 id="guest-heading">{offer.sessionLabel || 'Phiên được chia sẻ'}</h2>
+        <p>Host: <strong>{offer.hostName}</strong></p>
+        <p>Chế độ: <strong>{offer.mode === 'viewer' ? 'Chỉ xem' : 'Chỉnh sửa'}</strong></p>
+        {status.message && <p role={status.kind === 'error' || status.kind === 'permission' ? 'alert' : 'status'}>{status.message}</p>}
+        {offer.needPass && passOpen && (
+          <form onSubmit={(event) => { event.preventDefault(); onConnect() }}>
+            <label htmlFor="guest-share-pass">Mật khẩu chia sẻ</label>
+            <input
+              id="guest-share-pass"
+              type="password"
+              autoComplete="current-password"
+              value={pass}
+              onChange={(event) => onPassChange(event.target.value)}
+              onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); onClosePass() } }}
+              style={{ boxSizing: 'border-box', width: '100%', minHeight: 44, margin: '6px 0 10px' }}
+            />
+            <button type="submit" disabled={busy || !pass} style={{ minHeight: 44 }}>
+              {status.code === 'wrong_pass' ? 'Thử lại' : 'Kết nối'}
+            </button>
+          </form>
+        )}
+        {offer.needPass && !passOpen && <button type="button" onClick={onOpenPass} style={{ minHeight: 44 }}>Nhập mật khẩu</button>}
+        {!offer.needPass && <button type="button" disabled={busy} onClick={onConnect} style={{ minHeight: 44 }}>
+          {busy ? 'Đang kết nối…' : status.kind === 'error' || status.kind === 'permission' ? 'Kết nối lại' : offer.mode === 'viewer' ? 'Vào xem' : 'Vào chỉnh sửa'}
+        </button>}
+      </section>
+    </main>
+  )
+}
+
 export function HostManager({ keyStore, socketFactory, initialDialogOpen = false }: { keyStore?: DeviceKeyStore; socketFactory?: HostConnectionOptions['socketFactory']; initialDialogOpen?: boolean }) {
   // Use the SAME persistent key store for HostStore and createDeviceKey. A fresh Memory store
   // per render/pair would lose the private key at reload and rotate identity on every re-pair.
@@ -109,6 +195,16 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
   const connectionStarts = useRef(new Set<string>())
   const permissionChecks = useRef(new Set<string>())
   const mounted = useRef(true)
+  const [guestEntry, setGuestEntry] = useState<GuestEntry>(initialGuestEntry)
+  const [guestPass, setGuestPass] = useState('')
+  const [guestPassOpen, setGuestPassOpen] = useState(() => guestEntry?.kind === 'offer' && guestEntry.offer.needPass)
+  const [guestStatus, setGuestStatus] = useState<GuestStatus>({ kind: 'ready' })
+  const [guestConnection, setGuestConnection] = useState<HostConnection | null>(null)
+  const [guestEverOnline, setGuestEverOnline] = useState(false)
+  const guestConnectionRef = useRef<HostConnection | null>(null)
+  const guestAttemptRef = useRef(0)
+  const guestStartingRef = useRef(false)
+  const guestAutoStartedRef = useRef(false)
 
   const refreshHosts = useCallback(async () => {
     const list = await store.list()
@@ -201,6 +297,165 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     [store, socketFactory, syncConnections, showLocalNetworkPermission],
   )
 
+  const stopGuestConnection = useCallback(() => {
+    guestAttemptRef.current += 1
+    guestConnectionRef.current?.dispose()
+    guestConnectionRef.current = null
+    guestStartingRef.current = false
+    setGuestConnection(null)
+  }, [])
+
+  const endGuestContext = useCallback((code: 'expired' | 'revoked' | 'session_deleted' | 'broken_link', message: string) => {
+    stopGuestConnection()
+    clearGuestOffer()
+    clearGuestTabMarker()
+    setGuestPass('')
+    setGuestEntry({ kind: 'error', code, message })
+    setGuestStatus({ kind: 'error', message })
+  }, [stopGuestConnection])
+
+  const connectGuest = useCallback(async (explicit = false, passOverride?: string, fromIndex = 0, existingAttempt?: number) => {
+    if (guestEntry?.kind !== 'offer') return
+    const offer = guestEntry.offer
+    const candidates = chooseShareEndpoints(offer.endpoints, pagePolicy())
+    if (!candidates.length) {
+      endGuestContext('broken_link', 'Link chia sẻ không có endpoint hợp lệ. Xin chủ phiên gửi link mới.')
+      return
+    }
+    const pass = passOverride ?? guestPass
+    if (offer.needPass && !pass) {
+      setGuestPassOpen(true)
+      setGuestStatus({ kind: 'error', code: 'pass_required', message: 'Link này cần mật khẩu. Nhập mật khẩu rồi bấm Kết nối.' })
+      return
+    }
+    const attempt = existingAttempt ?? ++guestAttemptRef.current
+    if (guestStartingRef.current) return
+
+    const startCandidate = async (index: number): Promise<void> => {
+      if (attempt !== guestAttemptRef.current || guestEntry?.kind !== 'offer') return
+      const endpoint = candidates[index]
+      if (!endpoint) {
+        setGuestStatus({ kind: 'error', code: 'retry_exhausted', message: 'Host đang offline hoặc gateway không truy cập được. Đã thử hết endpoint; kiểm tra host/mạng rồi bấm Kết nối lại.' })
+        return
+      }
+      guestStartingRef.current = true
+      let permission: LocalNetworkPermission = 'granted'
+      const needsLna = pagePolicy().secure && isShareLocalNetworkEndpoint(endpoint)
+      try {
+        if (needsLna) {
+          permission = await queryLocalNetworkPermission()
+          if (attempt !== guestAttemptRef.current) return
+          if (permission === 'denied' || (!explicit && permission !== 'granted')) {
+            const message = permission === 'denied'
+              ? 'Quyền “Mạng cục bộ” đang bị chặn. Cho phép truy cập mạng cục bộ trong cài đặt trang, rồi bấm Kết nối.'
+              : permission === 'prompt'
+                ? 'Chrome cần quyền “Mạng cục bộ”. Bấm Kết nối và chọn Cho phép; guest không tự kết nối từ link.'
+                : 'Trình duyệt chưa xác nhận quyền “Mạng cục bộ”. Bấm Kết nối để thử bằng thao tác rõ ràng.'
+            setGuestStatus({ kind: 'permission', message, endpoint, permission })
+            return
+          }
+        }
+
+        const key = getOrCreateGuestKey(offer.hostId)
+        const device = { hostId: offer.hostId, hostPub: offer.hostPub, ...key }
+        let connection!: HostConnection
+        connection = new HostConnection({
+          endpoint,
+          device,
+          share: { id: offer.shareId, token: offer.shareToken, ...(pass ? { pass } : {}) },
+          ...(socketFactory ? { socketFactory } : {}),
+          // Each endpoint gets a small retry budget. With ungranted LNA, one explicit
+          // gesture gets exactly one socket attempt; failures must return to the user.
+          backoff: { baseMs: 350, factor: 2, capMs: 1_000, jitter: 0, maxAttempts: needsLna && permission !== 'granted' ? 0 : 2 },
+          events: {
+            onState: (state, detail) => {
+              if (guestConnectionRef.current !== connection || attempt !== guestAttemptRef.current) return
+              if (state === 'online') {
+                setGuestEverOnline(true)
+                setGuestStatus({ kind: 'online', endpoint })
+              } else if (state === 'connecting' || state === 'handshaking') {
+                setGuestStatus({ kind: 'connecting', endpoint, message: 'Đang xác thực link chia sẻ với host…' })
+              } else if (state === 'reconnecting') {
+                setGuestStatus({ kind: 'reconnecting', endpoint, message: 'Mất kết nối host — đang thử lại có giới hạn…' })
+              } else if (state === 'error') {
+                void (async () => {
+                  const code = /handshake refused: (share_[a-z_]+)/.exec(detail ?? '')?.[1]
+                  if (code) {
+                    connection.dispose()
+                    if (guestConnectionRef.current === connection) guestConnectionRef.current = null
+                  }
+                  if (code === 'share_expired') {
+                    endGuestContext('expired', 'Link chia sẻ đã hết hạn. Xin chủ phiên tạo link mới.')
+                    return
+                  }
+                  if (code === 'share_revoked') {
+                    endGuestContext('revoked', 'Chủ phiên đã thu hồi link chia sẻ. Xin chủ phiên gửi link mới.')
+                    return
+                  }
+                  if (code === 'share_invalid' && offer.needPass) {
+                    setGuestPass('')
+                    setGuestPassOpen(true)
+                    setGuestStatus({ kind: 'error', code: 'wrong_pass', message: 'Mật khẩu không đúng. Kiểm tra lại rồi thử lần nữa.' })
+                    return
+                  }
+                  if (code === 'share_pass_required') {
+                    setGuestPassOpen(true)
+                    setGuestStatus({ kind: 'error', code: 'pass_required', message: 'Host yêu cầu mật khẩu. Nhập mật khẩu rồi thử lại.' })
+                    return
+                  }
+                  if (code === 'share_rate_limited') {
+                    setGuestStatus({ kind: 'error', code: 'rate_limited', message: 'Host đang giới hạn lượt thử mật khẩu. Chờ một lúc rồi bấm Kết nối lại.' })
+                    return
+                  }
+                  if (code === 'share_invalid') {
+                    endGuestContext('broken_link', 'Host từ chối link chia sẻ. Xin người gửi gửi lại link gốc.')
+                    return
+                  }
+                  if (needsLna) {
+                    const currentPermission = await queryLocalNetworkPermission()
+                    if (currentPermission !== 'granted') {
+                      const message = currentPermission === 'denied'
+                        ? 'Quyền “Mạng cục bộ” bị chặn. Cho phép trong cài đặt trang, rồi bấm Kết nối.'
+                        : 'Chrome chưa cấp quyền “Mạng cục bộ”. Bấm Kết nối để thử lại bằng thao tác rõ ràng.'
+                      setGuestStatus({ kind: 'permission', message, endpoint, permission: currentPermission })
+                      return
+                    }
+                  }
+                  if (index + 1 < candidates.length) {
+                    connection.dispose()
+                    if (guestConnectionRef.current === connection) guestConnectionRef.current = null
+                    setGuestStatus({ kind: 'reconnecting', message: 'Endpoint này không phản hồi — đang chuyển sang endpoint dự phòng…', endpoint: candidates[index + 1] })
+                    window.setTimeout(() => { void startCandidate(index + 1) }, 300)
+                    return
+                  }
+                  setGuestStatus({ kind: 'error', code: 'retry_exhausted', message: `Host offline hoặc gateway không truy cập được (${detail ?? 'kết nối thất bại'}). Đã thử hết endpoint; kiểm tra host/mạng rồi bấm Kết nối lại.` })
+                })()
+              }
+            },
+          },
+        })
+        guestConnectionRef.current?.dispose()
+        guestConnectionRef.current = connection
+        setGuestConnection(connection)
+        setGuestStatus({ kind: 'connecting', endpoint, message: `Đang kết nối tới ${offer.hostName}…` })
+        connection.start()
+      } catch (error) {
+        setGuestStatus({ kind: 'error', code: 'retry_exhausted', message: `Không tạo được kết nối guest: ${error instanceof Error ? error.message : String(error)}. Mở lại link gốc rồi thử lại.` })
+      } finally {
+        guestStartingRef.current = false
+      }
+    }
+
+    await startCandidate(fromIndex)
+  }, [endGuestContext, guestEntry, guestPass, socketFactory])
+
+  const onGuestError = useCallback((code: string, message?: string) => {
+    if (code === 'share_expired') return endGuestContext('expired', 'Link chia sẻ đã hết hạn. Xin chủ phiên tạo link mới.')
+    if (code === 'share_revoked') return endGuestContext('revoked', 'Chủ phiên đã thu hồi link chia sẻ. Xin chủ phiên gửi link mới.')
+    if (code === 'not_found') return endGuestContext('session_deleted', 'Phiên được chia sẻ đã bị xoá khỏi host. Xin chủ phiên tạo link cho phiên còn tồn tại.')
+    setGuestStatus({ kind: 'error', code: 'retry_exhausted', message: message ?? 'Không mở được phiên chia sẻ. Kiểm tra kết nối host rồi thử lại.' })
+  }, [endGuestContext])
+
   const closeHost = useCallback((hostId: string) => {
     connectionsByHost.current.get(hostId)?.dispose()
     connectionsByHost.current.delete(hostId)
@@ -210,6 +465,29 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
 
   useEffect(() => {
     mounted.current = true
+    if (guestEntry) {
+      if (window.location.hash.startsWith('#s=')) {
+        history.replaceState({ ...(history.state ?? {}), liWebGuestShare: true }, '', window.location.pathname + window.location.search)
+      }
+      if (guestEntry.kind === 'offer' && guestEntry.source === 'fragment') {
+        try {
+          saveGuestOffer(guestEntry.offer)
+          markGuestTab(guestEntry.offer.exp)
+        } catch {
+          setGuestStatus({ kind: 'error', code: 'retry_exhausted', message: 'Không thể lưu ngữ cảnh chia sẻ trong tab; hãy giữ link gốc để mở lại nếu cần.' })
+        }
+      } else if (guestEntry.kind === 'error') {
+        clearGuestOffer()
+        if (guestEntry.code !== 'broken_link') clearGuestTabMarker()
+      }
+      return () => {
+        mounted.current = false
+        guestAutoStartedRef.current = false
+        guestConnectionRef.current?.dispose()
+        guestConnectionRef.current = null
+      }
+    }
+
     void refreshHosts().then(async (list) => {
       // Chrome requires a user gesture for the first public→local connection while permission
       // is prompt. Never start restored host sockets on page load until that permission is granted.
@@ -240,7 +518,25 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
       for (const conn of connectionsByHost.current.values()) conn.dispose()
       connectionsByHost.current.clear()
     }
-  }, [connectHost, refreshHosts, showLocalNetworkPermission])
+  }, [connectHost, guestEntry, refreshHosts, showLocalNetworkPermission])
+
+  useEffect(() => {
+    if (guestEntry?.kind !== 'offer' || guestEntry.offer.needPass || guestAutoStartedRef.current) return
+    guestAutoStartedRef.current = true
+    void connectGuest(false)
+    return () => { guestAutoStartedRef.current = false }
+  }, [connectGuest, guestEntry])
+
+  useEffect(() => {
+    if (guestEntry?.kind !== 'offer') return
+    const remaining = guestEntry.offer.exp - Date.now()
+    if (remaining <= 0) {
+      endGuestContext('expired', 'Link chia sẻ đã hết hạn. Xin chủ phiên tạo link mới.')
+      return
+    }
+    const timer = window.setTimeout(() => endGuestContext('expired', 'Link chia sẻ đã hết hạn. Xin chủ phiên tạo link mới.'), remaining)
+    return () => window.clearTimeout(timer)
+  }, [endGuestContext, guestEntry])
 
   const doPair = useCallback(
     async (text: string) => {
@@ -473,6 +769,13 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
           <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('settings') }}>
             Cài đặt
           </button>
+          <button className="menu-add" role="menuitem" onClick={() => {
+            setHostPickerOpen(false)
+            hostPickerTriggerRef.current?.focus()
+            window.dispatchEvent(new Event(OPEN_INSPECTOR_SETTINGS_EVENT))
+          }}>
+            Cài đặt phiên
+          </button>
           <button className="menu-add" role="menuitem" onClick={() => { hostPickerTriggerRef.current?.focus(); openDialog('pair') }}>
             + Thêm host
           </button>
@@ -496,6 +799,42 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     </div>
   )
   const dialogBody = dialogTab === 'hosts' ? hostsPanel : dialogTab === 'pair' ? pairPanel : settingsPanel
+
+  if (guestEntry) {
+    if (guestEntry.kind === 'offer' && guestConnection && guestEverOnline) {
+      const guest: WorkbenchGuest = {
+        sessionKey: guestEntry.offer.sessionKey,
+        sessionLabel: guestEntry.offer.sessionLabel,
+        mode: guestEntry.offer.mode,
+        status: guestStatus,
+        passRequired: guestEntry.offer.needPass && guestStatus.kind === 'error' &&
+          (guestStatus.code === 'wrong_pass' || guestStatus.code === 'pass_required' || guestStatus.code === 'rate_limited') && guestPassOpen,
+        passValue: guestPass,
+        onPassChange: setGuestPass,
+        onConnectWithPass: (pass) => { void connectGuest(true, pass) },
+        onInvalid: onGuestError,
+        onReconnect: () => {
+          if (guestConnection.state === 'error' && guestStatus.kind !== 'permission') guestConnection.start()
+          else void connectGuest(true, guestPass)
+        },
+      }
+      return <div className="li-web-root connected"><Workbench connections={[{ hostId: guestEntry.offer.hostId, conn: guestConnection }]} guest={guest} /></div>
+    }
+    return (
+      <div className="li-web-root empty-root">
+        <GuestGate
+          entry={guestEntry}
+          status={guestStatus}
+          pass={guestPass}
+          passOpen={guestPassOpen}
+          onPassChange={setGuestPass}
+          onClosePass={() => { setGuestPassOpen(false); setGuestPass('') }}
+          onOpenPass={() => setGuestPassOpen(true)}
+          onConnect={() => void connectGuest(true, guestPass)}
+        />
+      </div>
+    )
+  }
 
   return (
     <div className={connected ? 'li-web-root connected' : 'li-web-root empty-root'}>

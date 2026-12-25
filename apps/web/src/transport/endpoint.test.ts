@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { decodePairLink, encodeWebPairLink } from '@shared/remote'
-import { chooseEndpoint, chooseShareEndpoint, pagePolicy, queryLocalNetworkPermission } from './endpoint'
+import { chooseEndpoint, chooseShareEndpoint, chooseShareEndpoints, isShareLocalNetworkEndpoint, pagePolicy, queryLocalNetworkPermission } from './endpoint'
 
 describe('endpoint policy (spec T3)', () => {
   const WSS_SERVE = 'wss://pc.tail1234.ts.net/ws'
@@ -66,6 +66,15 @@ describe('endpoint policy (spec T3)', () => {
       expect(chooseShareEndpoint([endpoint], { secure: true }), endpoint).toEqual({ ok: false, reason: 'mixed_content' })
     }
     expect(chooseShareEndpoint([WS_PUBLIC], { secure: false })).toEqual({ ok: false, reason: 'no_valid_endpoint' })
+  })
+
+  it('share candidates prefer the public lane and keep private fallbacks behind the LNA guard', () => {
+    const privateEndpoint = 'wss://pc.tail1234.ts.net/ws'
+    const candidates = chooseShareEndpoints([privateEndpoint, WSS_PUBLIC, 'ws://192.168.1.9:47900/ws'], { secure: true })
+    expect(candidates).toEqual([WSS_PUBLIC, privateEndpoint])
+    expect(isShareLocalNetworkEndpoint(WSS_PUBLIC)).toBe(false)
+    expect(isShareLocalNetworkEndpoint(privateEndpoint)).toBe(true)
+    expect(chooseShareEndpoints([privateEndpoint, WSS_PUBLIC], { secure: false })[0]).toBe(WSS_PUBLIC)
   })
 
   it('pair link carrying a public endpoint decodes, but pair choice still rejects it while share choice allows', () => {

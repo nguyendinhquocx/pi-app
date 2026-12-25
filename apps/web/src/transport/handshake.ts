@@ -26,6 +26,8 @@ export type HandshakeInput = {
   hostPub: string
   /** Pairing token — only sent on the very first pairing of this key. */
   pairToken?: string
+  /** Share credential — kept in memory for reconnect; pass is never persisted by the caller. */
+  share?: { id: string; token: string; pass?: string }
   deviceName?: string
   devicePlatform?: string
   /** Test seam: fixed ephemeral key for deterministic vectors. */
@@ -69,6 +71,7 @@ export function prepareHs1(input: HandshakeInput): { msg: Hs1; finish: (hs2: unk
       name: (input.deviceName ?? identity.name).slice(0, 80),
       platform: (input.devicePlatform ?? identity.platform).slice(0, 40),
       ...(input.pairToken ? { pair: input.pairToken } : {}),
+      ...(input.share ? { share: input.share } : {}),
     },
     ...(input.ephemeral ? { ephemeral: input.ephemeral } : {}),
   })
