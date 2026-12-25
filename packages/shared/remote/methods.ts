@@ -177,6 +177,22 @@ export const WriterOwnerInfoSchema = z
   .strict()
 export type WriterOwnerInfo = z.infer<typeof WriterOwnerInfoSchema>
 
+/** Safe host-local share metadata; bearer tokens and passphrases are never part of this wire shape. */
+export const ShareSummarySchema = z
+  .object({
+    id: z.string(),
+    sessionKey: z.string(),
+    mode: RoleSchema,
+    needPass: z.boolean(),
+    exp: z.number().int(),
+    createdAt: z.number().int(),
+    lastUsedAt: z.number().int().optional(),
+    revokedAt: z.number().int().optional(),
+    guestCount: z.number().int().nonnegative(),
+  })
+  .strict()
+export type ShareSummary = z.infer<typeof ShareSummarySchema>
+
 function method<P extends z.ZodTypeAny, R extends z.ZodTypeAny>(params: P, result: R, role: Role) {
   return { params, result, role }
 }
@@ -462,6 +478,9 @@ export const REMOTE_METHODS = {
   ),
   'settings.cacheWarming.get': method(empty, z.object({ mode: CacheWarmingSchema }).strict(), 'viewer'),
   'settings.cacheWarming.set': method(z.object({ mode: CacheWarmingSchema }).strict(), z.object({ mode: CacheWarmingSchema }).strict(), 'operator'),
+  /** Host-local guest-share inventory and revocation; never returns bearer/pass material. */
+  'share.list': method(empty, z.object({ shares: z.array(ShareSummarySchema) }).strict(), 'operator'),
+  'share.revoke': method(z.object({ shareId: z.string().min(1) }).strict(), z.object({ ok: z.boolean() }).strict(), 'operator'),
   'ui.respond': method(
     UiResponseSchema,
     z.object({

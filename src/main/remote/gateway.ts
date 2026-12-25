@@ -274,6 +274,10 @@ export class RemoteGateway {
       webPairLink: () => this.webPairLink(),
       getShare: (shareId) => this.shares.get(shareId),
       isShareActive: (shareId) => this.isShareActive(shareId),
+      shares: {
+        list: () => this.shares.list((id) => this.guestCount(id)),
+        revoke: (id) => this.revokeShare(id),
+      },
       now,
       turnRouter: opts.turnRouter ?? createPortTurnRouter(port, bridge, { resolveSessionFence: opts.resolveSessionFence }),
     })

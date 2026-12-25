@@ -1,0 +1,17 @@
+{
+  "schema": "share.list/result",
+  "value": {
+    "shares": [
+      {
+        "id": "share_1",
+        "sessionKey": "/home/u/.pi/agent/sessions/--work-pi-app--/2026-10-05T14-02-11_a1b2.jsonl",
+        "mode": "operator",
+        "needPass": true,
+        "exp": 1791205800000,
+        "createdAt": 1791100000000,
+        "lastUsedAt": 1791150000000,
+        "guestCount": 2
+      }
+    ]
+  }
+}

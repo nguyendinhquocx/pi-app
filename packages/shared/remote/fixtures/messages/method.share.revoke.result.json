@@ -1,0 +1,6 @@
+{
+  "schema": "share.revoke/result",
+  "value": {
+    "ok": true
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "schema": "share.revoke/params",
+  "value": {
+    "shareId": "share_1"
+  }
+}

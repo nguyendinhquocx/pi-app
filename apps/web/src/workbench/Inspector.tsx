@@ -10,9 +10,9 @@ import { AgentsPanel } from './AgentsPanel'
 import { agentRunsFromTurns } from './agent-runs'
 
 /**
- * Inspector (spec T4 UX contract): Review/Files/Context/Tree/Terminal tabs. Terminal uses
- * xterm.js with OSC 52 clipboard write stripped from the host stream (T4 acceptance).
- * Panels collapse without changing semantic focus order.
+ * Inspector (spec T4 UX contract): Review/Files/Context/Tree/Terminal/Settings tabs. The
+ * settings tab hosts host-local settings and the operator Shares section; share authorization
+ * remains enforced by RPC. Terminal uses xterm.js with OSC 52 clipboard writes stripped.
  */
 
 export type InspectorTab = 'review' | 'files' | 'context' | 'tree' | 'agents' | 'terminal' | 'settings'
@@ -454,7 +454,7 @@ export function Inspector(props: InspectorProps) {
           />
         )}
         {terminalMounted && <TerminalPane sessionKey={sessionKey} conn={conn} visible={tab === 'terminal'} />}
-        {tab === 'settings' && props.settingsPanel}
+        {tab === 'settings' && <div className="inspector-settings-tab">{props.settingsPanel}</div>}
       </div>
     </aside>
   )

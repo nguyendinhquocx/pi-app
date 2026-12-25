@@ -930,7 +930,16 @@ describe('Inspector (spec T4: review diff, files, context, tree, export)', () =>
 describe('SettingsPanel (spec T4: masked inventory + per-host differences, never synced)', () => {
   it('capability toggle calls capability.set for the current session (T0 row 41)', async () => {
     const calls: unknown[] = []
-    const conn = { request: async (method: string, params: unknown) => { calls.push({ method, params }); return { enabled: ['bash'] } } } as unknown as import('../transport/host-connection').HostConnection
+    const conn = {
+      online: true,
+      subscribeState: (listener: (state: string) => void) => { listener('online'); return () => undefined },
+      request: async (method: string, params: unknown) => {
+        calls.push({ method, params })
+        if (method === 'share.list') return { shares: [] }
+        if (method === 'session.watchList') return { sessions: [] }
+        return { enabled: ['bash'] }
+      },
+    } as unknown as import('../transport/host-connection').HostConnection
     const onDataRefresh = vi.fn(async () => undefined)
     render(
       <SettingsPanel
@@ -974,5 +983,76 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     expect(panel).toContain('loaded')
     expect(screen.getByText(/phiên bản khác nhau/i)).toBeTruthy()
     expect(screen.getByText(/không tự đồng bộ/i)).toBeTruthy()
+  })
+
+  it('lists host shares with session labels, distinct statuses, countdown, and live guest counts', async () => {
+    const now = Date.now()
+    const shares = [
+      { id: 'sh_active_0001', sessionKey: 'proj/active.jsonl', mode: 'viewer' as const, needPass: false, exp: now + 60_000, createdAt: now, guestCount: 2 },
+      { id: 'sh_expired_001', sessionKey: 'proj/expired.jsonl', mode: 'operator' as const, needPass: true, exp: now - 1_000, createdAt: now - 10_000, guestCount: 0 },
+      { id: 'sh_revoked_001', sessionKey: 'proj/revoked.jsonl', mode: 'viewer' as const, needPass: false, exp: now + 60_000, createdAt: now - 20_000, revokedAt: now - 500, guestCount: 0 },
+    ]
+    const conn = {
+      online: true,
+      subscribeState: (listener: (state: string) => void) => { listener('online'); return () => undefined },
+      request: async (method: string) => method === 'share.list'
+        ? { shares }
+        : { sessions: shares.map((share, index) => ({ sessionKey: share.sessionKey, title: ['Active session', 'Expired session', 'Revoked session'][index] })) },
+    } as unknown as import('../transport/host-connection').HostConnection
+    render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('Active session')).toBeTruthy())
+    expect(screen.getByText(/Hết hạn sau/)).toBeTruthy()
+    expect(screen.getByText('Khách đang kết nối: 2')).toBeTruthy()
+    expect(screen.getByText('Đang hoạt động')).toBeTruthy()
+    expect(screen.getByText('Hết hạn')).toBeTruthy()
+    expect(screen.getByText('Đã thu hồi')).toBeTruthy()
+  })
+
+  it('requires inline revoke confirmation; cancel is inert and success refreshes the row', async () => {
+    const now = Date.now()
+    let revokedAt: number | undefined
+    const share = { id: 'sh_confirm_001', sessionKey, mode: 'viewer' as const, needPass: false, exp: now + 120_000, createdAt: now, guestCount: 1 }
+    const calls: string[] = []
+    const conn = {
+      online: true,
+      subscribeState: (listener: (state: string) => void) => { listener('online'); return () => undefined },
+      request: async (method: string) => {
+        calls.push(method)
+        if (method === 'share.list') return { shares: [{ ...share, ...(revokedAt === undefined ? {} : { revokedAt }) }] }
+        if (method === 'share.revoke') { revokedAt = Date.now(); return { ok: true } }
+        return { sessions: [{ sessionKey, title: 'Current session' }] }
+      },
+    } as unknown as import('../transport/host-connection').HostConnection
+    render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('Current session')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
+    expect(screen.getByRole('group', { name: 'Xác nhận thu hồi Current session' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Huỷ' }))
+    expect(calls).not.toContain('share.revoke')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
+    await waitFor(() => expect(screen.getByText('Đã thu hồi')).toBeTruthy())
+    expect(calls).toContain('share.revoke')
+    expect(screen.queryByRole('button', { name: 'Thu hồi' })).toBeNull()
+  })
+
+  it('shows revoke failures on the affected share row', async () => {
+    const now = Date.now()
+    const share = { id: 'sh_error_001', sessionKey, mode: 'viewer' as const, needPass: false, exp: now + 120_000, createdAt: now, guestCount: 0 }
+    const conn = {
+      online: true,
+      subscribeState: (listener: (state: string) => void) => { listener('online'); return () => undefined },
+      request: async (method: string) => {
+        if (method === 'share.list') return { shares: [share] }
+        if (method === 'share.revoke') throw new Error('revoke denied')
+        return { sessions: [{ sessionKey, title: 'Current session' }] }
+      },
+    } as unknown as import('../transport/host-connection').HostConnection
+    render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('Current session')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('revoke denied'))
   })
 })

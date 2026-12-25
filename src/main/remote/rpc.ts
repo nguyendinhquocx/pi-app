@@ -9,7 +9,7 @@ import type { HubClient, SessionHub } from './session-hub'
 import { BridgeClientError } from './tui-bridge-client'
 import { TUI_INJECT_FEATURE, type TurnRouter } from './turn-router'
 import type { UiRouter } from './ui-router'
-import type { ShareRecord } from './share-store'
+import type { ShareRecord, ShareSummary } from './share-store'
 
 /** Folder listings beyond this are cut (the phone shows a search hint instead). */
 const FILE_LIST_MAX = 1000
@@ -41,6 +41,8 @@ export type RpcContext = {
   isShareActive?: (shareId: string) => boolean
   /** Optional clock seam for bounded per-connection violation windows. */
   now?: () => number
+  /** Host operator share management; revoke must route through the gateway to kick live guests. */
+  shares?: { list(): ShareSummary[]; revoke(shareId: string): boolean }
 }
 
 /** Per-connection remote terminals: only the opener drives them; closed on disconnect. */
@@ -355,6 +357,14 @@ export class RemoteRpc {
         port.notifySettingsChanged('cacheWarming')
         return { mode }
       },
+      'share.list': async () => {
+        if (!ctx.shares) throw new RpcFail('not_supported', 'share management is unavailable')
+        return { shares: ctx.shares.list() }
+      },
+      'share.revoke': async (_c, p) => {
+        if (!ctx.shares) throw new RpcFail('not_supported', 'share management is unavailable')
+        return { ok: ctx.shares.revoke(p.shareId) }
+      },
       'session.rename': async (_c, p) => {
         const { entry, projectId } = await hub.authorize(p.sessionKey)
         const title = await this.mutation(p.sessionKey, () => port.renameSession(entry.sessionFile, p.title, projectId))
@@ -589,6 +599,8 @@ export class RemoteRpc {
       throw new RpcFail('not_supported', `unknown method ${method}`)
     }
     const def = REMOTE_METHODS[method]
+    // Share management is never part of the guest surface, including operator-mode guests.
+    if (guestShare && method.startsWith('share.')) this.guestScopeViolation(caller, 'share management is not available to guests')
     if (guestShare && !GUEST_SHARED_METHODS.has(method) && !(guestShare.mode === 'operator' && GUEST_EDIT_METHODS.has(method))) {
       this.guestScopeViolation(caller, 'method is not available to guests')
     }

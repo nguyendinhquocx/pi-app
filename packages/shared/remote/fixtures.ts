@@ -316,6 +316,11 @@ const methodSamples: Samples = {
   'capability.set': { params: { sessionKey, id: 'pi-ui', on: true }, result: { enabled: ['pi-ui'] } },
   'settings.cacheWarming.get': { params: {}, result: { mode: 'streaming' } },
   'settings.cacheWarming.set': { params: { mode: 'idle' }, result: { mode: 'idle' } },
+  'share.list': {
+    params: {},
+    result: { shares: [{ id: 'share_1', sessionKey, mode: 'operator', needPass: true, exp: 1791205800000, createdAt: 1791100000000, lastUsedAt: 1791150000000, guestCount: 2 }] },
+  },
+  'share.revoke': { params: { shareId: 'share_1' }, result: { ok: true } },
   'ui.respond': { params: { id: 'u6', result: { cancelled: false, answers: [] } }, result: { accepted: true } },
   'ui.cancel': { params: { id: 'u1' }, result: { accepted: false } },
   'ui.activity': { params: { id: 'u8', sessionKey }, result: { accepted: true } },
