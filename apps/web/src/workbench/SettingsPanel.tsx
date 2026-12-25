@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ShareSummary } from '@shared/remote'
 import type { HostConnection } from '../transport/host-connection'
 
@@ -68,16 +68,27 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
     return () => clearInterval(timer)
   }, [])
 
+  const generationRef = useRef(0)
+
   useEffect(() => {
     let disposed = false
     let inFlight = false
     let firstLoad = true
+    generationRef.current += 1
     if (!conn) {
       setShares(null)
       setError(null)
       setConfirmId(null)
+      setRevokingId(null)
+      setRowErrors({})
       return
     }
+    // Connection identity changed: never show the previous host's rows/errors under the new conn.
+    setShares(null)
+    setError(null)
+    setConfirmId(null)
+    setRevokingId(null)
+    setRowErrors({})
     const refresh = async () => {
       if (disposed || inFlight || !conn.online) return
       inFlight = true
@@ -111,20 +122,36 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
 
   const revoke = async (shareId: string) => {
     if (!conn || revokingId) return
+    const generation = generationRef.current
+    const targetConn = conn
     setRevokingId(shareId)
     setRowErrors((current) => { const next = { ...current }; delete next[shareId]; return next })
     try {
-      const result = await conn.request('share.revoke', { shareId })
+      const result = await targetConn.request('share.revoke', { shareId })
       if (!result.ok) throw new Error('Share không tồn tại hoặc đã được thu hồi.')
-      const listed = await conn.request('share.list', {})
-      const sessions = await conn.request('session.watchList', {}).catch(() => ({ sessions: [] }))
-      const labels = new Map(sessions.sessions.map((session) => [session.sessionKey, session.title]))
-      setShares(listed.shares.map((share) => ({ ...share, sessionLabel: labels.get(share.sessionKey) ?? fallbackSessionLabel(share.sessionKey) })))
+      if (generationRef.current !== generation) return
+      // Mutation succeeded server-side: reflect it immediately; report refresh problems separately.
+      setShares((current) => current?.map((share) => share.id === shareId ? { ...share, revokedAt: share.revokedAt ?? Date.now() } : share) ?? current)
       setConfirmId(null)
+      try {
+        const [listed, sessions] = await Promise.all([
+          targetConn.request('share.list', {}),
+          targetConn.request('session.watchList', {}).catch(() => ({ sessions: [] })),
+        ])
+        if (generationRef.current !== generation) return
+        const labels = new Map(sessions.sessions.map((session) => [session.sessionKey, session.title]))
+        setShares(listed.shares.map((share) => ({ ...share, sessionLabel: labels.get(share.sessionKey) ?? fallbackSessionLabel(share.sessionKey) })))
+      } catch (refreshError) {
+        if (generationRef.current === generation) {
+          setError(`Đã thu hồi share nhưng đồng bộ danh sách thất bại: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`)
+        }
+      }
     } catch (e) {
-      setRowErrors((current) => ({ ...current, [shareId]: e instanceof Error ? e.message : String(e) }))
+      if (generationRef.current === generation) {
+        setRowErrors((current) => ({ ...current, [shareId]: e instanceof Error ? e.message : String(e) }))
+      }
     } finally {
-      setRevokingId(null)
+      if (generationRef.current === generation) setRevokingId(null)
     }
   }
 

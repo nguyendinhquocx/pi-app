@@ -43,11 +43,17 @@ describe('web guest share context', () => {
     expect(parseShareFragment(new URL(encodeShareLink({ ...offer, endpoints: ['ws://example.com:47900'] })).hash, 1, { secure: true })).toMatchObject({ kind: 'error', code: 'no_endpoint' })
   })
 
-  it('shows the missing-context condition in a fresh tab using only a non-secret expiry marker', () => {
-    markGuestTab(2_000, localStorage)
-    expect(guestTabNeedsOriginalLink(localStorage, 1_000)).toBe(true)
-    expect(guestTabNeedsOriginalLink(localStorage, 2_001)).toBe(false)
+  it('scopes the missing-context marker to the tab (sessionStorage), never the whole origin', () => {
+    markGuestTab(2_000, sessionStorage)
+    expect(guestTabNeedsOriginalLink(sessionStorage, 1_000)).toBe(true)
+    expect(guestTabNeedsOriginalLink(sessionStorage, 2_001)).toBe(false)
     expect(localStorage.getItem('li-web-guest-tab-marker')).toBeNull()
+    // Defaults are tab-scoped too: a fresh tab (empty sessionStorage) must not see the marker.
+    markGuestTab(2_000)
+    expect(guestTabNeedsOriginalLink(sessionStorage, 1_000)).toBe(true)
+    expect(guestTabNeedsOriginalLink(localStorage, 1_000)).toBe(false)
+    sessionStorage.clear()
+    expect(guestTabNeedsOriginalLink(sessionStorage, 1_000)).toBe(false)
   })
 
   it('clears an expired stored offer and rejects malformed tab state', () => {

@@ -36,7 +36,7 @@ export function registerRemoteHandlers(): void {
       mode: z.enum(['viewer', 'operator']),
       pass: z.string().min(1).max(1024).optional(),
       expMinutes: z.number().int().min(5).max(7 * 24 * 60),
-    }).superRefine((req, ctx) => {
+    }).strict().superRefine((req, ctx) => {
       if (req.mode === 'operator' && !req.pass) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pass'], message: 'pass_required' })
       }
@@ -46,5 +46,5 @@ export function registerRemoteHandlers(): void {
     }),
     async (req) => createRemoteShare(req),
   )
-  registerHandlerWithSchema('ipc:remote.shares.revoke', z.object({ id: z.string().min(1).max(64) }), async (req) => revokeRemoteShare(req.id))
+  registerHandlerWithSchema('ipc:remote.shares.revoke', z.object({ id: z.string().min(1).max(64) }).strict(), async (req) => revokeRemoteShare(req.id))
 }

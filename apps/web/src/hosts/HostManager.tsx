@@ -314,6 +314,9 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     setGuestStatus({ kind: 'error', message })
   }, [stopGuestConnection])
 
+  const guestStatusRef = useRef(guestStatus)
+  guestStatusRef.current = guestStatus
+
   const connectGuest = useCallback(async (explicit = false, passOverride?: string, fromIndex = 0, existingAttempt?: number) => {
     if (guestEntry?.kind !== 'offer') return
     const offer = guestEntry.offer
@@ -330,6 +333,12 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     }
     const attempt = existingAttempt ?? ++guestAttemptRef.current
     if (guestStartingRef.current) return
+    // An explicit Connect resumes at the permission-gated candidate that stopped us,
+    // and only that candidate counts as explicit — async failover to a LAN candidate
+    // must stop at the LNA gate again instead of inheriting the earlier gesture.
+    const resumeStatus = guestStatusRef.current
+    const resumeIndex = explicit && resumeStatus.kind === 'permission' ? candidates.indexOf(resumeStatus.endpoint) : -1
+    const startIndex = fromIndex > 0 ? fromIndex : Math.max(0, resumeIndex)
 
     const startCandidate = async (index: number): Promise<void> => {
       if (attempt !== guestAttemptRef.current || guestEntry?.kind !== 'offer') return
@@ -345,7 +354,7 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
         if (needsLna) {
           permission = await queryLocalNetworkPermission()
           if (attempt !== guestAttemptRef.current) return
-          if (permission === 'denied' || (!explicit && permission !== 'granted')) {
+          if (permission === 'denied' || (!(explicit && index === startIndex) && permission !== 'granted')) {
             const message = permission === 'denied'
               ? 'Quyền “Mạng cục bộ” đang bị chặn. Cho phép truy cập mạng cục bộ trong cài đặt trang, rồi bấm Kết nối.'
               : permission === 'prompt'
@@ -446,7 +455,7 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
       }
     }
 
-    await startCandidate(fromIndex)
+    await startCandidate(startIndex)
   }, [endGuestContext, guestEntry, guestPass, socketFactory])
 
   const onGuestError = useCallback((code: string, message?: string) => {

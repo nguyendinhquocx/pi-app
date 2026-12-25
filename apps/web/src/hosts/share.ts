@@ -46,12 +46,14 @@ export function saveGuestOffer(offer: ShareOffer, storage: Pick<Storage, 'setIte
   storage.setItem(GUEST_OFFER_STORAGE_KEY, JSON.stringify(ShareOfferSchema.parse(offer)))
 }
 
-/** A non-secret expiry marker lets a fresh tab explain why the scrubbed URL cannot re-handshake. */
-export function markGuestTab(exp: number, storage: Pick<Storage, 'setItem'> = localStorage): void {
+/** Tab-scoped non-secret expiry marker: only THIS tab (same-tab reload on the scrubbed URL)
+ * treats a missing stored offer as a guest-recovery case. Fresh tabs have an empty
+ * sessionStorage and restore paired hosts normally — never block operator entry. */
+export function markGuestTab(exp: number, storage: Pick<Storage, 'setItem'> = sessionStorage): void {
   storage.setItem(GUEST_TAB_MARKER_KEY, String(exp))
 }
 
-export function guestTabNeedsOriginalLink(storage: Pick<Storage, 'getItem' | 'removeItem'> = localStorage, now = Date.now()): boolean {
+export function guestTabNeedsOriginalLink(storage: Pick<Storage, 'getItem' | 'removeItem'> = sessionStorage, now = Date.now()): boolean {
   try {
     const raw = storage.getItem(GUEST_TAB_MARKER_KEY)
     if (!raw) return false
@@ -66,7 +68,7 @@ export function guestTabNeedsOriginalLink(storage: Pick<Storage, 'getItem' | 're
   }
 }
 
-export function clearGuestTabMarker(storage: Pick<Storage, 'removeItem'> = localStorage): void {
+export function clearGuestTabMarker(storage: Pick<Storage, 'removeItem'> = sessionStorage): void {
   try { storage.removeItem(GUEST_TAB_MARKER_KEY) } catch { /* private mode / unavailable storage */ }
 }
 

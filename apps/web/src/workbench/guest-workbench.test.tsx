@@ -71,9 +71,22 @@ describe('guest Workbench lock', () => {
       localStorage.setItem(LAYOUT_KEY, JSON.stringify({ railOpen: true, railWidth: 400, inspectorOpen: true, inspectorWidth: 380 }))
       seedGuestStore()
       const methods: string[] = []
-      const conn = { ...baseConn, request: async (method: string) => { methods.push(method); return (baseConn.request as unknown as (m: string) => Promise<unknown>)(method) } } as unknown as HostConnection
+      let openCalls = 0
+      let openSettled = false
+      const conn = {
+        ...baseConn,
+        openSessionTracked: async () => {
+          openCalls += 1
+          const result = await (baseConn.openSessionTracked as unknown as () => Promise<unknown>)()
+          openSettled = true
+          return result
+        },
+        request: async (method: string) => { methods.push(method); return (baseConn.request as unknown as (m: string) => Promise<unknown>)(method) },
+      } as unknown as HostConnection
       render(<Workbench connections={[{ hostId: 'guest_host', conn }]} guest={{ sessionKey: SESSION_KEY, sessionLabel: 'Shared session', mode: 'viewer' }} />)
       await waitFor(() => expect(screen.getByText('Shared session')).toBeTruthy())
+      await waitFor(() => expect(openSettled).toBe(true))
+      expect(openCalls).toBe(1)
       expect(document.querySelector('#session-rail')).toBeNull()
       expect(document.querySelector('.inspector')).toBeNull()
       expect(document.querySelector('.rail-sep, .inspector-sep')).toBeNull()

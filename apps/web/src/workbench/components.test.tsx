@@ -1055,4 +1055,51 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('revoke denied'))
   })
+
+  it('clears the previous host shares when the connection identity changes', async () => {
+    const now = Date.now()
+    const shareA = { id: 'sh_a_001', sessionKey, mode: 'viewer' as const, needPass: false, exp: now + 120_000, createdAt: now, guestCount: 1 }
+    const connA = {
+      online: true,
+      subscribeState: (listener: (state: string) => void) => { listener('online'); return () => undefined },
+      request: async (method: string) => method === 'share.list'
+        ? { shares: [shareA] }
+        : { sessions: [{ sessionKey, title: 'Host A session' }] },
+    } as unknown as import('../transport/host-connection').HostConnection
+    const { rerender } = render(<SettingsPanel hostId="a" conn={connA} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('Host A session')).toBeTruthy())
+    const connB = {
+      online: false,
+      subscribeState: () => () => undefined,
+      request: async () => { throw new Error('host B must not load yet') },
+    } as unknown as import('../transport/host-connection').HostConnection
+    rerender(<SettingsPanel hostId="b" conn={connB} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
+    expect(screen.queryByText('Host A session')).toBeNull()
+  })
+
+  it('marks a share revoked when revoke succeeds even if the following refresh fails', async () => {
+    const now = Date.now()
+    const share = { id: 'sh_sync_001', sessionKey, mode: 'viewer' as const, needPass: false, exp: now + 120_000, createdAt: now, guestCount: 0 }
+    let listCalls = 0
+    const conn = {
+      online: true,
+      subscribeState: (listener: (state: string) => void) => { listener('online'); return () => undefined },
+      request: async (method: string) => {
+        if (method === 'share.list') {
+          listCalls += 1
+          if (listCalls > 1) throw new Error('list unavailable')
+          return { shares: [share] }
+        }
+        if (method === 'share.revoke') return { ok: true }
+        return { sessions: [{ sessionKey, title: 'Current session' }] }
+      },
+    } as unknown as import('../transport/host-connection').HostConnection
+    render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
+    await waitFor(() => expect(screen.getByText('Current session')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
+    await waitFor(() => expect(screen.getByText('Đã thu hồi')).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('đồng bộ danh sách thất bại'))
+    expect(screen.queryByRole('button', { name: 'Thu hồi' })).toBeNull()
+  })
 })
