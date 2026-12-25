@@ -279,20 +279,20 @@ export class UiRouter {
   }
 
   /** Authenticated remote response. `authorizedSessionKey` is checked again against the route. */
-  async respondFromRemote(response: UiResponse, authorizedSessionKey?: string, source?: UiSource): Promise<UiRouteAck> {
+  async respondFromRemote(response: UiResponse, authorizedSessionKey?: string, source?: UiSource, guard?: () => void | Promise<void>): Promise<UiRouteAck> {
     const found = this.find(response.id, authorizedSessionKey ?? response.sessionKey, source ?? (authorizedSessionKey ? undefined : 'worker'))
     if (!found) return this.tuiTombstoneAck(response.id, authorizedSessionKey ?? response.sessionKey)
     if (authorizedSessionKey && normalizeSessionFileKey(authorizedSessionKey) !== found.record.request.sessionKey) return { accepted: false, status: 'unauthorized' }
     if (found.record.source === 'worker') return { accepted: this.respond(response) }
-    return this.submitTui(found.key, found.record, response)
+    return this.submitTui(found.key, found.record, response, guard)
   }
 
-  async cancelFromRemote(id: string, sessionKey?: string, submissionId?: string, source?: UiSource): Promise<UiRouteAck> {
+  async cancelFromRemote(id: string, sessionKey?: string, submissionId?: string, source?: UiSource, guard?: () => void | Promise<void>): Promise<UiRouteAck> {
     const found = this.find(id, sessionKey, source ?? (sessionKey ? undefined : 'worker'))
     if (!found) return this.tuiTombstoneAck(id, sessionKey)
     if (found.record.source === 'worker') return { accepted: this.cancel(id, sessionKey) }
     if (!sessionKey || !submissionId || normalizeSessionFileKey(sessionKey) !== found.record.request.sessionKey) return { accepted: false, status: 'unauthorized' }
-    return this.submitTui(found.key, found.record, { id, sessionKey, submissionId, cancelled: true })
+    return this.submitTui(found.key, found.record, { id, sessionKey, submissionId, cancelled: true }, guard)
   }
 
   /** Desktop IPC is an internal route: source lookup happens in main, never in renderer. */
@@ -331,7 +331,7 @@ export class UiRouter {
     }
   }
 
-  async activity(id: string, sessionKey: string): Promise<boolean> {
+  async activity(id: string, sessionKey: string, guard?: () => void | Promise<void>): Promise<boolean> {
     const found = this.find(id, sessionKey, 'tui-owner')
     if (!found || !found.record.binding || !found.record.sessionFile || !this.ownerBridge) return false
     const record = found.record
@@ -342,7 +342,7 @@ export class UiRouter {
     if (record.lastActivityAt !== undefined && now - record.lastActivityAt < 5000) return false
     record.lastActivityAt = now
     try {
-      return await this.ownerBridge.activityUi(sessionFile, id, binding)
+      return await this.ownerBridge.activityUi(sessionFile, id, binding, guard)
     } catch {
       return false
     }
@@ -374,7 +374,7 @@ export class UiRouter {
     return this.find(id, sessionKey)?.record.state
   }
 
-  private async submitTui(key: string, record: PendingUiRecord, response: UiResponse): Promise<UiRouteAck> {
+  private async submitTui(key: string, record: PendingUiRecord, response: UiResponse, guard?: () => void | Promise<void>): Promise<UiRouteAck> {
     const sessionKey = record.request.sessionKey
     if (record.state === 'RESOLVED') return { accepted: false, status: 'already_answered' }
     const responseSessionKey = response.sessionKey
@@ -421,6 +421,7 @@ export class UiRouter {
       submissionId: response.submissionId,
       binding,
       ...(submissionConnectionId ? { connectionId: submissionConnectionId } : {}),
+      ...(guard ? { authorize: guard } : {}),
       result,
     }).then((ack): UiRouteAck => {
       if (record.submission !== submittedRecord || record.inFlight !== submit) return { accepted: false, status: 'unknown_state' }

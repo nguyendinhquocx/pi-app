@@ -25,6 +25,8 @@ export type RemoteStoredConfig = {
   devices: DeviceRecord[]
   /** Workspace paths remote clients may see and create sessions in. */
   projects: string[]
+  /** Public hostname admitted only through a loopback proxy on `/ws` (guest-share lane). */
+  publicEndpoint?: string
   /** Legacy persisted Serve hint; the Electron adapter now reports only the active verified Serve route. */
   serve?: {
     hostname: string
@@ -41,6 +43,14 @@ const STORAGE_KEY = 'remote'
 export type PairResult = 'ok' | 'pair_expired' | 'pair_used' | 'unpaired'
 
 const randomId = (prefix: string, bytes = 9) => `${prefix}_${base64UrlEncode(randomBytes(bytes))}`
+
+/** Accept a DNS hostname only; reject URLs, ports, path fragments and malformed config values. */
+function normalizePublicEndpoint(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const hostname = value.trim().replace(/\.$/, '').toLowerCase()
+  if (!/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(hostname)) return undefined
+  return hostname
+}
 
 /** Constant-time compare that tolerates length mismatches (raw `timingSafeEqual` RangeErrors on them). Shared with the admin plane. */
 export function sameSecret(a: string, b: string): boolean {
@@ -62,6 +72,7 @@ export class AuthStore {
     private readonly now: () => number = Date.now,
   ) {
     const raw = port.storage.get(STORAGE_KEY) as Partial<RemoteStoredConfig> | undefined
+    const publicEndpoint = normalizePublicEndpoint(raw?.publicEndpoint)
     this.cfg = {
       enabled: raw?.enabled === true,
       port: typeof raw?.port === 'number' && raw.port > 0 && raw.port < 65536 ? raw.port : DEFAULT_REMOTE_PORT,
@@ -69,6 +80,7 @@ export class AuthStore {
       ...(typeof raw?.hostKeySealed === 'string' ? { hostKeySealed: raw.hostKeySealed } : {}),
       devices: Array.isArray(raw?.devices) ? raw.devices.filter((d) => d && typeof d.pub === 'string' && typeof d.id === 'string') : [],
       projects: Array.isArray(raw?.projects) ? raw.projects.filter((p): p is string => typeof p === 'string') : [],
+      ...(publicEndpoint ? { publicEndpoint } : {}),
       ...(raw?.serve && typeof raw.serve === 'object' && typeof (raw.serve as { hostname?: unknown }).hostname === 'string'
         ? (() => {
             const serveRaw = raw.serve as { hostname: string; tcpPort?: unknown }

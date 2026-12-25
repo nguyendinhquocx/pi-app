@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { REMOTE_EVENTS } from '../events'
 import { messageFixtures } from '../fixtures'
-import { makeErr, makeEvt, makeOk, makePing, makeReq, parseFrame } from '../frames'
+import { HsErrSchema, makeErr, makeEvt, makeOk, makePing, makeReq, parseFrame, RpcErrorSchema } from '../frames'
 import { REMOTE_METHODS, isRemoteMethod, roleAllows } from '../methods'
 import { TurnPatchSchema, TurnSchema } from '../timeline'
 import { UiRequestSchema } from '../ui'
@@ -39,6 +39,15 @@ describe('remote protocol schemas', () => {
     expect(TurnPatchSchema.safeParse({ op: 'nope', seq: 1 }).success).toBe(false)
     expect(UiRequestSchema.safeParse({ id: 'x', sessionKey: 's', method: 'custom', kind: 'other' }).success).toBe(false)
     expect(REMOTE_METHODS['turn.send'].params.safeParse({ sessionKey: 's', text: '', mode: 'prompt', clientMessageId: 'abcdefgh' }).success).toBe(false)
+  })
+
+  it('parses share handshake failures and post-handshake revoke/expiry RPC errors', () => {
+    for (const code of ['share_invalid', 'share_expired', 'share_revoked', 'share_pass_required', 'share_rate_limited'] as const) {
+      expect(HsErrSchema.safeParse({ t: 'hs_err', code }).success).toBe(true)
+    }
+    for (const code of ['share_expired', 'share_revoked'] as const) {
+      expect(RpcErrorSchema.safeParse({ code, message: 'share no longer active', retryable: false }).success).toBe(true)
+    }
   })
 
   it('builds and parses envelopes', () => {

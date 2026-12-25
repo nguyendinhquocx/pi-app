@@ -1,4 +1,4 @@
-import { isAllowedEndpoint } from '@shared/remote'
+import { isAllowedEndpoint, isPrivateHost } from '@shared/remote'
 
 /** LiX desktop default gateway port (spec constant) — a wss URL pinning it is the raw lane. */
 const DEFAULT_GATEWAY_PORT = 47900
@@ -73,8 +73,48 @@ function serveScore(e: string): number {
   return 0.5
 }
 
-export function chooseEndpoint(endpoints: readonly string[], policy: EndpointPolicy): EndpointChoice {
-  const valid = [...endpoints].filter(isAllowedEndpoint).sort(rank)
+function isPrivateMappedIpv4(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  const match = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host)
+  if (!match) return false
+  const high = Number.parseInt(match[1], 16)
+  const low = Number.parseInt(match[2], 16)
+  return isPrivateHost(`${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`)
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '')
+  return host === 'localhost' || host.endsWith('.localhost') || host === 'local' || host.endsWith('.local')
+}
+
+function isAllowedShareEndpoint(endpoint: string): boolean {
+  // Bare trailing '?'/'#' parse to empty search/hash under WHATWG URL — check the raw string.
+  if (endpoint.includes('?') || endpoint.includes('#')) return false
+  if (isAllowedEndpoint(endpoint)) return true
+  try {
+    const url = new URL(endpoint)
+    return (
+      url.protocol === 'wss:' &&
+      url.pathname === '/ws' &&
+      !url.search &&
+      !url.hash &&
+      !url.username &&
+      !url.password &&
+      !isPrivateHost(url.hostname) &&
+      !isPrivateMappedIpv4(url.hostname) &&
+      !isLocalHostname(url.hostname)
+    )
+  } catch {
+    return false
+  }
+}
+
+function chooseEndpointWithGuard(
+  endpoints: readonly string[],
+  policy: EndpointPolicy,
+  allowed: (endpoint: string) => boolean,
+): EndpointChoice {
+  const valid = [...endpoints].filter(allowed).sort(rank)
   const wss = valid.find((e) => e.startsWith('wss:')) ?? null
   const best = wss ? valid.filter((e) => e.startsWith('wss:')).sort((a, b) => serveScore(a) - serveScore(b))[0] : null
   if (policy.secure) {
@@ -84,4 +124,14 @@ export function chooseEndpoint(endpoints: readonly string[], policy: EndpointPol
   const first = valid[0]
   if (first) return { ok: true, endpoint: first }
   return { ok: false, reason: 'no_valid_endpoint' }
+}
+
+/** Pair/device path: public hosts remain rejected. */
+export function chooseEndpoint(endpoints: readonly string[], policy: EndpointPolicy): EndpointChoice {
+  return chooseEndpointWithGuard(endpoints, policy, isAllowedEndpoint)
+}
+
+/** Share-offer path only: also permits public WSS endpoints whose exact path is `/ws`. */
+export function chooseShareEndpoint(endpoints: readonly string[], policy: EndpointPolicy): EndpointChoice {
+  return chooseEndpointWithGuard(endpoints, policy, isAllowedShareEndpoint)
 }

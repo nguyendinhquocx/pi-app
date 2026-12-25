@@ -5,6 +5,7 @@ import { z } from 'zod'
 export const PAIR_LINK_PREFIX = 'pidesk://pair#'
 /** Browser pairing entry (static PWA): same payload after the fragment marker. */
 export const WEB_PAIR_LINK_BASE = 'https://li.quoc.app/#pair='
+export const WEB_SHARE_LINK_BASE = 'https://li.quoc.app/#s='
 export const PAIR_TOKEN_TTL_MS = 5 * 60_000
 
 export const PairOfferSchema = z
@@ -19,6 +20,28 @@ export const PairOfferSchema = z
   })
   .strict()
 export type PairOffer = z.infer<typeof PairOfferSchema>
+
+export const ShareOfferSchema = z
+  .object({
+    v: z.literal(1),
+    hostId: z.string().min(1),
+    hostName: z.string(),
+    hostPub: z.string().min(1),
+    endpoints: z.array(z.string().min(1)).min(1),
+    shareId: z.string().min(1),
+    shareToken: z.string().min(16),
+    sessionKey: z.string().min(1),
+    mode: z.enum(['viewer', 'operator']),
+    needPass: z.boolean(),
+    exp: z.number().int(),
+    sessionLabel: z.string(),
+  })
+  .strict()
+  .refine((offer) => offer.mode !== 'operator' || offer.needPass, {
+    message: 'operator shares require a pass',
+    path: ['needPass'],
+  })
+export type ShareOffer = z.infer<typeof ShareOfferSchema>
 
 export function base64UrlEncode(bytes: Uint8Array): string {
   let bin = ''
@@ -52,6 +75,24 @@ export function decodePairLink(text: string): PairOffer | null {
   if (payload === null) return null
   const json = new TextDecoder('utf-8', { fatal: true }).decode(base64UrlDecode(payload))
   return PairOfferSchema.parse(JSON.parse(json))
+}
+
+export function encodeShareLink(offer: ShareOffer): string {
+  return WEB_SHARE_LINK_BASE + base64UrlEncode(new TextEncoder().encode(JSON.stringify(ShareOfferSchema.parse(offer))))
+}
+
+/** Returns null for non-share links; a matching but malformed share link throws like decodePairLink. */
+export function decodeShareLink(text: string): ShareOffer | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith(WEB_SHARE_LINK_BASE)) return null
+  const payload = trimmed.slice(WEB_SHARE_LINK_BASE.length)
+  // Canonical payloads are unpadded base64url (encodeShareLink strips '+', '/', '=').
+  // Reject standard-alphabet/padded/whitespace spellings instead of letting atob forgive them.
+  if (!/^[A-Za-z0-9_-]+$/.test(payload) || payload.length % 4 === 1) {
+    throw new Error('invalid share link payload')
+  }
+  const json = new TextDecoder('utf-8', { fatal: true }).decode(base64UrlDecode(payload))
+  return ShareOfferSchema.parse(JSON.parse(json))
 }
 
 function ipv4Parts(host: string): number[] | null {

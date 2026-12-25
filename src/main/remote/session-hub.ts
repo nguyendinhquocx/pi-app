@@ -15,13 +15,15 @@ import { capLines, parsePiDiff, parseUnifiedDiff, type ParsedDiffFile } from './
 import { outputText } from './render-node'
 import { registerExternalChangeTarget, externalWatchTrace, type ExternalChangeResult, type SessionFileChangeSignal } from './session-file-watcher'
 import { canonicalTranscriptPathHashSync } from './tui-bridge-client'
-import { isTuiPromptInjectEnabled } from './turn-router'
+import { extractImagePaths, isTuiPromptInjectEnabled } from './turn-router'
 import { resolveActiveAgentDir } from '../agent-dir'
 import type { UiRouter } from './ui-router'
 
 /** A connected, authenticated remote client as the hub sees it. */
 export interface HubClient {
   readonly id: string
+  /** Set only for guest-share connections; used to keep all hub fan-out session-scoped. */
+  readonly shareId?: string
   /** Capabilities negotiated by this exact connection in host.hello. */
   uiKinds?: readonly string[]
   sendEvent(event: RemoteEvent, payload: unknown): void
@@ -135,6 +137,20 @@ export function uiPreview(req: UiRequest): string {
     default:
       return req.title
   }
+}
+
+/** Prompt attachment paths can be images or text files; client-generated spaced paths are quoted. */
+function attachmentRefsFromText(text: string): Set<string> {
+  const refs = new Set(extractImagePaths(text))
+  for (const match of text.matchAll(/"([^"\r\n]*pi-clipboard-[^"\r\n]*)"/g)) {
+    const path = match[1].replace(/^@/, '').trim()
+    if (path) refs.add(path)
+  }
+  for (const match of text.matchAll(/\S*pi-clipboard-\S*/g)) {
+    const path = match[0].replace(/^@/, '').replace(/[),;!?]+$/, '')
+    if (path) refs.add(path)
+  }
+  return refs
 }
 
 // ── Writer-owner resolution (spec C / T5, display hint only) ──
@@ -428,8 +444,11 @@ export class SessionHub {
     private readonly ui: UiRouter,
     private readonly allowedProjects: () => string[],
     private readonly now: () => number = Date.now,
-    /** Writer-owner signal root (spec C/T5); defaults to the active agent dir, resolved lazily once. */
-    private readonly ownerOpts: { agentDir?: () => string } = {},
+    /** Writer-owner signal root and optional gateway event-scope seam. */
+    private readonly ownerOpts: {
+      agentDir?: () => string
+      eventAllowed?: (client: HubClient, sessionKey: string) => boolean
+    } = {},
   ) {
     this.unregisterExternalTarget = registerExternalChangeTarget({
       observedSessionFiles: () => {
@@ -788,7 +807,10 @@ export class SessionHub {
     const patches = bodies.map((b) => ({ ...b, seq: ++entry.seq }) as TurnPatch)
     entry.ring.push(...patches)
     if (entry.ring.length > RING_MAX) entry.ring.splice(0, entry.ring.length - RING_MAX)
-    for (const c of entry.subscribers) c.queuePatches(entry.key, patches)
+    for (const c of entry.subscribers) {
+      if (this.ownerOpts.eventAllowed && !this.ownerOpts.eventAllowed(c, entry.key)) continue
+      c.queuePatches(entry.key, patches)
+    }
     this.applyToBaseline(entry, bodies)
   }
 
@@ -1409,7 +1431,9 @@ export class SessionHub {
         .filter(([, projectId]) => !filter.projectId || normalizeSessionFileKey(projectId) === normalizeSessionFileKey(filter.projectId))
         .map(([key]) => key)
       if (mine.length || gone.length) {
-        client.sendEvent('sessions.update', { sessions: mine, ...(gone.length ? { removed: gone } : {}) })
+        // Guest shares never subscribe to the workspace-wide session list; keep the hub fan-out
+        // safe even if a stale/legacy list subscription somehow survives on a guest connection.
+        if (!client.shareId) client.sendEvent('sessions.update', { sessions: mine, ...(gone.length ? { removed: gone } : {}) })
         externalWatchTrace('flush', `pushed ${mine.length} summaries + ${gone.length} removals to a list watcher`)
       }
     }
@@ -1539,10 +1563,11 @@ export class SessionHub {
   }
 
   /** Rewind the session, then have every viewer re-open it (its turns changed under them). */
-  async rewind(sessionKey: string, anchor: string): Promise<{ editorText?: string }> {
+  async rewind(sessionKey: string, anchor: string, beforeMutation?: () => void): Promise<{ editorText?: string }> {
     const { entry, projectId } = await this.authorize(sessionKey)
     if (entry.projector.sessionState.running) throw new RpcFail('busy', 'stop the run before rewinding')
     if (anchor.startsWith('live:')) throw new RpcFail('conflict', 'message is not saved yet')
+    beforeMutation?.()
     const r = await this.port.rewind(entry.sessionFile, anchor, projectId)
     this.branchMoved(entry)
     return r
@@ -1563,11 +1588,12 @@ export class SessionHub {
     return { branches: branchesFromTree(tree.rows, tree.leafId) }
   }
 
-  async switchBranch(sessionKey: string, leafId: string): Promise<Record<string, never>> {
+  async switchBranch(sessionKey: string, leafId: string, beforeMutation?: () => void): Promise<Record<string, never>> {
     const { entry, projectId } = await this.authorize(sessionKey)
     if (entry.projector.sessionState.running) throw new RpcFail('busy', 'stop the run before switching branches')
     const tree = await this.port.sessionTree(entry.sessionFile, projectId)
     if (!tree.rows.some((r) => r.id === leafId)) throw new RpcFail('not_found', 'branch not found')
+    beforeMutation?.()
     await this.port.switchBranch(entry.sessionFile, leafId, projectId)
     this.branchMoved(entry)
     return {}
@@ -1589,6 +1615,15 @@ export class SessionHub {
     if (idx < 0) throw new RpcFail('not_found', 'anchor not found')
     const start = Math.max(0, idx - limit)
     return { turns: turns.slice(start, idx), hasOlder: start > 0 }
+  }
+
+  /** A host attachment may be fetched by a guest only when its exact path appears in this timeline. */
+  async isAttachmentReferenced(sessionKey: string, path: string): Promise<boolean> {
+    const target = normalizeSessionFileKey(path)
+    if (!target) return false
+    const { entry, projectId } = await this.authorize(sessionKey)
+    const turns = this.mergedTurns(entry, await this.loadHistoryTurns(entry, projectId))
+    return turns.some((turn) => [...attachmentRefsFromText(turn.user.text)].some((ref) => normalizeSessionFileKey(ref) === target))
   }
 
   async toolDetail(sessionKey: string, toolCallId: string): Promise<{ node: import('@shared/remote').RenderNode; output?: string }> {

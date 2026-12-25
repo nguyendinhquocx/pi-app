@@ -49,6 +49,7 @@ describe('private hosts', () => {
     expect(isAllowedEndpoint('ws://192.168.1.23')).toBe(false)
     expect(isAllowedEndpoint('ws://8.8.8.8:47900')).toBe(false)
     expect(isAllowedEndpoint('wss://8.8.8.8')).toBe(false)
+    expect(isAllowedEndpoint('wss://li.quoc.app/ws')).toBe(false)
     expect(isAllowedEndpoint('ws://pc.tail1234.ts.net:47900')).toBe(true)
   })
 })

@@ -1,15 +1,17 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer } from 'ws'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
-import { base64UrlEncode, encodePairLink, encodeWebPairLink, isPrivateHost, type Role } from '@shared/remote'
+import { base64UrlEncode, encodePairLink, encodeShareLink, encodeWebPairLink, isPrivateHost, type Role } from '@shared/remote'
 import { AssetStore } from './assets'
 import { AuthStore, sameSecret, type DeviceRecord } from './auth-store'
 import { RemoteConnection } from './connection'
-import type { RemoteHostPort, RemoteTapSink } from './host-port'
+import { ShareStore } from './share-store'
+import type { HostSessionRow, RemoteHostPort, RemoteTapSink } from './host-port'
 import { RemoteRpc } from './rpc'
-import { SessionHub } from './session-hub'
+import { SessionHub, type HubClient } from './session-hub'
 import { setRemoteTapSink } from './tap'
 import { createPortTurnRouter, isTuiPromptInjectEnabled, TUI_INJECT_FEATURE, type TurnRouter, type TurnRouterDeps } from './turn-router'
 import { UiRouter } from './ui-router'
@@ -20,6 +22,11 @@ import { TuiOwnerSubscriptionManager } from './tui-ui-subscriptions'
 
 export const REMOTE_FEATURES = ['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps']
 const HANDSHAKE_FAILS_PER_MIN = 20
+export const GLOBAL_HANDSHAKES_PER_MIN = 120
+export const SHARE_FAIL_LIMIT = 3
+export const SHARE_FAIL_WINDOW_MS = 10 * 60_000
+export const MAX_GUESTS_PER_SHARE = 3
+export const SHARE_SWEEP_INTERVAL_MS = 30_000
 /**
  * Wall-clock budget for a Serve-route refresh inside an admin request (SPEC-2026-12-01). Pair-panel
  * clients time out at 3s (2s over SSH), so the answer must never wait on a slow probe; the probe
@@ -90,6 +97,29 @@ export function hostHeaderAllowed(host: string | undefined): boolean {
   const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase()
   if (!hostname) return false
   return isPrivateHost(hostname)
+}
+
+function hostNameFromHeader(host: string | undefined): string | undefined {
+  if (!host) return undefined
+  if (host.startsWith('[')) return /^\[([^\]]+)\](?::\d+)?$/.exec(host)?.[1]?.toLowerCase()
+  const match = /^([^:]+)(?::\d+)?$/.exec(host)
+  return match?.[1]?.replace(/\.$/, '').toLowerCase()
+}
+
+export function hostHeaderMatchesPublicEndpoint(host: string | undefined, publicEndpoint: string | undefined): boolean {
+  const hostname = hostNameFromHeader(host)
+  return !!hostname && !!publicEndpoint && hostname === publicEndpoint.toLowerCase().replace(/\.$/, '')
+}
+
+/** Public Host is admitted only when the proxy peer is loopback; Host alone never grants trust. */
+export function isPublicIngress(peerAddress: string, host: string | undefined, publicEndpoint: string | undefined): boolean {
+  return !!publicEndpoint && isLoopback(peerAddress) && hostHeaderMatchesPublicEndpoint(host, publicEndpoint)
+}
+
+/** Trust CF-Connecting-IP only on the already-validated public loopback-proxy lane. */
+export function rateLimitAddress(peerAddress: string, cfConnectingIp: string | undefined, publicIngress: boolean): string {
+  const forwarded = publicIngress ? cfConnectingIp?.trim() : undefined
+  return forwarded && isIP(forwarded) ? forwarded : peerAddress
 }
 
 /**
@@ -174,6 +204,7 @@ export function lanAddresses(interfaces = networkInterfaces()): string[] {
 
 export class RemoteGateway {
   readonly auth: AuthStore
+  readonly shares: ShareStore
   readonly ui: UiRouter
   readonly hub: SessionHub
   readonly tuiUiSubscriptions: TuiOwnerSubscriptionManager
@@ -184,24 +215,35 @@ export class RemoteGateway {
   private wss: WebSocketServer | null = null
   private listenError: string | undefined
   private readonly failures = new Map<string, { count: number; since: number }>()
+  private readonly shareFailures = new Map<string, { count: number; since: number }>()
+  private readonly shareConnections = new Map<string, Set<RemoteConnection>>()
+  private globalHandshakeWindow = { count: 0, since: 0 }
+  private shareSweepTimer: ReturnType<typeof setInterval> | null = null
+  private readonly shareSweepIntervalMs: number
 
   constructor(
     private readonly port: RemoteHostPort,
     private readonly now: () => number = Date.now,
-    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence']; agentDir?: () => string; bridgeClient?: BridgeClient } = {},
+    opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence']; agentDir?: () => string; bridgeClient?: BridgeClient; shareSweepIntervalMs?: number } = {},
   ) {
     this.auth = new AuthStore(port, now)
+    this.shares = new ShareStore(port, now)
+    this.shareSweepIntervalMs = opts.shareSweepIntervalMs ?? SHARE_SWEEP_INTERVAL_MS
     const bridge = opts.bridgeClient ?? getSharedBridgeClient()
     this.ui = new UiRouter(port, (event, payload, sessionKey) => {
       const source = payload && typeof payload === 'object' ? (payload as { source?: unknown }).source : undefined
       const subscribers = this.hub.subscribersOf(sessionKey)
       for (const c of subscribers) {
+        if (!this.guestSessionEventAllowed(c, sessionKey)) continue
         if (source === 'tui-owner' && !c.uiKinds?.includes('ask_user_question.v1')) continue
         c.sendEvent(event, payload)
       }
       this.hub.onUiChanged(sessionKey)
     }, bridge)
-    this.hub = new SessionHub(port, this.ui, () => this.allowedProjects(), now, { agentDir: opts.agentDir })
+    this.hub = new SessionHub(port, this.ui, () => this.allowedProjects(), now, {
+      agentDir: opts.agentDir,
+      eventAllowed: (client, sessionKey) => this.guestSessionEventAllowed(client, sessionKey),
+    })
     this.tuiUiSubscriptions = new TuiOwnerSubscriptionManager({
       bridge,
       ui: this.ui,
@@ -230,8 +272,18 @@ export class RemoteGateway {
       endpoints: () => this.endpoints(),
       ownerProtocol: () => this.port.hostStatus().ownerProtocol ?? null,
       webPairLink: () => this.webPairLink(),
+      getShare: (shareId) => this.shares.get(shareId),
+      isShareActive: (shareId) => this.isShareActive(shareId),
       turnRouter: opts.turnRouter ?? createPortTurnRouter(port, bridge, { resolveSessionFence: opts.resolveSessionFence }),
     })
+  }
+
+  /** Guests receive session events only while their share is active and only for its exact session. */
+  private guestSessionEventAllowed(client: HubClient, sessionKey: string): boolean {
+    if (!client.shareId) return true
+    const share = this.shares.get(client.shareId)
+    return !!share && this.shares.isActive(client.shareId) &&
+      normalizeSessionFileKey(share.sessionKey) === normalizeSessionFileKey(sessionKey)
   }
 
   /** Whitelisted projects the desktop still trusts. */
@@ -248,7 +300,10 @@ export class RemoteGateway {
       uiResolved: (id, by) => this.ui.onResolved(id, by),
       settingsChanged: (key, sessionFile) => {
         const sessionKey = sessionFile ? normalizeSessionFileKey(sessionFile) : undefined
-        for (const c of this.conns) if (c.ready) c.sendEvent('settings.changed', { key, ...(sessionKey ? { sessionKey } : {}) })
+        for (const c of this.conns) {
+          if (!c.ready || c.shareId) continue
+          c.sendEvent('settings.changed', { key, ...(sessionKey ? { sessionKey } : {}) })
+        }
       },
     }
   }
@@ -309,6 +364,9 @@ export class RemoteGateway {
     this.listenError = undefined
     this.server = server
     this.wss = wss
+    if (this.shareSweepTimer) clearInterval(this.shareSweepTimer)
+    this.shareSweepTimer = setInterval(() => this.sweepExpiredShares(), this.shareSweepIntervalMs)
+    this.shareSweepTimer.unref?.()
     setRemoteTapSink(this.sink)
     void this.tuiUiSubscriptions.start()
     this.port.log('info', `[remote] gateway listening on :${this.boundPort}`)
@@ -317,6 +375,8 @@ export class RemoteGateway {
   async stop(): Promise<void> {
     setRemoteTapSink(null)
     this.tuiUiSubscriptions.stop()
+    if (this.shareSweepTimer) clearInterval(this.shareSweepTimer)
+    this.shareSweepTimer = null
     for (const c of [...this.conns]) c.close(1001, 'gateway stopped')
     this.conns.clear()
     // suspend, NOT dispose: the hub (and its app-level rows-refresh + watcher target) must survive
@@ -353,8 +413,77 @@ export class RemoteGateway {
     else f.count++
   }
 
+  private recordShareFailure(shareId: string): void {
+    const f = this.shareFailures.get(shareId)
+    if (!f || this.now() - f.since >= SHARE_FAIL_WINDOW_MS) this.shareFailures.set(shareId, { count: 1, since: this.now() })
+    else f.count++
+  }
+
+  private shareRateLimited(shareId: string): boolean {
+    const f = this.shareFailures.get(shareId)
+    if (!f) return false
+    if (this.now() - f.since >= SHARE_FAIL_WINDOW_MS) {
+      this.shareFailures.delete(shareId)
+      return false
+    }
+    return f.count >= SHARE_FAIL_LIMIT
+  }
+
+  private consumeGlobalHandshakeSlot(): boolean {
+    if (this.now() - this.globalHandshakeWindow.since >= 60_000) this.globalHandshakeWindow = { count: 0, since: this.now() }
+    if (this.globalHandshakeWindow.count >= GLOBAL_HANDSHAKES_PER_MIN) return false
+    this.globalHandshakeWindow.count++
+    return true
+  }
+
+  private registerShareConnection(conn: RemoteConnection, shareId: string): boolean {
+    if (conn.shareId && conn.shareId !== shareId) return false
+    if (!this.shares.isActive(shareId)) return false
+    const connections = this.shareConnections.get(shareId) ?? new Set<RemoteConnection>()
+    if (connections.size >= MAX_GUESTS_PER_SHARE) return false
+    conn.shareId = shareId
+    connections.add(conn)
+    this.shareConnections.set(shareId, connections)
+    return true
+  }
+
+  private unregisterShareConnection(conn: RemoteConnection): void {
+    if (!conn.shareId) return
+    const connections = this.shareConnections.get(conn.shareId)
+    connections?.delete(conn)
+    if (!connections?.size) this.shareConnections.delete(conn.shareId)
+  }
+
+  private guestCount(shareId: string): number {
+    return this.shareConnections.get(shareId)?.size ?? 0
+  }
+
+  /** Synchronous active check exposed for the Task 3 dispatcher/side-effect recheck seam. */
+  isShareActive(shareId: string): boolean {
+    return this.shares.isActive(shareId)
+  }
+
+  /** Expired shares remain in storage for listing, but every live connection is closed on sweep. */
+  sweepExpiredShares(): number {
+    let kicked = 0
+    for (const shareId of this.shares.expiredIds()) {
+      const connections = this.shareConnections.get(shareId)
+      if (!connections) continue
+      for (const conn of [...connections]) {
+        kicked++
+        conn.close(4007, 'share_expired')
+      }
+    }
+    const cutoff = this.now() - SHARE_FAIL_WINDOW_MS
+    for (const [id, failure] of this.shareFailures) if (failure.since <= cutoff) this.shareFailures.delete(id)
+    return kicked
+  }
+
   private onUpgrade(wss: WebSocketServer, req: IncomingMessage, socket: Duplex, head: Buffer): void {
-    const ip = req.socket.remoteAddress ?? ''
+    const peerIp = req.socket.remoteAddress ?? ''
+    const isPublic = isPublicIngress(peerIp, req.headers.host, this.auth.config.publicEndpoint)
+    const cfConnectingIp = req.headers['cf-connecting-ip']
+    const ip = rateLimitAddress(peerIp, typeof cfConnectingIp === 'string' ? cfConnectingIp : undefined, isPublic)
     const path = (req.url ?? '').split('?')[0]
     // `/ws` is the canonical endpoint; `/` is accepted for the TLS-terminated TCP serve lane
     // (`wss://serve:8443` — TCP forwarding keeps whatever path the client used). A request to
@@ -369,11 +498,15 @@ export class RemoteGateway {
       socket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
       return
     }
-    if (!hostHeaderAllowed(req.headers.host)) {
+    if (!hostHeaderAllowed(req.headers.host) && !(isPublic && path === '/ws')) {
       socket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
       return
     }
-    if (this.rateLimited(ip)) {
+    if (isPublic && path !== '/ws') {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
+      return
+    }
+    if (this.rateLimited(ip) || !this.consumeGlobalHandshakeSlot()) {
       socket.end('HTTP/1.1 429 Too Many Requests\r\n\r\n')
       return
     }
@@ -384,8 +517,17 @@ export class RemoteGateway {
         rpc: this.rpc,
         port: this.port,
         hostName: () => this.port.hostName(),
+        isPublicIngress: isPublic,
+        shares: this.shares,
+        sessionExists: (sessionKey) => this.findShareSession(sessionKey).then((row) => !!row),
+        isShareActive: (shareId) => this.isShareActive(shareId),
+        isShareRateLimited: (shareId) => this.shareRateLimited(shareId),
+        onShareHandshakeFailure: (shareId) => this.recordShareFailure(shareId),
+        onShareHandshakeSuccess: (shareId) => this.shareFailures.delete(shareId),
+        registerShareConnection: (conn, shareId) => this.registerShareConnection(conn, shareId),
         onHandshakeFailure: () => this.recordFailure(ip),
         onClosed: (c) => {
+          this.unregisterShareConnection(c)
           this.conns.delete(c)
           // Kill any PTYs this connection opened so no host terminal outlives its client.
           this.rpc.detachTerminals(c.id)
@@ -507,6 +649,79 @@ export class RemoteGateway {
       this.auth.newPairToken() // spends the previous token immediately
       return this.respondJson(res, this.adminPayload())
     }
+    if (path === '/admin/v1/shares') {
+      if (req.method === 'GET') {
+        return this.respondJson(res, { shares: this.shares.list((id) => this.guestCount(id)) })
+      }
+      if (req.method !== 'POST') return methodNotAllowed()
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(body ?? '')
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'invalid_json' }))
+        return
+      }
+      const input = parsed && typeof parsed === 'object' ? parsed as { sessionKey?: unknown; mode?: unknown; pass?: unknown; expMinutes?: unknown } : {}
+      if (typeof input.sessionKey !== 'string' || !input.sessionKey.trim()) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'invalid_session' }))
+        return
+      }
+      if (input.mode !== 'viewer' && input.mode !== 'operator') {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'invalid_mode' }))
+        return
+      }
+      if (input.pass !== undefined && (typeof input.pass !== 'string' || input.pass.length === 0)) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'invalid_pass' }))
+        return
+      }
+      if (input.expMinutes !== undefined && (typeof input.expMinutes !== 'number' || !Number.isFinite(input.expMinutes))) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'invalid_expiry' }))
+        return
+      }
+      if (input.mode === 'operator' && typeof input.pass !== 'string') {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'pass_required' }))
+        return
+      }
+      const session = await this.findShareSession(input.sessionKey)
+      if (!session) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'session_not_found' }))
+        return
+      }
+      const created = this.shares.create({
+        sessionKey: normalizeSessionFileKey(session.sessionFile),
+        mode: input.mode,
+        ...(typeof input.pass === 'string' ? { pass: input.pass } : {}),
+        ...(typeof input.expMinutes === 'number' ? { expMinutes: input.expMinutes } : {}),
+      })
+      const link = encodeShareLink({
+        v: 1,
+        hostId: this.auth.config.hostId,
+        hostName: this.port.hostName(),
+        hostPub: base64UrlEncode(this.auth.hostKey().pub),
+        endpoints: this.endpoints(),
+        shareId: created.share.id,
+        shareToken: created.token,
+        sessionKey: created.share.sessionKey,
+        mode: created.share.mode,
+        needPass: created.share.needPass,
+        exp: created.share.exp,
+        sessionLabel: session.title,
+      })
+      return this.respondJson(res, { link, share: { ...created.share, sessionLabel: session.title } })
+    }
+    const shareRevoke = /^\/admin\/v1\/shares\/([A-Za-z0-9_-]+)$/.exec(path)
+    if (shareRevoke) {
+      if (req.method !== 'DELETE') return methodNotAllowed()
+      const ok = this.revokeShare(shareRevoke[1])
+      return this.respondJson(res, { ok })
+    }
     if (path === '/admin/v1/revoke') {
       if (req.method !== 'POST') return methodNotAllowed()
       let parsed: unknown
@@ -597,9 +812,14 @@ export class RemoteGateway {
 
   // ── Settings page operations ──
 
+  private pairingEndpoints(): string[] {
+    // The public endpoint is for ShareOffer only. Pair offers keep the existing private/tailnet lane.
+    return this.endpointInfo().map((endpoint) => endpoint.url)
+  }
+
   pairLink(): { link: string; exp: number } | null {
     const p = this.auth.currentPairing
-    const endpoints = this.endpoints()
+    const endpoints = this.pairingEndpoints()
     if (!p || !endpoints.length) return null
     return {
       link: encodePairLink({
@@ -640,13 +860,16 @@ export class RemoteGateway {
   }
 
   endpoints(): string[] {
-    return this.endpointInfo().map((e) => e.url)
+    const endpoints = this.endpointInfo().map((e) => e.url)
+    const publicEndpoint = this.auth.config.publicEndpoint
+    if (publicEndpoint) endpoints.push(`wss://${publicEndpoint}/ws`)
+    return [...new Set(endpoints)]
   }
 
   /** Browser pairing link (https://li.quoc.app/#pair=…) for the current pairing, if any. */
   webPairLink(): string | null {
     const p = this.auth.currentPairing
-    const endpoints = this.endpoints()
+    const endpoints = this.pairingEndpoints()
     if (!p || !endpoints.length) return null
     return encodeWebPairLink({
       v: 1,
@@ -662,6 +885,22 @@ export class RemoteGateway {
   regeneratePairing(): { link: string; exp: number } | null {
     this.auth.newPairToken()
     return this.pairLink()
+  }
+
+  private async findShareSession(sessionKey: string): Promise<HostSessionRow | null> {
+    const target = normalizeSessionFileKey(sessionKey)
+    for (const projectId of this.allowedProjects()) {
+      const rows = await this.port.listSessions(projectId).catch(() => [])
+      const match = rows.find((row) => normalizeSessionFileKey(row.sessionFile) === target)
+      if (match) return match
+    }
+    return null
+  }
+
+  revokeShare(id: string): boolean {
+    const ok = this.shares.revoke(id)
+    if (ok) for (const conn of [...(this.shareConnections.get(id) ?? [])]) conn.close(4006, 'share_revoked')
+    return ok
   }
 
   revokeDevice(id: string): boolean {

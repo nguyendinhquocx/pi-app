@@ -9,6 +9,7 @@ import type { HubClient, SessionHub } from './session-hub'
 import { BridgeClientError } from './tui-bridge-client'
 import { TUI_INJECT_FEATURE, type TurnRouter } from './turn-router'
 import type { UiRouter } from './ui-router'
+import type { ShareRecord } from './share-store'
 
 /** Folder listings beyond this are cut (the phone shows a search hint instead). */
 const FILE_LIST_MAX = 1000
@@ -17,6 +18,8 @@ const FILE_LIST_MAX = 1000
 export type RpcCaller = HubClient & {
   deviceId: string
   role: () => Role
+  /** Real gateway callers can be closed after repeated guest scope violations. */
+  close?: (code?: number, reason?: string) => void
 }
 
 export type RpcContext = {
@@ -33,6 +36,9 @@ export type RpcContext = {
   webPairLink?: () => string | null
   /** TUI turn router (SPEC-2026-12-07 T4); absent = legacy-only host (tests/embedders). */
   turnRouter?: TurnRouter
+  /** Optional guest-share checks; ordinary RemoteRpc embedders remain unchanged. */
+  getShare?: (shareId: string) => Pick<ShareRecord, 'sessionKey' | 'mode' | 'exp' | 'revokedAt'> | undefined
+  isShareActive?: (shareId: string) => boolean
 }
 
 /** Per-connection remote terminals: only the opener drives them; closed on disconnect. */
@@ -42,6 +48,16 @@ type Handler<M extends RemoteMethod> = (caller: RpcCaller, params: MethodParams<
 type HandlerTable = { [M in RemoteMethod]: Handler<M> }
 
 const SEND_DEDUPE_MAX = 500
+const GUEST_SCOPE_VIOLATION_LIMIT = 3
+const GUEST_SCOPE_VIOLATION_WINDOW_MS = 60_000
+const GUEST_SHARED_METHODS = new Set<RemoteMethod>([
+  'host.hello', 'session.open', 'session.close', 'session.writerOwners', 'session.stats',
+  'session.branches', 'turn.page', 'turn.toolDetail', 'model.list', 'attachment.get',
+])
+const GUEST_EDIT_METHODS = new Set<RemoteMethod>([
+  'turn.send', 'turn.abort', 'turn.rewind', 'turn.dequeue', 'session.switchBranch',
+  'model.set', 'thinking.set', 'ui.respond', 'ui.cancel', 'ui.activity',
+])
 
 /** Map a bridge/router failure onto the wire error enum; unmapped codes stay visible in the message. */
 function toRpcFail(err: unknown): RpcFail {
@@ -66,6 +82,7 @@ function capDeclared(caps: readonly string[] | undefined): boolean {
 export class RemoteRpc {
   private readonly sent = new Map<string, Promise<MethodResult<'turn.send'>>>()
   private readonly terminals = new Map<string, RemoteTerminalEntry>()
+  private readonly guestScopeViolations = new Map<string, number[]>()
   private readonly handlers: HandlerTable
 
   constructor(private readonly ctx: RpcContext) {
@@ -73,18 +90,24 @@ export class RemoteRpc {
     this.handlers = {
       'host.hello': async (caller, p) => {
         caller.uiKinds = [...p.caps.uiKinds]
+        const base = {
+          hostId: ctx.hostId(),
+          hostName: port.hostName(),
+          version: port.appVersion(),
+          epoch: hub.epoch,
+          deviceId: caller.deviceId,
+          role: caller.role(),
+          features: ctx.features,
+        }
+        // A share guest must not learn the live one-use pairing token, LAN endpoints, or
+        // owner protocol. Keep required HelloResult fields, but never expose the host asset list.
+        if (caller.shareId) return { ...base, assets: [] }
         return {
-        hostId: ctx.hostId(),
-        hostName: port.hostName(),
-        version: port.appVersion(),
-        epoch: hub.epoch,
-        deviceId: caller.deviceId,
-        role: caller.role(),
-        features: ctx.features,
-        assets: ctx.assets(),
-        ...(ctx.endpoints ? { endpoints: ctx.endpoints() } : {}),
-        ...(ctx.ownerProtocol?.() ? { ownerProtocol: ctx.ownerProtocol()! } : {}),
-        ...(ctx.webPairLink?.() ? { webPairLink: ctx.webPairLink()! } : {}),
+          ...base,
+          assets: ctx.assets(),
+          ...(ctx.endpoints ? { endpoints: ctx.endpoints() } : {}),
+          ...(ctx.ownerProtocol?.() ? { ownerProtocol: ctx.ownerProtocol()! } : {}),
+          ...(ctx.webPairLink?.() ? { webPairLink: ctx.webPairLink()! } : {}),
         }
       },
       'project.list': async () => ({
@@ -124,6 +147,7 @@ export class RemoteRpc {
           // TUI-inject path (spec B1/B3): authorize BEFORE any dedupe lookup, then let the
           // router probe/forward. The BridgeClient re-runs authorize before its own cache.
           const auth = await hub.authorize(p.sessionKey)
+          this.assertGuestShareActive(caller)
           let routed: Awaited<ReturnType<TurnRouter['trySend']>>
           try {
             routed = await router.trySend({
@@ -134,7 +158,10 @@ export class RemoteRpc {
               callerNamespace: `gateway:${caller.deviceId}`,
               clientCap: true,
               imageBaseDir: auth.projectId,
-              authorize: async () => { await hub.authorize(p.sessionKey) },
+              authorize: async () => {
+                await hub.authorize(p.sessionKey)
+                this.assertGuestShareActive(caller)
+              },
             })
           } catch (err) {
             throw toRpcFail(err)
@@ -168,6 +195,7 @@ export class RemoteRpc {
         if (prior) return prior.then((r) => ({ ...r, duplicate: true }))
         const run = (async () => {
           const { entry, projectId } = await hub.authorize(p.sessionKey)
+          this.assertGuestShareActive(caller)
           await port.send(entry.sessionFile, p.text, p.mode, port.sessionCapabilities(entry.sessionFile), projectId)
           return { accepted: true as const }
         })()
@@ -183,13 +211,17 @@ export class RemoteRpc {
           // Resolve the owner BEFORE clearQueue (spec B1): on a TUI-owned session the worker
           // queue must not be touched — the abort goes down the bridge control lane only.
           const auth = await hub.authorize(p.sessionKey)
+          this.assertGuestShareActive(caller)
           let routed: Awaited<ReturnType<TurnRouter['tryAbort']>>
           try {
             routed = await router.tryAbort({
               sessionFile: auth.entry.sessionFile,
               callerNamespace: `gateway:${caller.deviceId}`,
               clientCap: true,
-              authorize: async () => { await hub.authorize(p.sessionKey) },
+              authorize: async () => {
+                await hub.authorize(p.sessionKey)
+                this.assertGuestShareActive(caller)
+              },
             })
           } catch (err) {
             throw toRpcFail(err)
@@ -202,20 +234,24 @@ export class RemoteRpc {
         }
         const { entry } = await hub.authorize(p.sessionKey)
         // The worker's abort drops its queue: take the texts first so they are not lost.
+        this.assertGuestShareActive(caller)
         const restored = await port.clearQueue(entry.sessionFile).catch(() => [])
+        // Recheck after the await: a share revoked/expired while clearQueue was pending
+        // must not reach the abort side effect (clearQueue itself already started legitimately).
+        this.assertGuestShareActive(caller)
         const r = await port.abort(entry.sessionFile)
         // Truthful: `aborted` is only true when a run was running and actually stopped.
         const aborted = r.wasRunning && r.stopped
         return { aborted, wasRunning: r.wasRunning, stopped: r.stopped, restored }
       },
-      'turn.rewind': async (_c, p) => this.mutation(p.sessionKey, () => hub.rewind(p.sessionKey, p.anchor)),
+      'turn.rewind': async (caller, p) => this.mutation(p.sessionKey, () => hub.rewind(p.sessionKey, p.anchor, () => this.assertGuestShareActive(caller)), caller),
       'session.branches': async (_c, p) => hub.branches(p.sessionKey),
-      'session.switchBranch': async (_c, p) => this.mutation(p.sessionKey, () => hub.switchBranch(p.sessionKey, p.leafId)),
+      'session.switchBranch': async (caller, p) => this.mutation(p.sessionKey, () => hub.switchBranch(p.sessionKey, p.leafId, () => this.assertGuestShareActive(caller)), caller),
       'session.fork': async (_c, p) => this.mutation(p.sessionKey, () => hub.fork(p.sessionKey, p.anchor)),
-      'turn.dequeue': async (_c, p) => {
+      'turn.dequeue': async (caller, p) => {
         const { entry } = await hub.authorize(p.sessionKey)
         // Q2 + matrix: a TUI-owned session's queue is never pulled back worker-side.
-        return { restored: await this.mutation(p.sessionKey, () => port.clearQueue(entry.sessionFile)) }
+        return { restored: await this.mutation(p.sessionKey, () => port.clearQueue(entry.sessionFile), caller) }
       },
       'session.create': async (_c, p) => {
         if (!hub.isAllowedProject(p.projectId)) throw new RpcFail('forbidden', 'project is not allowed')
@@ -232,9 +268,9 @@ export class RemoteRpc {
         const { entry } = await hub.authorize(p.sessionKey)
         return port.listModels(entry.sessionFile)
       },
-      'model.set': async (_c, p) => {
+      'model.set': async (caller, p) => {
         const { entry } = await hub.authorize(p.sessionKey)
-        return { model: await this.mutation(p.sessionKey, () => port.setModel(entry.sessionFile, p.modelId)) }
+        return { model: await this.mutation(p.sessionKey, () => port.setModel(entry.sessionFile, p.modelId), caller) }
       },
       'attachment.upload': async (_c, p) => {
         const bytes = Buffer.from(p.data, 'base64')
@@ -249,9 +285,9 @@ export class RemoteRpc {
         if (file.bytes.length > ATTACHMENT_MAX_BYTES) throw new RpcFail('bad_request', 'attachment too large')
         return { mime: file.mime, data: Buffer.from(file.bytes).toString('base64') }
       },
-      'thinking.set': async (_c, p) => {
+      'thinking.set': async (caller, p) => {
         const { entry } = await hub.authorize(p.sessionKey)
-        await this.mutation(p.sessionKey, () => port.setThinking(entry.sessionFile, p.level))
+        await this.mutation(p.sessionKey, () => port.setThinking(entry.sessionFile, p.level), caller)
         return { level: p.level }
       },
       'session.stats': async (_c, p) => {
@@ -413,24 +449,60 @@ export class RemoteRpc {
       'ui.respond': async (caller, p) => {
         const route = await this.authorizeUiRoute(caller, p.id, p.sessionKey)
         if (!route) return { accepted: false }
+        this.assertGuestShareActive(caller)
         if (route.source === 'tui-owner' && (!p.sessionKey || !p.submissionId)) {
           throw new RpcFail('bad_request', 'TUI-owned UI responses require sessionKey and submissionId')
         }
-        const ack = await ui.respondFromRemote({ ...p, ...(p.sessionKey ? { sessionKey: p.sessionKey } : {}) }, route.sessionKey, route.source)
+        const ack = await ui.respondFromRemote({ ...p, ...(p.sessionKey ? { sessionKey: p.sessionKey } : {}) }, route.sessionKey, route.source, () => this.assertGuestShareActive(caller))
         return ack
       },
       'ui.cancel': async (caller, p) => {
         const route = await this.authorizeUiRoute(caller, p.id, p.sessionKey)
         if (!route) return { accepted: false }
+        this.assertGuestShareActive(caller)
         if (route.source === 'tui-owner' && (!p.sessionKey || !p.submissionId)) {
           throw new RpcFail('bad_request', 'TUI-owned UI cancellation requires sessionKey and submissionId')
         }
-        return ui.cancelFromRemote(p.id, route.sessionKey, p.submissionId, route.source)
+        return ui.cancelFromRemote(p.id, route.sessionKey, p.submissionId, route.source, () => this.assertGuestShareActive(caller))
       },
-      'ui.activity': async (_caller, p) => {
+      'ui.activity': async (caller, p) => {
         await hub.authorize(p.sessionKey)
-        return { accepted: await ui.activity(p.id, p.sessionKey) }
+        this.assertGuestShareActive(caller)
+        return { accepted: await ui.activity(p.id, p.sessionKey, () => this.assertGuestShareActive(caller)) }
       },
+    }
+  }
+
+  private requireGuestShare(caller: RpcCaller): Pick<ShareRecord, 'sessionKey' | 'mode' | 'exp' | 'revokedAt'> {
+    const shareId = caller.shareId
+    if (!shareId) throw new RpcFail('share_revoked', 'guest share is no longer active')
+    const share = this.ctx.getShare?.(shareId)
+    if (!share || !this.ctx.isShareActive?.(shareId)) {
+      const code: ErrorCode = !share || share.revokedAt !== undefined ? 'share_revoked' : 'share_expired'
+      throw new RpcFail(code, code === 'share_revoked' ? 'guest share was revoked' : 'guest share expired')
+    }
+    return share
+  }
+
+  private assertGuestShareActive(caller: RpcCaller): void {
+    if (caller.shareId) this.requireGuestShare(caller)
+  }
+
+  private guestScopeViolation(caller: RpcCaller, message: string): never {
+    const now = Date.now()
+    const recent = (this.guestScopeViolations.get(caller.id) ?? []).filter((at) => now - at < GUEST_SCOPE_VIOLATION_WINDOW_MS)
+    const shouldDisconnect = recent.length === GUEST_SCOPE_VIOLATION_LIMIT - 1
+    recent.push(now)
+    this.guestScopeViolations.set(caller.id, recent)
+    if (shouldDisconnect) caller.close?.(4008, 'guest scope violations')
+    throw new RpcFail('forbidden', message)
+  }
+
+  private assertGuestUiRoute(caller: RpcCaller, route: { source: 'worker' | 'tui-owner'; sessionKey: string } | undefined): void {
+    if (!caller.shareId || !route) return
+    const share = this.ctx.getShare?.(caller.shareId)
+    if (share && route.sessionKey !== share.sessionKey) {
+      this.guestScopeViolation(caller, 'UI request belongs to another session')
     }
   }
 
@@ -443,17 +515,21 @@ export class RemoteRpc {
     if (sessionKey) {
       await this.ctx.hub.authorize(sessionKey)
       const route = this.ctx.ui.routeForId(id)
+      this.assertGuestUiRoute(caller, route)
       if (!route || normalizeSessionFileKey(route.sessionKey) !== normalizeSessionFileKey(sessionKey)) return undefined
       const checked = this.ctx.ui.routeForId(id)
+      this.assertGuestUiRoute(caller, checked)
       if (!checked || checked.source !== route.source || normalizeSessionFileKey(checked.sessionKey) !== normalizeSessionFileKey(sessionKey)) return undefined
       return route
     }
     const route = this.ctx.ui.routeForId(id)
+    this.assertGuestUiRoute(caller, route)
     if (!route) return undefined
     if (route.source === 'tui-owner') throw new RpcFail('bad_request', 'TUI-owned UI methods require sessionKey')
     await this.ctx.hub.authorize(route.sessionKey)
     if (!this.ctx.hub.isSubscribed(caller, route.sessionKey)) throw new RpcFail('forbidden', 'client is not subscribed to this session')
     const checked = this.ctx.ui.routeForId(id)
+    this.assertGuestUiRoute(caller, checked)
     if (!checked || checked.source !== 'worker' || normalizeSessionFileKey(checked.sessionKey) !== normalizeSessionFileKey(route.sessionKey)) return undefined
     return checked
   }
@@ -464,12 +540,16 @@ export class RemoteRpc {
    * capability/rename with `not_supported` — regardless of client caps, even for
    * direct RPC callers. Flag off (or no router) runs the operation untouched.
    */
-  private async mutation<T>(sessionKey: string, op: () => Promise<T>): Promise<T> {
+  private async mutation<T>(sessionKey: string, op: () => Promise<T>, caller?: RpcCaller): Promise<T> {
+    const guardedOp = async () => {
+      if (caller) this.assertGuestShareActive(caller)
+      return op()
+    }
     const router = this.ctx.turnRouter
-    if (!router?.enabled()) return op()
+    if (!router?.enabled()) return guardedOp()
     const auth = await this.ctx.hub.authorize(sessionKey)
     try {
-      return await router.runMutation(auth.entry.sessionFile, op)
+      return await router.runMutation(auth.entry.sessionFile, guardedOp)
     } catch (err) {
       throw toRpcFail(err)
     }
@@ -491,6 +571,7 @@ export class RemoteRpc {
 
   /** Connection gone: kill its terminals so no host PTY outlives its client. */
   detachTerminals(connId: string): void {
+    this.guestScopeViolations.delete(connId)
     for (const [id, t] of this.terminals) {
       if (t.connId === connId) {
         t.close()
@@ -500,11 +581,30 @@ export class RemoteRpc {
   }
 
   async dispatch(caller: RpcCaller, method: string, rawParams: unknown): Promise<unknown> {
-    if (!isRemoteMethod(method)) throw new RpcFail('not_supported', `unknown method ${method}`)
+    const guestShare = caller.shareId ? this.requireGuestShare(caller) : undefined
+    if (!isRemoteMethod(method)) {
+      if (guestShare) this.guestScopeViolation(caller, 'method is not available to guests')
+      throw new RpcFail('not_supported', `unknown method ${method}`)
+    }
     const def = REMOTE_METHODS[method]
+    if (guestShare && !GUEST_SHARED_METHODS.has(method) && !(guestShare.mode === 'operator' && GUEST_EDIT_METHODS.has(method))) {
+      this.guestScopeViolation(caller, 'method is not available to guests')
+    }
     if (!roleAllows(caller.role(), def.role)) throw new RpcFail('forbidden', 'this device is read-only')
     const parsed = def.params.safeParse(rawParams ?? {})
     if (!parsed.success) throw new RpcFail('bad_request', parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '))
+    if (guestShare) {
+      const requestedSession = (parsed.data as { sessionKey?: unknown }).sessionKey
+      if (typeof requestedSession === 'string' && requestedSession !== guestShare.sessionKey) {
+        this.guestScopeViolation(caller, 'session is outside the guest share')
+      }
+      if (method === 'attachment.get') {
+        const path = (parsed.data as MethodParams<'attachment.get'>).path
+        if (!await this.ctx.hub.isAttachmentReferenced(guestShare.sessionKey, path)) {
+          this.guestScopeViolation(caller, 'attachment is not referenced by the shared session')
+        }
+      }
+    }
     const handler = this.handlers[method] as Handler<typeof method>
     try {
       // Perf evidence (SPEC T1): landing methods + turn.send feed main.log timing lines.

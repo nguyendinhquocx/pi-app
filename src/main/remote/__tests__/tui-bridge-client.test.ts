@@ -608,6 +608,23 @@ describe('owner.prompt dedupe state machine', () => {
     client.close()
   })
 
+  it('last-moment authorization rejection after probe sends nothing and leaves the request retryable', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    let calls = 0
+    authorizeImpl = () => {
+      calls += 1
+      if (calls > 1) throw new Error('share_revoked-test')
+    }
+    await expect(client.prompt(promptReq({ requestId: 'req-guard' }))).rejects.toThrow('share_revoked-test')
+    expect(calls).toBeGreaterThanOrEqual(2)
+    expect(bridge.prompts).toHaveLength(0)
+    authorizeImpl = undefined
+    await expect(client.prompt(promptReq({ requestId: 'req-guard' }))).resolves.toMatchObject({ kind: 'admitted' })
+    expect(bridge.prompts).toHaveLength(1)
+    client.close()
+  })
+
   it('authorization runs BEFORE dedupe lookup and before any wire send', async () => {
     await writeDiscovery()
     const client = makeClient()
@@ -732,6 +749,24 @@ describe('unknown is terminal', () => {
 })
 
 describe('typed owner UI bridge', () => {
+  it('last-moment authorize guard blocks respond/activity wire sends', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    const subscription = await client.subscribeUi(sessionFile, () => {})
+    expect(subscription.supported).toBe(true)
+    if (!subscription.supported) throw new Error('expected UI capability')
+    const denied = () => { throw new Error('share_revoked-test') }
+    await expect(client.respondUi({
+      sessionFile, requestId: 'ask-1', submissionId: 'submission-1', binding: subscription.binding,
+      result: { cancelled: false, answers: [] }, authorize: denied,
+    })).resolves.toMatchObject({ accepted: false, status: 'unauthorized' })
+    expect(bridge.uiRespondCalls).toHaveLength(0)
+    await expect(client.activityUi(sessionFile, 'ask-1', subscription.binding, denied)).resolves.toBe(false)
+    expect(bridge.uiActivityCalls).toHaveLength(0)
+    subscription.unsubscribe()
+    client.close()
+  })
+
   it('subscribes, pages receipts, forwards typed response/activity on the same socket, and receives events', async () => {
     await writeDiscovery()
     const client = makeClient()
@@ -895,6 +930,20 @@ describe('owner.abort', () => {
     expect(bridge.aborts[0].binding).toEqual({
       sessionId: 'sess-1', pathHash, leaseId: 'lease-1', ownerEpoch: 7, generation: 1,
     })
+    client.close()
+  })
+
+  it('last-moment authorization rejection after probe sends no abort', async () => {
+    await writeDiscovery()
+    const client = makeClient()
+    let calls = 0
+    abortAuthorizeImpl = () => {
+      calls += 1
+      if (calls > 1) throw new Error('share_revoked-test')
+    }
+    await expect(client.abort({ sessionFile })).rejects.toThrow('share_revoked-test')
+    expect(calls).toBeGreaterThanOrEqual(2)
+    expect(bridge.aborts).toHaveLength(0)
     client.close()
   })
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { chooseEndpoint, pagePolicy, queryLocalNetworkPermission } from './endpoint'
+import { decodePairLink, encodeWebPairLink } from '@shared/remote'
+import { chooseEndpoint, chooseShareEndpoint, pagePolicy, queryLocalNetworkPermission } from './endpoint'
 
 describe('endpoint policy (spec T3)', () => {
   const WSS_SERVE = 'wss://pc.tail1234.ts.net/ws'
@@ -42,9 +43,45 @@ describe('endpoint policy (spec T3)', () => {
     expect(chooseEndpoint([WS_CGNAT, WSS_SERVE], policy)).toEqual({ ok: true, endpoint: WSS_SERVE })
   })
 
-  it('public endpoints are always rejected by the shared private-host guard', () => {
+  it('public endpoints are rejected by default, but the share path allows only public wss /ws', () => {
     expect(chooseEndpoint([WS_PUBLIC], { secure: false })).toEqual({ ok: false, reason: 'no_valid_endpoint' })
     expect(chooseEndpoint([WSS_PUBLIC], { secure: true })).toEqual({ ok: false, reason: 'mixed_content' })
+    expect(chooseShareEndpoint([WSS_PUBLIC], { secure: true })).toEqual({ ok: true, endpoint: WSS_PUBLIC })
+    expect(chooseShareEndpoint([WSS_SERVE], { secure: true })).toEqual({ ok: true, endpoint: WSS_SERVE })
+    // LAN regression on the share path (ws dev + wss): private endpoints stay selectable.
+    expect(chooseShareEndpoint(['ws://192.168.1.5:47900/ws'], { secure: false })).toEqual({ ok: true, endpoint: 'ws://192.168.1.5:47900/ws' })
+    expect(chooseShareEndpoint(['wss://192.168.1.5:8443/ws'], { secure: true })).toEqual({ ok: true, endpoint: 'wss://192.168.1.5:8443/ws' })
+    for (const endpoint of [
+      'wss://li.quoc.app/other',
+      'wss://li.quoc.app/ws?redirect=elsewhere',
+      'wss://li.quoc.app/ws#fragment',
+      'wss://li.quoc.app/ws?',
+      'wss://li.quoc.app/ws#',
+      'wss://user:pass@li.quoc.app/ws',
+      'wss://li.quoc.app/ws/',
+      'wss://li.quoc.app/WS',
+      'wss://localhost/ws',
+      'wss://[::ffff:10.0.0.1]/ws',
+    ]) {
+      expect(chooseShareEndpoint([endpoint], { secure: true }), endpoint).toEqual({ ok: false, reason: 'mixed_content' })
+    }
+    expect(chooseShareEndpoint([WS_PUBLIC], { secure: false })).toEqual({ ok: false, reason: 'no_valid_endpoint' })
+  })
+
+  it('pair link carrying a public endpoint decodes, but pair choice still rejects it while share choice allows', () => {
+    const link = encodeWebPairLink({
+      v: 1,
+      hostId: 'h_1',
+      hostName: 'Host',
+      hostPub: 'a'.repeat(43),
+      endpoints: [WSS_PUBLIC],
+      pairToken: 'pair-token-1234567890',
+      exp: 1791205800000,
+    })
+    const offer = decodePairLink(link)
+    expect(offer?.endpoints).toEqual([WSS_PUBLIC])
+    expect(chooseEndpoint(offer!.endpoints, { secure: true })).toEqual({ ok: false, reason: 'mixed_content' })
+    expect(chooseShareEndpoint(offer!.endpoints, { secure: true })).toEqual({ ok: true, endpoint: WSS_PUBLIC })
   })
 
   it('reads the granular local-network permission and falls back safely', async () => {

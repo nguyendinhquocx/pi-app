@@ -61,7 +61,21 @@ describe('handshake', () => {
     expect(r.clientKeys).toEqual(r.hostKeys)
     expect(r.opened.clientStatic).toEqual(r.client.pub)
     expect(r.opened.payload.pair).toBe('tok_1234567890abcdef')
+    expect(r.opened.payload).not.toHaveProperty('share')
     expect(r.payload).toEqual(reply)
+  })
+
+  it('carries an optional share credential through the encrypted hs1 payload', () => {
+    const host = generateKeyPair()
+    const client = generateKeyPair()
+    const share = { id: 'share_1', token: 'share_tok_abcdefghijklmnop', pass: 'guest-pass' }
+    const { msg } = clientHs1({
+      hostPub: host.pub,
+      clientStatic: client,
+      payload: { name: 'Li Web', platform: 'browser', share },
+    })
+
+    expect(hostOpenHs1(host, msg).payload.share).toEqual(share)
   })
 
   it('a client without the static private key cannot finish', () => {

@@ -732,6 +732,17 @@ export class BridgeClient {
           )
         }
 
+        // Last-moment re-authorization: probe/slot waits happen after the early
+        // authorize; a share revoked/expired meanwhile must not reach the wire.
+        // Nothing was sent yet, so the dedupe entry is dropped (retryable, same id).
+        try {
+          await this.authorizePrompt?.(req)
+          await req.authorize?.(req)
+        } catch (err) {
+          this.dedupe.delete(key)
+          throw err
+        }
+
         const payload = {
           type: 'owner.prompt' as const,
           id: wireCallId(namespace, req.requestId),
@@ -844,6 +855,10 @@ export class BridgeClient {
         probe.state,
       )
     }
+    // Last-moment re-authorization (see prompt()): the probe wait must not let a
+    // share revoked/expired in the meantime reach the wire.
+    await this.authorizeAbort?.(req)
+    await req.authorize?.(req)
     const payload = {
       type: 'owner.abort' as const,
       id: req.requestId && req.requestId.length > 0 ? `abort:${req.requestId}` : `abort-${randomUUID()}`,
@@ -1047,6 +1062,7 @@ export class BridgeClient {
     submissionId: string
     binding: OwnerUiBinding
     connectionId?: string
+    authorize?: () => void | Promise<void>
     result: unknown
   }): Promise<OwnerUiResponseAck> {
     const probe = await this.ensureVerified(input.sessionFile, { mutation: true, pathHash: input.binding.pathHash })
@@ -1069,6 +1085,12 @@ export class BridgeClient {
     const frameJson = safeJson(payload)
     if (!frameJson || Buffer.byteLength(frameJson, 'utf8') > 512 * 1024) {
       throw new BridgeClientError('invalid_result', 'owner UI frame exceeds the typed payload limits')
+    }
+    // Last-moment guard (guest share recheck): runs after probe, right before the wire send.
+    try {
+      await input.authorize?.()
+    } catch {
+      return { accepted: false, status: 'unauthorized' }
     }
     const frame = await this.sendRequest(conn, payload, this.ackDeadlineMs, () => {})
     if (frame.success === true) {
@@ -1098,10 +1120,15 @@ export class BridgeClient {
   }
 
   /** Control-only activity pulse: no question, answer, or note text crosses this method. */
-  async activityUi(sessionFile: string, requestId: string, binding: OwnerUiBinding): Promise<boolean> {
+  async activityUi(sessionFile: string, requestId: string, binding: OwnerUiBinding, authorize?: () => void | Promise<void>): Promise<boolean> {
     const probe = await this.ensureVerified(sessionFile, { mutation: true, pathHash: binding.pathHash })
     const conn = probe.state === 'verified-owner' ? this.connections.get(binding.pathHash) : undefined
     if (!conn || conn.dead || !sameBridgeBinding(conn.binding, binding)) return false
+    try {
+      await authorize?.()
+    } catch {
+      return false
+    }
     const frame = await this.sendRequest(conn, {
       type: 'owner.ui.activity',
       id: `ui-activity-${randomUUID()}`,

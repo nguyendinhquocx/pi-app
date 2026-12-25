@@ -34,6 +34,9 @@ export const ERROR_CODES = [
   'compaction_rejected',
   'protocol_mismatch',
   'rate_limited',
+  /** Guest access ended while an RPC was in flight or before the request was handled. */
+  'share_expired',
+  'share_revoked',
   'aborted_before_start',
   'reentrant_not_supported',
 ] as const
@@ -77,7 +80,18 @@ export const makePing = (id: string): Frame => ({ v: PROTOCOL_VERSION, k: 'ping'
 export const makePong = (id: string): Frame => ({ v: PROTOCOL_VERSION, k: 'pong', id })
 
 /** Handshake messages travel as plaintext JSON text frames before the secure channel exists. */
-export const HandshakeErrorCodeSchema = z.enum(['unpaired', 'pair_expired', 'pair_used', 'revoked', 'bad'])
+export const HandshakeErrorCodeSchema = z.enum([
+  'unpaired',
+  'pair_expired',
+  'pair_used',
+  'revoked',
+  'share_invalid',
+  'share_expired',
+  'share_revoked',
+  'share_pass_required',
+  'share_rate_limited',
+  'bad',
+])
 export type HandshakeErrorCode = z.infer<typeof HandshakeErrorCodeSchema>
 
 export const Hs1Schema = z.object({ t: z.literal('hs1'), v, e: z.string(), ct: z.string() }).strict()
@@ -92,6 +106,10 @@ export const Hs1PayloadSchema = z
   .object({
     s: z.string(),
     pair: z.string().optional(),
+    share: z
+      .object({ id: z.string().min(1), token: z.string().min(16), pass: z.string().optional() })
+      .strict()
+      .optional(),
     name: z.string().max(80),
     platform: z.string().max(40),
   })
