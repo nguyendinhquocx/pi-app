@@ -891,6 +891,13 @@ export class RemoteGateway {
     ]
   }
 
+  /** Offer endpoints a browser can actually open: a public host outside the CSP is left out. */
+  private shareEndpoints(): string[] {
+    const publicEndpoint = this.auth.config.publicEndpoint
+    if (!publicEndpoint || publicEndpoint.toLowerCase() === 'lii.quoc.app') return this.endpoints()
+    return this.endpoints().filter((url) => url !== `wss://${publicEndpoint}/ws`)
+  }
+
   private async createShare(input: CreateShareInput, createdBy?: string): Promise<{ link: string; share: ShareSummary; sessionLabel: string }> {
     if (input.mode === 'operator' && (!input.pass || input.pass.length < SHARE_PASS_MIN_LENGTH)) throw new RpcFail('bad_request', 'pass_required')
     if (!this.shareEndpointFeatures().length) throw new RpcFail('not_supported', 'no_web_endpoint')
@@ -911,7 +918,7 @@ export class RemoteGateway {
       if (error instanceof Error && error.message === 'share_quota') throw new RpcFail('conflict', 'share_quota')
       throw error
     }
-    const link = encodeShareLink({ v: 1, hostId: this.auth.config.hostId, hostName: this.port.hostName(), hostPub: base64UrlEncode(this.auth.hostKey().pub), endpoints: this.endpoints(), shareId: created.share.id, shareToken: created.token, sessionKey: created.share.sessionKey, mode: created.share.mode, needPass: created.share.needPass, exp: created.share.exp, sessionLabel: session.title })
+    const link = encodeShareLink({ v: 1, hostId: this.auth.config.hostId, hostName: this.port.hostName(), hostPub: base64UrlEncode(this.auth.hostKey().pub), endpoints: this.shareEndpoints(), shareId: created.share.id, shareToken: created.token, sessionKey: created.share.sessionKey, mode: created.share.mode, needPass: created.share.needPass, exp: created.share.exp, sessionLabel: session.title })
     return { link, share: created.share, sessionLabel: session.title }
   }
 

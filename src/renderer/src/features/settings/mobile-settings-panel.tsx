@@ -96,6 +96,9 @@ function shareErrorMessage(error: unknown, action: 'create' | 'revoke' | 'list')
   if (code === 'remote_gateway_offline') return 'Remote đang tắt — bật Remote rồi thử lại.'
   if (code === 'session_not_found') return 'Không tìm thấy session — tải lại danh sách session rồi thử lại.'
   if (code === 'pass_required') return 'Link chỉnh sửa cần mật khẩu — nhập mật khẩu rồi thử lại.'
+  if (code === 'no_web_endpoint') return 'Máy này chưa có đường kết nối cho link chia sẻ.'
+  if (code === 'share_quota') return 'Đã đủ 20 link. Thu hồi bớt rồi tạo tiếp.'
+  if (code === 'share_rate_limited') return 'Tạo quá nhanh. Thử lại sau một phút.'
   if (code === 'share_not_found') return 'Link chia sẻ không còn tồn tại — tải lại danh sách để cập nhật.'
   if (action === 'list') return `Không tải được danh sách share (${code}) — kiểm tra Remote rồi thử tải lại.`
   return `${action === 'create' ? 'Không tạo được link' : 'Không thu hồi được link'} (${code}) — kiểm tra Remote rồi thử lại.`
@@ -168,6 +171,10 @@ function SessionSharesSection({ online }: { online: boolean }) {
   const createShare = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!online || !selectedSession || (mode === 'operator' && (!pass || !confirmedEdit))) return
+    if (mode === 'operator' && pass.length < 6) {
+      setCreateError('Mật khẩu cần tối thiểu 6 ký tự.')
+      return
+    }
     setCreating(true)
     setCreateError('')
     setCreatedLink('')

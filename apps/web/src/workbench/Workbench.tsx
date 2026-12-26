@@ -504,6 +504,7 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
 
   const [hostShares, setHostShares] = useState<{ hostId: string; shares: ShareSummary[] } | null>(null)
   const [shareTarget, setShareTarget] = useState<{ hostId: string; sessionKey: string; title: string; hadShare: boolean } | null>(null)
+  const shareSeqRef = useRef(0)
 
   // `strict` rethrows after the notice: the draft-send path must treat a failed refresh
   // BEFORE turn.send as a definite pre-admission failure (draft restored) instead of
@@ -532,8 +533,9 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
         setSessions(conn.hostId, watched.sessions)
         // Rail marks piggyback on the session refresh; no extra polling loop.
         if (canMintShares(conn)) {
+          const seq = ++shareSeqRef.current
           void conn.request('share.list', {})
-            .then((listed) => setHostShares({ hostId: conn.hostId, shares: listed.shares }))
+            .then((listed) => { if (seq === shareSeqRef.current) setHostShares({ hostId: conn.hostId, shares: listed.shares }) })
             .catch(() => undefined)
         }
       } catch (e) {
@@ -651,9 +653,14 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
     const at = Date.now()
     return new Set(hostShares.shares.filter((share) => isLiveShare(share, at)).map((share) => normalizeSessionFileKey(share.sessionKey)))
   }, [activeHostId, hostShares])
+  // The sheet stays bound to the host it was opened on, even if the active host changes.
+  const shareHostId = shareTarget?.hostId
+  const shareConn = connections.find((c) => c.hostId === shareHostId)?.conn
   const onShares = useCallback((shares: ShareSummary[]) => {
-    if (activeHostId) setHostShares({ hostId: activeHostId, shares })
-  }, [activeHostId])
+    if (!shareHostId) return
+    shareSeqRef.current++
+    setHostShares({ hostId: shareHostId, shares })
+  }, [shareHostId])
   const closeShare = useCallback(() => {
     setShareTarget(null)
     // The row button that opened the sheet lives in the closed mobile drawer.
@@ -1078,15 +1085,20 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
           {layout.inspectorOpen ? <PanelRightClose size={18} aria-hidden="true" /> : <PanelRightOpen size={18} aria-hidden="true" />}
         </button>}
       </div>
-      {!guestMode && shareTarget && active && shareTarget.hostId === active.hostId && (
+      {!guestMode && shareTarget && shareConn && (
         <ShareDialog
           key={`${shareTarget.hostId}:${shareTarget.sessionKey}`}
-          conn={active.conn}
+          conn={shareConn}
           sessionKey={shareTarget.sessionKey}
           title={shareTarget.title}
           hadShare={shareTarget.hadShare}
           onClose={closeShare}
           onShares={onShares}
+          onSessionGone={() => {
+            closeShare()
+            useWorkbench.getState().setNotice('error', 'Phiên này không còn.')
+            if (active) void refreshSessions(active.conn)
+          }}
         />
       )}
       {notice && <div className={`banner ${notice.level}`} role="status">{notice.text}</div>}

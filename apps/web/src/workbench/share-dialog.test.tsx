@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { SessionSummary, ShareSummary } from '@shared/remote'
 import { RpcRejectedError, type HostConnection } from '../transport/host-connection'
 import { ShareDialog } from './ShareDialog'
@@ -36,8 +36,9 @@ function host(opts: { features?: string[]; shares?: ShareSummary[]; create?: (pa
 function open(h: ReturnType<typeof host>, hadShare = false) {
   const onClose = vi.fn()
   const onShares = vi.fn()
-  render(<ShareDialog conn={h.conn} sessionKey={sessionKey} title="Phiên A" hadShare={hadShare} onClose={onClose} onShares={onShares} />)
-  return { onClose, onShares }
+  const onSessionGone = vi.fn()
+  render(<ShareDialog conn={h.conn} sessionKey={sessionKey} title="Phiên A" hadShare={hadShare} onClose={onClose} onShares={onShares} onSessionGone={onSessionGone} />)
+  return { onClose, onShares, onSessionGone }
 }
 
 const rejected = (code: string, message: string) => () => Promise.reject(new RpcRejectedError({ code, message } as never, 'share.create' as never))
@@ -121,7 +122,6 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
   it.each([
     ['conflict', 'share_quota', 'Đã đủ 20 link. Thu hồi bớt rồi tạo tiếp.'],
     ['rate_limited', 'share_rate_limited', 'Tạo quá nhanh. Thử lại sau một phút.'],
-    ['not_found', 'session_not_found', 'Phiên này không còn.'],
   ])('explains %s and keeps the choices', async (code, message, shown) => {
     open(host({ create: rejected(code, message) }))
     await waitFor(() => screen.getByRole('radio', { name: '7 ngày' }))
@@ -129,6 +129,52 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
     submit()
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(shown))
     expect((screen.getByRole('radio', { name: '7 ngày' }) as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('hands a deleted session back to the owner surface', async () => {
+    const { onSessionGone } = open(host({ create: rejected('not_found', 'session_not_found') }))
+    await waitFor(() => screen.getByRole('button', { name: 'Tạo link' }))
+    submit()
+    await waitFor(() => expect(onSessionGone).toHaveBeenCalledTimes(1))
+  })
+
+  it('cannot be closed while the only copy of the link is still in flight', async () => {
+    let finish: (value: unknown) => void = () => undefined
+    const { onClose } = open(host({ create: () => new Promise((resolve) => { finish = resolve }) }))
+    await waitFor(() => screen.getByRole('button', { name: 'Tạo link' }))
+    submit()
+    fireEvent.click(screen.getByRole('button', { name: 'Đóng' }))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+    finish({ link, share: row() })
+    await waitFor(() => screen.getByText(link))
+  })
+
+  it('drops a list response that was requested before a revoke', async () => {
+    const old = row()
+    const h = host({ shares: [old, row({ id: 'sh_two_000001', mode: 'operator' })] })
+    const real = h.conn.request.bind(h.conn) as (method: string, params: unknown) => Promise<unknown>
+    let online: (state: string) => void = () => undefined
+    let holdNext = false
+    let release: (value: unknown) => void = () => undefined
+    Object.assign(h.conn, {
+      subscribeState: (fn: (state: string) => void) => { online = fn; return () => undefined },
+      request: (method: string, params: unknown) => {
+        if (method === 'share.list' && holdNext) { holdNext = false; return new Promise((resolve) => { release = resolve }) }
+        return real(method, params)
+      },
+    })
+    const { onShares } = open(h)
+    await waitFor(() => screen.getByRole('button', { name: 'Thu hồi link Chỉ xem' }))
+    holdNext = true
+    act(() => online('online'))
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi link Chỉ xem' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Thu hồi link Chỉ xem' })).toBeNull())
+    await act(async () => { release({ shares: [old] }) })
+    expect(screen.queryByRole('button', { name: 'Thu hồi link Chỉ xem' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Thu hồi link Chỉnh sửa' })).toBeTruthy()
+    expect((onShares.mock.lastCall![0] as ShareSummary[]).map((s) => s.id)).toEqual(['sh_two_000001'])
   })
 
   it('does not retry after a timeout and keeps the list with the warning', async () => {

@@ -24,7 +24,6 @@ function errorText(error: unknown): string {
   if (error instanceof RpcRejectedError) {
     if (error.rpcError.message === 'share_quota') return 'Đã đủ 20 link. Thu hồi bớt rồi tạo tiếp.'
     if (error.rpcError.code === 'rate_limited') return 'Tạo quá nhanh. Thử lại sau một phút.'
-    if (error.rpcError.message === 'session_not_found') return 'Phiên này không còn.'
     return error.rpcError.message
   }
   return error instanceof Error ? error.message : String(error)
@@ -38,7 +37,7 @@ const isUncertain = (error: unknown): boolean =>
  * Per-session share sheet: create, one-time result, live links. The link and password live only
  * in component state and are dropped with it; nothing is stored or logged.
  */
-export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShares }: {
+export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShares, onSessionGone }: {
   conn: HostConnection
   sessionKey: string
   title: string
@@ -46,6 +45,8 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
   hadShare: boolean
   onClose(): void
   onShares(shares: ShareSummary[]): void
+  /** The session was deleted elsewhere: the owner surface reports it and closes the sheet. */
+  onSessionGone(): void
 }) {
   const features = conn.hello?.features ?? []
   const isPublic = features.includes(SHARE_PUBLIC_FEATURE)
@@ -76,6 +77,8 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
   const uncertainRef = useRef(false)
   const creatingRef = useRef(false)
   const aliveRef = useRef(true)
+  /** Bumped by every list request and mutation; an older response is dropped. */
+  const listSeqRef = useRef(0)
 
   const live = shares.filter((share) => normalizeSessionFileKey(share.sessionKey) === target && isLiveShare(share, now))
 
@@ -87,8 +90,10 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
   }, [onShares, target])
 
   const refresh = useCallback(async () => {
+    const seq = ++listSeqRef.current
     const listed = await conn.request('share.list', {})
-    return aliveRef.current ? apply(listed.shares) : []
+    if (!aliveRef.current || seq !== listSeqRef.current) return null
+    return apply(listed.shares)
   }, [apply, conn])
 
   useEffect(() => {
@@ -99,7 +104,7 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
     })
     void refresh()
       .then((mine) => {
-        if (!aliveRef.current) return
+        if (!aliveRef.current || mine === null) return
         if (mine.length > 0) setView('list')
         else {
           if (hadShare) setNote('Không còn link nào.')
@@ -140,6 +145,7 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
 
   const requestCloseRef = useRef<() => void>(() => undefined)
   requestCloseRef.current = () => {
+    if (creatingRef.current) return
     if (view === 'result' && !taken && !confirmClose) setConfirmClose(true)
     else onClose()
   }
@@ -167,6 +173,7 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
     try {
       const made = await conn.request('share.create', { sessionKey, mode, expMinutes: minutes, ...(mode === 'operator' ? { pass } : {}) })
       if (!aliveRef.current) return
+      listSeqRef.current++
       apply([made.share, ...shares.filter((share) => share.id !== made.share.id)])
       setPass('')
       setResult({ link: made.link, mode, minutes })
@@ -182,6 +189,8 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
         setNote(UNCERTAIN)
         setView('list')
         void refresh().catch(() => undefined)
+      } else if (e instanceof RpcRejectedError && e.rpcError.message === 'session_not_found') {
+        onSessionGone()
       } else {
         setError(errorText(e))
       }
@@ -199,6 +208,7 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
       const answer = await conn.request('share.revoke', { shareId })
       if (!answer.ok) throw new Error('Link không còn hoặc đã được thu hồi.')
       if (!aliveRef.current) return
+      listSeqRef.current++
       const mine = apply(shares.map((share) => (share.id === shareId ? { ...share, revokedAt: Date.now() } : share)))
       if (mine.length === 0) openCreate()
       void refresh().catch(() => undefined)
