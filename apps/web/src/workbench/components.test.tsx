@@ -538,6 +538,23 @@ describe('SessionRail (spec T4: search, context menu rename/delete/clone, agents
     expect(container.querySelector('.rail-search-icon')).toBeNull()
   })
 
+  it('closes the session menu with Escape and returns focus to its trigger', () => {
+    render(<SessionRail hostId="h1" sessions={sessions} selectedSessionKey={null} actions={actions} />)
+    const trigger = screen.getByLabelText('Tuỳ chọn phiên Alpha')
+    trigger.focus()
+    fireEvent.click(trigger)
+    expect(screen.getByRole('menu')).toBeTruthy()
+    fireEvent.keyDown(trigger, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    fireEvent.click(trigger)
+    const item = screen.getByRole('menuitem', { name: 'Đổi tên' })
+    item.focus()
+    fireEvent.keyDown(item, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+  })
+
   it('context menu triggers typed rename RPC through an inline editor', async () => {
     render(<SessionRail hostId="h1" sessions={[summary({ sessionKey: 'proj/a.jsonl', title: 'Alpha' })]} selectedSessionKey={null} actions={actions} />)
     fireEvent.click(screen.getByLabelText('Tuỳ chọn phiên Alpha'))

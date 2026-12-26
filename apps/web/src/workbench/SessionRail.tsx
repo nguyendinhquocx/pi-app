@@ -76,7 +76,14 @@ export function SessionRail({
   const firstProjectId = selectedProjectId ?? sessions.find((session) => session.sessionKey === selectedSessionKey)?.projectId ?? projects[0]?.id ?? ''
 
   return (
-    <nav id="session-rail" className={`session-rail ${className}`.trim()} role={mobileOpen ? 'dialog' : undefined} aria-modal={mobileOpen || undefined} aria-label={`Sessions on ${hostId}`} tabIndex={mobileOpen ? -1 : undefined}>
+    <nav id="session-rail" className={`session-rail ${className}`.trim()} role={mobileOpen ? 'dialog' : undefined} aria-modal={mobileOpen || undefined} aria-label={`Sessions on ${hostId}`} tabIndex={mobileOpen ? -1 : undefined} onKeyDown={(event) => {
+      if (event.key !== 'Escape' || !menuFor) return
+      event.preventDefault()
+      event.stopPropagation()
+      const trigger = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.session-menu')).find((button) => button.closest('li')?.querySelector('[role="menu"]'))
+      setMenuFor(null)
+      trigger?.focus()
+    }}>
       <div className="rail-search">
         {projects.length > 1 && (
           <select aria-label="Project" value={selectedProjectId ?? 'all'} onChange={(event) => onSelectProject(event.target.value === 'all' ? null : event.target.value)}>
