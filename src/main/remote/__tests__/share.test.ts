@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { base64UrlDecode, decodePairLink, decodeShareLink, parseFrame, type Frame, type HandshakeErrorCode, type Hs1Payload, type Hs2Payload, type ShareOffer } from '@shared/remote'
 import { HandshakeError, SecureChannel, clientFinishHs2, clientHs1, generateKeyPair, type KeyPair } from '@shared/remote/crypto'
