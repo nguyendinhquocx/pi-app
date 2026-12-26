@@ -321,6 +321,10 @@ const methodSamples: Samples = {
     result: { shares: [{ id: 'share_1', sessionKey, mode: 'operator', needPass: true, exp: 1791205800000, createdAt: 1791100000000, lastUsedAt: 1791150000000, guestCount: 2 }] },
   },
   'share.revoke': { params: { shareId: 'share_1' }, result: { ok: true } },
+  'share.create': {
+    params: { sessionKey, mode: 'operator', pass: 'sample-pass', expMinutes: 1440 },
+    result: { link: 'https://li.quoc.app/#s=sample', share: { id: 'share_1', sessionKey, mode: 'operator', needPass: true, exp: 1791205800000, createdAt: 1791100000000, guestCount: 0 } },
+  },
   'ui.respond': { params: { id: 'u6', result: { cancelled: false, answers: [] } }, result: { accepted: true } },
   'ui.cancel': { params: { id: 'u1' }, result: { accepted: false } },
   'ui.activity': { params: { id: 'u8', sessionKey }, result: { accepted: true } },

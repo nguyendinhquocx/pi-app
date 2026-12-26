@@ -361,6 +361,9 @@ export class RemoteRpc {
         if (!ctx.shares) throw new RpcFail('not_supported', 'share management is unavailable')
         return { shares: ctx.shares.list() }
       },
+      'share.create': async () => {
+        throw new RpcFail('not_supported', 'share creation is unavailable')
+      },
       'share.revoke': async (_c, p) => {
         if (!ctx.shares) throw new RpcFail('not_supported', 'share management is unavailable')
         return { ok: ctx.shares.revoke(p.shareId) }

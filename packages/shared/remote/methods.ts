@@ -13,6 +13,12 @@ import { UiRequestSchema, UiResponseSchema } from './ui'
 /** RPC table: method name → params / result schema and the minimum device role. */
 
 export const RoleSchema = z.enum(['viewer', 'operator'])
+/** Minimum password length for new guest links. */
+export const SHARE_PASS_MIN_LENGTH = 6
+/** `host.hello.features` flags: host can mint links / a link works from anywhere / tailnet only. */
+export const SHARE_CREATE_FEATURE = 'shareCreate'
+export const SHARE_PUBLIC_FEATURE = 'sharePublic'
+export const SHARE_TAILNET_FEATURE = 'shareTailnet'
 export type Role = z.infer<typeof RoleSchema>
 
 export const CACHE_WARMING_MODES = ['off', 'streaming', 'idle'] as const
@@ -481,6 +487,14 @@ export const REMOTE_METHODS = {
   /** Host-local guest-share inventory and revocation; never returns bearer/pass material. */
   'share.list': method(empty, z.object({ shares: z.array(ShareSummarySchema) }).strict(), 'operator'),
   'share.revoke': method(z.object({ shareId: z.string().min(1) }).strict(), z.object({ ok: z.boolean() }).strict(), 'operator'),
+  /** Mint a guest link from a paired operator. The link is returned exactly once (never stored). */
+  'share.create': method(
+    z
+      .object({ sessionKey, mode: RoleSchema, pass: z.string().min(SHARE_PASS_MIN_LENGTH).max(200).optional(), expMinutes: z.union([z.literal(60), z.literal(1440), z.literal(10080)]) })
+      .strict(),
+    z.object({ link: z.string(), share: ShareSummarySchema }).strict(),
+    'operator',
+  ),
   'ui.respond': method(
     UiResponseSchema,
     z.object({
