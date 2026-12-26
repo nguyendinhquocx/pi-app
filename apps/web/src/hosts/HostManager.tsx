@@ -337,7 +337,8 @@ export function HostManager({ keyStore, socketFactory, initialDialogOpen = false
     // and only that candidate counts as explicit — async failover to a LAN candidate
     // must stop at the LNA gate again instead of inheriting the earlier gesture.
     const resumeStatus = guestStatusRef.current
-    const resumeIndex = explicit && resumeStatus.kind === 'permission' ? candidates.indexOf(resumeStatus.endpoint) : -1
+    const resumeEndpoint = explicit && resumeStatus.kind === 'permission' ? resumeStatus.endpoint : undefined
+    const resumeIndex = resumeEndpoint ? candidates.indexOf(resumeEndpoint) : -1
     const startIndex = fromIndex > 0 ? fromIndex : Math.max(0, resumeIndex)
 
     const startCandidate = async (index: number): Promise<void> => {
