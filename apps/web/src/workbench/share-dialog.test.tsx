@@ -8,6 +8,8 @@ import { SessionRail } from './SessionRail'
 
 const sessionKey = '/home/u/.pi/agent/sessions/--work--/a.jsonl'
 const link = 'https://li.quoc.app/#s=abc'
+/** What the sheet shows: the host link tagged with the owner's theme. */
+const shown = 'https://li.quoc.app/?t=light#s=abc'
 const row = (over: Partial<ShareSummary> = {}): ShareSummary => ({ id: 'sh_one_000001', sessionKey, mode: 'viewer', needPass: false, exp: Date.now() + 86_400_000, createdAt: Date.now(), guestCount: 0, ...over })
 
 function host(opts: { features?: string[]; shares?: ShareSummary[]; create?: (params: unknown) => Promise<unknown>; online?: boolean } = {}) {
@@ -54,7 +56,7 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
     open(h)
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'Chỉ xem' })))
     submit()
-    await waitFor(() => expect(screen.getByText(link)).toBeTruthy())
+    await waitFor(() => expect(screen.getByText(shown)).toBeTruthy())
     expect(h.calls.find((c) => c.method === 'share.create')!.params).toEqual({ sessionKey, mode: 'viewer', expMinutes: 1440 })
     expect(writeText).not.toHaveBeenCalled()
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Copy link' })))
@@ -81,7 +83,7 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
     const { onClose } = open(host())
     await waitFor(() => screen.getByRole('button', { name: 'Tạo link' }))
     submit()
-    await waitFor(() => screen.getByText(link))
+    await waitFor(() => screen.getByText(shown))
     fireEvent.click(screen.getByRole('button', { name: 'Đóng' }))
     expect(screen.getByText('Link chưa được copy. Đóng luôn?')).toBeTruthy()
     expect(onClose).not.toHaveBeenCalled()
@@ -97,7 +99,7 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
     open(host())
     await waitFor(() => screen.getByRole('button', { name: 'Tạo link' }))
     submit()
-    await waitFor(() => screen.getByText(link))
+    await waitFor(() => screen.getByText(shown))
     fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('Không copy được, hãy bôi đen link và copy tay.'))
   })
@@ -149,7 +151,7 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(onClose).not.toHaveBeenCalled()
     finish({ link, share: row() })
-    await waitFor(() => screen.getByText(link))
+    await waitFor(() => screen.getByText(shown))
   })
 
   it('drops a list response that was requested before a revoke', async () => {

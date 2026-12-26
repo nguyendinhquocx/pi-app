@@ -1020,8 +1020,7 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
 
   const guestPassRetry = guest?.passRequired ? (
     <form onSubmit={(event) => { event.preventDefault(); if (guest.passValue) guest.onConnectWithPass?.(guest.passValue) }} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
-      <label htmlFor="guest-retry-pass">Mật khẩu chia sẻ</label>
-      <input id="guest-retry-pass" type="password" autoComplete="current-password" value={guest.passValue ?? ''} onChange={(event) => guest.onPassChange?.(event.target.value)} style={{ minHeight: 40 }} />
+      <input className="share-input guest-retry" aria-label="Mật khẩu chia sẻ" placeholder="Mật khẩu" type="password" autoComplete="current-password" value={guest.passValue ?? ''} onChange={(event) => guest.onPassChange?.(event.target.value)} />
       <button type="submit" disabled={!guest.passValue}>Kết nối</button>
     </form>
   ) : null

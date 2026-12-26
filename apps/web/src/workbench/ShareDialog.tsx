@@ -18,6 +18,10 @@ const OFFLINE = 'Mất kết nối — đang thử lại…'
 const UNCERTAIN = 'Chưa rõ link đã tạo chưa. Nó có thể hiện muộn; thấy link lạ thì thu hồi.'
 const LIST_REFRESH_MS = 5000
 
+/** The guest page follows the theme the owner is using; a query keeps older links parsable. */
+const withTheme = (link: string): string =>
+  link.replace('/#s=', `/?t=${document.documentElement.classList.contains('dark') ? 'dark' : 'light'}#s=`)
+
 export const isLiveShare = (share: ShareSummary, now: number): boolean => share.revokedAt === undefined && share.exp > now
 
 /** Known host refusals in plain words; anything else gets the action's own short sentence. */
@@ -179,7 +183,7 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
       listSeqRef.current++
       apply([made.share, ...shares.filter((share) => share.id !== made.share.id)])
       setPass('')
-      setResult({ link: made.link, mode, minutes })
+      setResult({ link: withTheme(made.link), mode, minutes })
       setCopied(false)
       setCopyFailed(false)
       setTaken(false)

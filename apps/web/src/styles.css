@@ -704,6 +704,9 @@ button.tool-head:hover { background: transparent; }
 .empty-state h2 { margin: 0 0 7px; font-size: 15px; font-weight: 600; }
 .empty-state p { margin: 0 0 18px; color: var(--text-secondary); font-size: 12px; }
 .empty-state button { min-width: 118px; background: var(--bg-2); font-weight: 550; }
+.empty-state h2 + p, .empty-state h2 + form { margin-top: 16px; }
+.empty-state .share-input.guest-pass { display: block; margin: 0 0 10px; text-align: center; }
+.share-input.guest-retry { width: auto; flex: 1 1 140px; min-width: 0; }
 
 @media (max-width: 768px) {
   .composer { padding: 9px 10px max(10px, env(safe-area-inset-bottom)); }

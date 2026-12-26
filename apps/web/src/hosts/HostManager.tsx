@@ -79,23 +79,21 @@ function GuestGate({ entry, status, pass, passOpen, onPassChange, onClosePass, o
     <main className="empty-state">
       <section className="empty-state-inner" aria-labelledby="guest-heading">
         <h2 id="guest-heading">{offer.sessionLabel || 'Phiên được chia sẻ'}</h2>
-        <p>Host: <strong>{offer.hostName}</strong></p>
-        <p>Chế độ: <strong>{offer.mode === 'viewer' ? 'Chỉ xem' : 'Chỉnh sửa'}</strong></p>
         {status.message && <p role={status.kind === 'error' || status.kind === 'permission' ? 'alert' : 'status'}>{status.message}</p>}
         {offer.needPass && passOpen && (
           <form onSubmit={(event) => { event.preventDefault(); onConnect() }}>
-            <label htmlFor="guest-share-pass">Mật khẩu chia sẻ</label>
             <input
-              id="guest-share-pass"
+              className="share-input guest-pass"
+              aria-label="Mật khẩu chia sẻ"
+              placeholder="Mật khẩu"
               type="password"
               autoComplete="current-password"
               value={pass}
               onChange={(event) => onPassChange(event.target.value)}
               onKeyDown={(event) => { if (event.key === 'Escape') { event.preventDefault(); onClosePass() } }}
-              style={{ boxSizing: 'border-box', width: '100%', minHeight: 44, margin: '6px 0 10px' }}
             />
             <button type="submit" disabled={busy || !pass} style={{ minHeight: 44 }}>
-              {status.code === 'wrong_pass' ? 'Thử lại' : 'Kết nối'}
+              {status.code === 'wrong_pass' ? 'Thử lại' : offer.mode === 'viewer' ? 'Vào xem' : 'Vào chỉnh sửa'}
             </button>
           </form>
         )}
