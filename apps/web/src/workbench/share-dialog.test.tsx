@@ -122,6 +122,8 @@ describe('ShareDialog (SPEC-2026-12-26)', () => {
   it.each([
     ['conflict', 'share_quota', 'Đã đủ 20 link. Thu hồi bớt rồi tạo tiếp.'],
     ['rate_limited', 'share_rate_limited', 'Tạo quá nhanh. Thử lại sau một phút.'],
+    ['forbidden', 'device_not_operator', 'Thiết bị này không còn quyền tạo link.'],
+    ['internal', 'ENOSPC: no space left on device', 'Không tạo được link. Thử lại.'],
   ])('explains %s and keeps the choices', async (code, message, shown) => {
     open(host({ create: rejected(code, message) }))
     await waitFor(() => screen.getByRole('radio', { name: '7 ngày' }))

@@ -20,13 +20,15 @@ const LIST_REFRESH_MS = 5000
 
 export const isLiveShare = (share: ShareSummary, now: number): boolean => share.revokedAt === undefined && share.exp > now
 
-function errorText(error: unknown): string {
+/** Known host refusals in plain words; anything else gets the action's own short sentence. */
+function errorText(error: unknown, fallback: string): string {
   if (error instanceof RpcRejectedError) {
     if (error.rpcError.message === 'share_quota') return 'Đã đủ 20 link. Thu hồi bớt rồi tạo tiếp.'
+    if (error.rpcError.message === 'device_not_operator') return 'Thiết bị này không còn quyền tạo link.'
+    if (error.rpcError.message === 'no_web_endpoint') return 'Máy này chưa có đường kết nối cho link chia sẻ.'
     if (error.rpcError.code === 'rate_limited') return 'Tạo quá nhanh. Thử lại sau một phút.'
-    return error.rpcError.message
   }
-  return error instanceof Error ? error.message : String(error)
+  return fallback
 }
 
 /** The request may have reached the host: never retry on the owner's behalf. */
@@ -113,7 +115,8 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
       })
       .catch((e) => {
         if (!aliveRef.current) return
-        setError(errorText(e))
+        // Offline already has its own line.
+        if (conn.online) setError(errorText(e, 'Không tải được danh sách link.'))
         setView('create')
       })
     return () => {
@@ -192,7 +195,7 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
       } else if (e instanceof RpcRejectedError && e.rpcError.message === 'session_not_found') {
         onSessionGone()
       } else {
-        setError(errorText(e))
+        setError(errorText(e, 'Không tạo được link. Thử lại.'))
       }
     } finally {
       creatingRef.current = false
@@ -206,14 +209,17 @@ export function ShareDialog({ conn, sessionKey, title, hadShare, onClose, onShar
     setRowErrors({})
     try {
       const answer = await conn.request('share.revoke', { shareId })
-      if (!answer.ok) throw new Error('Link không còn hoặc đã được thu hồi.')
+      if (!answer.ok) {
+        setRowErrors({ [shareId]: 'Link không còn hoặc đã được thu hồi.' })
+        return
+      }
       if (!aliveRef.current) return
       listSeqRef.current++
       const mine = apply(shares.map((share) => (share.id === shareId ? { ...share, revokedAt: Date.now() } : share)))
       if (mine.length === 0) openCreate()
       void refresh().catch(() => undefined)
     } catch (e) {
-      if (aliveRef.current) setRowErrors({ [shareId]: errorText(e) })
+      if (aliveRef.current) setRowErrors({ [shareId]: errorText(e, 'Không thu hồi được link. Thử lại.') })
     } finally {
       if (aliveRef.current) setRevokingId(null)
     }
