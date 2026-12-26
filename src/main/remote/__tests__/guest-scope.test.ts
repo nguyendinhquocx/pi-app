@@ -189,6 +189,7 @@ beforeEach(async () => {
     { user: 'second user turn', answer: 'second answer' },
   ])
   otherSession = host.addSession('/work/pi-app', 'other session', [{ user: 'other private prompt', answer: 'other private answer' }])
+  host.serveConfig = () => 'host.example.ts.net'
   gw = new RemoteGateway(host, () => now)
   gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
   await gw.start({ port: 0, host: '127.0.0.1' })
@@ -251,6 +252,7 @@ describe('guest RPC scope', () => {
     ]
 
     for (const testCase of cases) {
+      now += 7_000 // This unrelated scope matrix creates more than ten links.
       const file = host.addSession('/work/pi-app', `scope-positive-${++sequence}`, [
         { user: 'first turn', answer: 'first answer', tools: [{ name: 'read', args: { path: 'src/index.ts' }, output: 'contents' }] },
         { user: 'second turn', answer: 'second answer' },

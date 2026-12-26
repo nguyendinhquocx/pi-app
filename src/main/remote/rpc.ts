@@ -28,7 +28,7 @@ export type RpcContext = {
   ui: UiRouter
   hostId: () => string
   assets: () => AssetInfo[]
-  features: string[]
+  features: string[] | (() => string[])
   endpoints?: () => string[]
   /** Owner protocol version the host SDK enforces (absent on pre-T1 builds). */
   ownerProtocol?: () => number | null
@@ -42,7 +42,7 @@ export type RpcContext = {
   /** Optional clock seam for bounded per-connection violation windows. */
   now?: () => number
   /** Host operator share management; revoke must route through the gateway to kick live guests. */
-  shares?: { list(): ShareSummary[]; revoke(shareId: string): boolean }
+  shares?: { list(): ShareSummary[]; revoke(shareId: string): boolean; create?(caller: RpcCaller, input: MethodParams<'share.create'>): Promise<MethodResult<'share.create'>> }
 }
 
 /** Per-connection remote terminals: only the opener drives them; closed on disconnect. */
@@ -101,7 +101,7 @@ export class RemoteRpc {
           epoch: hub.epoch,
           deviceId: caller.deviceId,
           role: caller.role(),
-          features: ctx.features,
+          features: typeof ctx.features === 'function' ? ctx.features() : ctx.features,
         }
         // A share guest must not learn the live one-use pairing token, LAN endpoints, or
         // owner protocol. Keep required HelloResult fields, but never expose the host asset list.
@@ -361,8 +361,9 @@ export class RemoteRpc {
         if (!ctx.shares) throw new RpcFail('not_supported', 'share management is unavailable')
         return { shares: ctx.shares.list() }
       },
-      'share.create': async () => {
-        throw new RpcFail('not_supported', 'share creation is unavailable')
+      'share.create': async (caller, p) => {
+        if (!ctx.shares?.create) throw new RpcFail('not_supported', 'share creation is unavailable')
+        return ctx.shares.create(caller, p)
       },
       'share.revoke': async (_c, p) => {
         if (!ctx.shares) throw new RpcFail('not_supported', 'share management is unavailable')

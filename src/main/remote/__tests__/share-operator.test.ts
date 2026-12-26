@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
-import { base64UrlDecode, decodePairLink, decodeShareLink, parseFrame, type Frame, type HandshakeErrorCode, type Hs2Payload, type ShareOffer } from '@shared/remote'
+import { base64UrlDecode, decodePairLink, decodeShareLink, parseFrame, REMOTE_METHODS, type Frame, type HandshakeErrorCode, type Hs2Payload, type ShareOffer } from '@shared/remote'
 import { HandshakeError, SecureChannel, clientFinishHs2, clientHs1, generateKeyPair } from '@shared/remote/crypto'
 import { RemoteGateway } from '../gateway'
 import { FakeHost } from '../testing/fake-host'
@@ -107,6 +107,7 @@ beforeEach(async () => {
   host = new FakeHost({ projects: ['/work/pi-app'] })
   host.store.set('remote', { enabled: true, port: 47900, hostId: 'h_share_operator', devices: [], projects: ['/work/pi-app'] })
   sessionKey = host.addSession('/work/pi-app', 'share target', [{ user: 'question', answer: 'answer' }])
+  host.serveConfig = () => 'host.example.ts.net'
   gw = new RemoteGateway(host)
   gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
   await gw.start({ port: 0, host: '127.0.0.1' })
@@ -120,9 +121,140 @@ afterEach(async () => {
 })
 
 describe('share operator RPC', () => {
+  it('creates with strict old list schema, validates session, password and endpoints at request time', async () => {
+    const operator = await pair('creator')
+    const params = { sessionKey, mode: 'viewer' as const, expMinutes: 60 as const }
+    const hello = await operator.call('host.hello', { app: { name: 'test', version: '1', platform: 'node' }, caps: { templates: [], piUi: [], uiKinds: [] } })
+    expect(hello.features).toContain('shareCreate')
+    expect(hello.features).toContain('shareTailnet')
+    const created = await operator.call('share.create', params)
+    expect(decodeShareLink(created.link)?.sessionKey).toBe(sessionKey)
+    expect(REMOTE_METHODS['share.list'].result.safeParse(await operator.call('share.list', {})).success).toBe(true)
+    expect((host.store.get('remote.shares') as Array<{ createdBy?: string }>)[0].createdBy).toBe(operator.hello!.deviceId)
+    await expect(operator.call('share.create', { ...params, mode: 'operator' })).rejects.toMatchObject({ err: { code: 'bad_request' } })
+    await expect(operator.call('share.create', { ...params, mode: 'operator', pass: 'short' })).rejects.toBeTruthy()
+    await expect(operator.call('share.create', { ...params, sessionKey: '/outside/secret.jsonl' })).rejects.toMatchObject({ err: { code: 'not_found' } })
+    host.serveConfig = () => null
+    await expect(operator.call('share.create', params)).rejects.toMatchObject({ err: { code: 'not_supported' } })
+    const noEndpoint = await admin('/admin/v1/shares', 'POST', params)
+    expect(noEndpoint.body).toMatchObject({ error: 'no_web_endpoint' })
+    const nextHello = await operator.call('host.hello', { app: { name: 'test', version: '1', platform: 'node' }, caps: { templates: [], piUi: [], uiKinds: [] } })
+    expect(nextHello.features).not.toContain('shareTailnet')
+  })
+
+  it('advertises public only for the configured CSP public endpoint', async () => {
+    await gw.stop()
+    const config = host.store.get('remote') as Record<string, unknown>
+    host.store.set('remote', { ...config, publicEndpoint: 'lii.quoc.app' })
+    host.serveConfig = () => null
+    gw = new RemoteGateway(host)
+    gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
+    await gw.start({ port: 0, host: '127.0.0.1' })
+    const operator = await pair('public-creator')
+    const hello = await operator.call('host.hello', { app: { name: 'test', version: '1', platform: 'node' }, caps: { templates: [], piUi: [], uiKinds: [] } })
+    expect(hello.features).toContain('sharePublic')
+    expect(hello.features).not.toContain('shareTailnet')
+    const result = await operator.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })
+    expect(decodeShareLink(result.link)?.endpoints).toContain('wss://lii.quoc.app/ws')
+  })
+
+  it.each(['revoke', 'remove', 'downgrade'] as const)('%s permanently revokes creator links and closes live guests', async (action) => {
+    const operator = await pair('creator')
+    const created = await operator.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })
+    const offer = decodeShareLink(created.link)!
+    const guest = new ShareNodeRemoteClient(generateKeyPair(), 'live-guest')
+    await guest.connectShare(endpoint(), base64UrlDecode(offer.hostPub), { id: offer.shareId, token: offer.shareToken })
+    clients.push(guest)
+    const id = operator.hello!.deviceId
+    if (action === 'revoke') gw.revokeDevice(id)
+    else if (action === 'remove') gw.removeDevice(id)
+    else gw.setDeviceRole(id, 'viewer')
+    await guest.waitForClose()
+    expect(guest.closeCode).toBe(4006)
+    if (action === 'downgrade') gw.setDeviceRole(id, 'operator')
+    else gw.auth.registerDevice(operator.identity.pub, 'creator', 'node')
+    expect(gw.shares.get(offer.shareId)?.revokedAt).toBeTypeOf('number')
+    const retry = new ShareNodeRemoteClient(generateKeyPair(), 'retry')
+    clients.push(retry)
+    await expect(retry.connectShare(endpoint(), base64UrlDecode(offer.hostPub), { id: offer.shareId, token: offer.shareToken })).rejects.toMatchObject({ code: 'share_revoked' })
+  })
+
+  it('rechecks caller after an asynchronous session lookup, even after rights are restored', async () => {
+    const operator = await pair('creator')
+    const id = operator.hello!.deviceId
+    const original = host.listSessions.bind(host)
+    let release!: () => void
+    let entered!: () => void
+    const waiting = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    host.listSessions = async (project) => { entered(); await gate; return original(project) }
+    const pending = operator.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })
+    await waiting
+    gw.setDeviceRole(id, 'viewer')
+    gw.setDeviceRole(id, 'operator')
+    release()
+    await expect(pending).rejects.toMatchObject({ err: { code: 'forbidden' } })
+    expect(gw.shares.list()).toHaveLength(0)
+  })
+
+  it.each(['gateway-revoke', 'persisted-downgrade'] as const)('rejects guest handshake after %s during session lookup', async (action) => {
+    const operator = await pair('creator')
+    const created = await operator.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })
+    const offer = decodeShareLink(created.link)!
+    const original = host.listSessions.bind(host)
+    let release!: () => void
+    let entered!: () => void
+    const waiting = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    host.listSessions = async (project) => { entered(); await gate; return original(project) }
+    const guest = new ShareNodeRemoteClient(generateKeyPair(), 'race-guest')
+    clients.push(guest)
+    const pending = guest.connectShare(endpoint(), base64UrlDecode(offer.hostPub), { id: offer.shareId, token: offer.shareToken })
+    await waiting
+    if (action === 'gateway-revoke') gw.revokeDevice(operator.hello!.deviceId)
+    else gw.auth.setDeviceRole(operator.hello!.deviceId, 'viewer') // simulate crash boundary before share cleanup
+    release()
+    await expect(pending).rejects.toMatchObject({ code: 'share_revoked' })
+    expect(gw.shares.get(offer.shareId)?.revokedAt).toBeTypeOf('number')
+  })
+
+  it('revokes invalid creators during restart while retaining old unowned links', async () => {
+    const operator = await pair('creator')
+    const created = await operator.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })
+    const old = gw.shares.create({ sessionKey, mode: 'viewer' })
+    // Simulate a crash after auth persistence but before share cleanup.
+    gw.auth.setDeviceRole(operator.hello!.deviceId, 'viewer')
+    await gw.stop()
+    gw = new RemoteGateway(host)
+    gw.endpointHosts = () => [{ host: '127.0.0.1', kind: 'lan' }]
+    await gw.start({ port: 0, host: '127.0.0.1' })
+    expect(gw.shares.get(created.share.id)?.revokedAt).toBeTypeOf('number')
+    expect(gw.shares.isActive(old.share.id)).toBe(true)
+    gw.setDeviceRole(operator.hello!.deviceId, 'operator')
+    expect(gw.shares.isActive(created.share.id)).toBe(false)
+  })
+
+  it('enforces shared rate and atomic live quota', async () => {
+    const operator = await pair('creator')
+    for (let i = 0; i < 19; i++) gw.shares.create({ sessionKey, mode: 'viewer' })
+    const params = { sessionKey, mode: 'viewer' as const, expMinutes: 60 as const }
+    const results = await Promise.allSettled([operator.call('share.create', params), operator.call('share.create', params)])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    expect(gw.shares.list().filter((s) => !s.revokedAt && s.exp > Date.now())).toHaveLength(20)
+  })
+
+  it('limits creation attempts across RPC and admin', async () => {
+    const operator = await pair('creator')
+    const params = { sessionKey, mode: 'viewer' as const, expMinutes: 60 as const }
+    for (let i = 0; i < 9; i++) await operator.call('share.create', params)
+    expect((await admin('/admin/v1/shares', 'POST', params)).status).toBe(200)
+    await expect(operator.call('share.create', params)).rejects.toMatchObject({ err: { code: 'rate_limited' } })
+  })
+
   it('denies share.list and share.revoke to viewer devices and even operator-mode guests', async () => {
     const viewer = await pair('viewer-device')
     expect(gw.setDeviceRole(viewer.hello!.deviceId, 'viewer')).toBe(true)
+    await expect(viewer.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })).rejects.toMatchObject({ err: { code: 'forbidden' } })
     await expect(viewer.call('share.list', {})).rejects.toMatchObject({ err: { code: 'forbidden' } })
     await expect(viewer.call('share.revoke', { shareId: 'sh_not_real_1' })).rejects.toMatchObject({ err: { code: 'forbidden' } })
 
@@ -131,8 +263,9 @@ describe('share operator RPC', () => {
     await guest.connectShare(endpoint(), base64UrlDecode(guestOffer.hostPub), { id: guestOffer.shareId, token: guestOffer.shareToken, pass: 'secret-passphrase' })
     clients.push(guest)
     expect(guest.hello).toMatchObject({ role: 'operator', deviceId: `guest_${guestOffer.shareId}` })
+    await expect(guest.call('share.create', { sessionKey, mode: 'viewer', expMinutes: 60 })).rejects.toMatchObject({ err: { code: 'forbidden' } })
     await expect(guest.call('share.list', {})).rejects.toMatchObject({ err: { code: 'forbidden' } })
-    await expect(guest.call('share.revoke', { shareId: guestOffer.shareId })).rejects.toMatchObject({ err: { code: 'forbidden' } })
+    await expect(guest.call('share.revoke', { shareId: guestOffer.shareId })).rejects.toBeTruthy() // third violation closes the guest
   })
 
   it('lets a paired operator list safe summaries and revoke through the gateway, kicking live guests', async () => {

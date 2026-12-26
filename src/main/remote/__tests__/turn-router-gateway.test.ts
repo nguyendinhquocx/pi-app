@@ -100,7 +100,7 @@ afterEach(async () => {
 })
 
 describe('negotiation via host.hello features', () => {
-  it('flag on → hello advertises tuiInject; flag off → byte-identical legacy features', async () => {
+  it('flag on → hello advertises tuiInject; flag off → only the share feature is added', async () => {
     await startGateway(true)
     const c = await pairNew()
     const hello = await c.call('host.hello', { app: { name: 't', version: '1', platform: 'node' }, caps: { templates: [], piUi: [], uiKinds: [] } })
@@ -111,7 +111,7 @@ describe('negotiation via host.hello features', () => {
     await startGateway(false)
     const c2 = await pairNew()
     const hello2 = await c2.call('host.hello', { app: { name: 't', version: '1', platform: 'node' }, caps: { templates: [], piUi: [], uiKinds: [] } })
-    expect(hello2.features).toEqual(['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps'])
+    expect(hello2.features).toEqual(['capabilities', 'cacheWarming', 'sessionCreate', 'assets', 'ownerProtocol', 'terminal', 'files', 'sessionOps', 'shareCreate'])
   })
 })
 

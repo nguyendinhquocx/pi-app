@@ -4,11 +4,12 @@ import { networkInterfaces } from 'node:os'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer } from 'ws'
 import { normalizeSessionFileKey } from '@shared/session-file-key'
-import { base64UrlEncode, encodePairLink, encodeShareLink, encodeWebPairLink, isPrivateHost, type Role } from '@shared/remote'
+import { base64UrlEncode, encodePairLink, encodeShareLink, encodeWebPairLink, isPrivateHost, SHARE_PASS_MIN_LENGTH, SHARE_CREATE_FEATURE, SHARE_PUBLIC_FEATURE, SHARE_TAILNET_FEATURE, type Role } from '@shared/remote'
 import { AssetStore } from './assets'
 import { AuthStore, sameSecret, type DeviceRecord } from './auth-store'
 import { RemoteConnection } from './connection'
-import { ShareStore } from './share-store'
+import { ShareStore, type CreateShareInput, type ShareSummary } from './share-store'
+import { RpcFail } from './errors'
 import type { HostSessionRow, RemoteHostPort, RemoteTapSink } from './host-port'
 import { RemoteRpc } from './rpc'
 import { SessionHub, type HubClient } from './session-hub'
@@ -218,6 +219,8 @@ export class RemoteGateway {
   private readonly shareFailures = new Map<string, { count: number; since: number }>()
   private readonly shareConnections = new Map<string, Set<RemoteConnection>>()
   private globalHandshakeWindow = { count: 0, since: 0 }
+  private shareCreateTimes: number[] = []
+  private readonly deviceShareEpoch = new Map<string, number>()
   private shareSweepTimer: ReturnType<typeof setInterval> | null = null
   private readonly shareSweepIntervalMs: number
 
@@ -227,7 +230,7 @@ export class RemoteGateway {
     opts: { turnRouter?: TurnRouter; resolveSessionFence?: TurnRouterDeps['resolveSessionFence']; agentDir?: () => string; bridgeClient?: BridgeClient; shareSweepIntervalMs?: number } = {},
   ) {
     this.auth = new AuthStore(port, now)
-    this.shares = new ShareStore(port, now)
+    this.shares = new ShareStore(port, now, (id) => this.creatorAllowed(id))
     this.shareSweepIntervalMs = opts.shareSweepIntervalMs ?? SHARE_SWEEP_INTERVAL_MS
     const bridge = opts.bridgeClient ?? getSharedBridgeClient()
     this.ui = new UiRouter(port, (event, payload, sessionKey) => {
@@ -266,9 +269,8 @@ export class RemoteGateway {
       ui: this.ui,
       hostId: () => this.auth.config.hostId,
       assets: () => this.assets.infos(),
-      // `tuiInject` is advertised only while the feature flag is on: with the flag off the
-      // hello must stay byte-identical to the legacy host (old clients never see a new feature).
-      features: isTuiPromptInjectEnabled() ? [...REMOTE_FEATURES, TUI_INJECT_FEATURE] : REMOTE_FEATURES,
+      // Compute feature flags at each hello so endpoint changes are reflected immediately.
+      features: () => [...REMOTE_FEATURES, ...(isTuiPromptInjectEnabled() ? [TUI_INJECT_FEATURE] : []), SHARE_CREATE_FEATURE, ...this.shareEndpointFeatures()],
       endpoints: () => this.endpoints(),
       ownerProtocol: () => this.port.hostStatus().ownerProtocol ?? null,
       webPairLink: () => this.webPairLink(),
@@ -277,6 +279,10 @@ export class RemoteGateway {
       shares: {
         list: () => this.shares.list((id) => this.guestCount(id)),
         revoke: (id) => this.revokeShare(id),
+        create: async (caller, input) => {
+          const { link, share } = await this.createShare(input, caller.deviceId)
+          return { link, share }
+        },
       },
       now,
       turnRouter: opts.turnRouter ?? createPortTurnRouter(port, bridge, { resolveSessionFence: opts.resolveSessionFence }),
@@ -688,38 +694,15 @@ export class RemoteGateway {
         res.end(JSON.stringify({ error: 'invalid_expiry' }))
         return
       }
-      if (input.mode === 'operator' && typeof input.pass !== 'string') {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'pass_required' }))
+      try {
+        const result = await this.createShare({ sessionKey: input.sessionKey, mode: input.mode, ...(typeof input.pass === 'string' ? { pass: input.pass } : {}), ...(typeof input.expMinutes === 'number' ? { expMinutes: input.expMinutes } : {}) })
+        return this.respondJson(res, { link: result.link, share: { ...result.share, sessionLabel: result.sessionLabel } })
+      } catch (error) {
+        if (!(error instanceof RpcFail)) throw error
+        res.writeHead(error.code === 'not_found' ? 404 : error.code === 'rate_limited' ? 429 : 400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: error.message }))
         return
       }
-      const session = await this.findShareSession(input.sessionKey)
-      if (!session) {
-        res.writeHead(404, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'session_not_found' }))
-        return
-      }
-      const created = this.shares.create({
-        sessionKey: normalizeSessionFileKey(session.sessionFile),
-        mode: input.mode,
-        ...(typeof input.pass === 'string' ? { pass: input.pass } : {}),
-        ...(typeof input.expMinutes === 'number' ? { expMinutes: input.expMinutes } : {}),
-      })
-      const link = encodeShareLink({
-        v: 1,
-        hostId: this.auth.config.hostId,
-        hostName: this.port.hostName(),
-        hostPub: base64UrlEncode(this.auth.hostKey().pub),
-        endpoints: this.endpoints(),
-        shareId: created.share.id,
-        shareToken: created.token,
-        sessionKey: created.share.sessionKey,
-        mode: created.share.mode,
-        needPass: created.share.needPass,
-        exp: created.share.exp,
-        sessionLabel: session.title,
-      })
-      return this.respondJson(res, { link, share: { ...created.share, sessionLabel: session.title } })
     }
     const shareRevoke = /^\/admin\/v1\/shares\/([A-Za-z0-9_-]+)$/.exec(path)
     if (shareRevoke) {
@@ -892,12 +875,52 @@ export class RemoteGateway {
     return this.pairLink()
   }
 
+  private creatorAllowed(id: string): boolean {
+    const device = this.auth.device(id)
+    return !!device && device.revokedAt === undefined && device.role === 'operator'
+  }
+
+  private shareEndpointFeatures(): string[] {
+    const endpoints = this.endpoints()
+    const names = endpoints.flatMap((endpoint) => {
+      try { const url = new URL(endpoint); return url.protocol === 'wss:' ? [url.hostname.toLowerCase()] : [] } catch { return [] }
+    })
+    return [
+      ...(names.some((name) => name.endsWith('.ts.net') && name.length > '.ts.net'.length) ? [SHARE_TAILNET_FEATURE] : []),
+      ...(this.auth.config.publicEndpoint?.toLowerCase() === 'lii.quoc.app' && names.includes('lii.quoc.app') ? [SHARE_PUBLIC_FEATURE] : []),
+    ]
+  }
+
+  private async createShare(input: CreateShareInput, createdBy?: string): Promise<{ link: string; share: ShareSummary; sessionLabel: string }> {
+    if (input.mode === 'operator' && (!input.pass || input.pass.length < SHARE_PASS_MIN_LENGTH)) throw new RpcFail('bad_request', 'pass_required')
+    if (!this.shareEndpointFeatures().length) throw new RpcFail('not_supported', 'no_web_endpoint')
+    const now = this.now()
+    this.shareCreateTimes = this.shareCreateTimes.filter((time) => time > now - 60_000)
+    if (this.shareCreateTimes.length >= 10) throw new RpcFail('rate_limited', 'share_rate_limited')
+    this.shareCreateTimes.push(now)
+    const epoch = createdBy ? this.deviceShareEpoch.get(createdBy) ?? 0 : 0
+    if (createdBy && !this.creatorAllowed(createdBy)) throw new RpcFail('forbidden', 'device_not_operator')
+    const session = await this.findShareSession(input.sessionKey)
+    if (!session) throw new RpcFail('not_found', 'session_not_found')
+    if (createdBy && ((this.deviceShareEpoch.get(createdBy) ?? 0) !== epoch || !this.creatorAllowed(createdBy))) throw new RpcFail('forbidden', 'device_not_operator')
+    if (!this.shareEndpointFeatures().length) throw new RpcFail('not_supported', 'no_web_endpoint')
+    let created: ReturnType<ShareStore['create']>
+    try {
+      created = this.shares.create({ ...input, sessionKey: normalizeSessionFileKey(session.sessionFile), ...(createdBy ? { createdBy } : {}) })
+    } catch (error) {
+      if (error instanceof Error && error.message === 'share_quota') throw new RpcFail('conflict', 'share_quota')
+      throw error
+    }
+    const link = encodeShareLink({ v: 1, hostId: this.auth.config.hostId, hostName: this.port.hostName(), hostPub: base64UrlEncode(this.auth.hostKey().pub), endpoints: this.endpoints(), shareId: created.share.id, shareToken: created.token, sessionKey: created.share.sessionKey, mode: created.share.mode, needPass: created.share.needPass, exp: created.share.exp, sessionLabel: session.title })
+    return { link, share: created.share, sessionLabel: session.title }
+  }
+
   private async findShareSession(sessionKey: string): Promise<HostSessionRow | null> {
     const target = normalizeSessionFileKey(sessionKey)
     for (const projectId of this.allowedProjects()) {
       const rows = await this.port.listSessions(projectId).catch(() => [])
       const match = rows.find((row) => normalizeSessionFileKey(row.sessionFile) === target)
-      if (match) return match
+      if (match && this.allowedProjects().includes(projectId)) return match
     }
     return null
   }
@@ -908,20 +931,35 @@ export class RemoteGateway {
     return ok
   }
 
+  private revokeDeviceShares(id: string): void {
+    for (const shareId of this.shares.revokeByCreator(id)) {
+      for (const conn of [...(this.shareConnections.get(shareId) ?? [])]) conn.close(4006, 'share_revoked')
+    }
+  }
+
   revokeDevice(id: string): boolean {
     const ok = this.auth.revokeDevice(id)
+    this.deviceShareEpoch.set(id, (this.deviceShareEpoch.get(id) ?? 0) + 1)
+    this.revokeDeviceShares(id)
     for (const c of [...this.conns]) if (c.deviceId === id) c.close(4006, 'revoked')
     return ok
   }
 
   removeDevice(id: string): boolean {
     const ok = this.auth.removeDevice(id)
+    this.deviceShareEpoch.set(id, (this.deviceShareEpoch.get(id) ?? 0) + 1)
+    this.revokeDeviceShares(id)
     for (const c of [...this.conns]) if (c.deviceId === id) c.close(4006, 'removed')
     return ok
   }
 
   setDeviceRole(id: string, role: Role): boolean {
-    return this.auth.setDeviceRole(id, role)
+    const ok = this.auth.setDeviceRole(id, role)
+    if (ok && role === 'viewer') {
+      this.deviceShareEpoch.set(id, (this.deviceShareEpoch.get(id) ?? 0) + 1)
+      this.revokeDeviceShares(id)
+    }
+    return ok
   }
 
   status(enabled: boolean): GatewayStatus {

@@ -151,6 +151,7 @@ async function connectShare(offer: ShareOffer, pass?: string, hostHeader?: strin
 beforeEach(async () => {
   now = Date.now()
   host = new FakeHost({ projects: ['/work/pi-app', '/work/secret'] })
+  host.serveConfig = () => 'host.example.ts.net'
   host.store.set('remote', { enabled: true, port: 47900, hostId: 'h_share_test', devices: [], projects: ['/work/pi-app'] })
   session = host.addSession('/work/pi-app', 'share session', [{ user: 'question', answer: 'answer' }])
   host.addSession('/work/secret', 'private session', [{ user: 'private', answer: 'hidden' }])
@@ -167,6 +168,20 @@ afterEach(async () => {
 })
 
 describe('ShareStore and admin shares API', () => {
+  it('prunes only records expired or revoked over seven days on create and restart', async () => {
+    const expired = gw.shares.create({ sessionKey: session, mode: 'viewer', expMinutes: 5 })
+    const revoked = gw.shares.create({ sessionKey: session, mode: 'viewer', expMinutes: 10080 })
+    gw.revokeShare(revoked.share.id)
+    now += 7 * 24 * 60 * 60_000 + 1
+    const active = gw.shares.create({ sessionKey: session, mode: 'viewer', expMinutes: 10080 })
+    expect(gw.shares.get(revoked.share.id)).toBeUndefined()
+    expect(gw.shares.get(expired.share.id)).toBeDefined() // only seven days since expiry counts
+    now += 5 * 60_000
+    await restartGateway()
+    expect(gw.shares.get(expired.share.id)).toBeUndefined()
+    expect(gw.shares.isActive(active.share.id)).toBe(true)
+  })
+
   it('creates one-shot link metadata, persists only salted hashes, and lists without credentials', async () => {
     const pass = 'share-pass-not-for-storage-91'
     const { response, offer } = await createShare({ mode: 'operator', pass })

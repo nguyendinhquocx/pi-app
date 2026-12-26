@@ -29,6 +29,7 @@ export type ShareRecord = {
   createdAt: number
   lastUsedAt?: number
   revokedAt?: number
+  createdBy?: string
 }
 
 /** Safe metadata for admin list/create responses. No credential hashes or salts leave the store. */
@@ -53,6 +54,7 @@ export type CreateShareInput = {
   mode: Role
   pass?: string
   expMinutes?: number
+  createdBy?: string
 }
 
 const SHARE_ID_RE = /^sh_[A-Za-z0-9_-]{8,32}$/
@@ -90,6 +92,7 @@ function parseStoredRecord(value: unknown): ShareRecord | undefined {
   if (hasPassHash && (row.passN !== SHARE_SCRYPT_N || row.passR !== SHARE_SCRYPT_R || row.passP !== SHARE_SCRYPT_P)) return undefined
   if (row.lastUsedAt !== undefined && !Number.isSafeInteger(row.lastUsedAt)) return undefined
   if (row.revokedAt !== undefined && !Number.isSafeInteger(row.revokedAt)) return undefined
+  if (row.createdBy !== undefined && (typeof row.createdBy !== 'string' || !row.createdBy)) return undefined
   return {
     id: row.id,
     tokenHash: row.tokenHash,
@@ -107,6 +110,7 @@ function parseStoredRecord(value: unknown): ShareRecord | undefined {
     createdAt: row.createdAt!,
     ...(row.lastUsedAt !== undefined ? { lastUsedAt: row.lastUsedAt } : {}),
     ...(row.revokedAt !== undefined ? { revokedAt: row.revokedAt } : {}),
+    ...(row.createdBy !== undefined ? { createdBy: row.createdBy } : {}),
   }
 }
 
@@ -116,12 +120,28 @@ export class ShareStore {
   constructor(
     private readonly port: RemoteHostPort,
     private readonly now: () => number = Date.now,
+    private readonly creatorAllowed: (id: string) => boolean = () => true,
   ) {
     const raw = port.storage.get(SHARE_STORAGE_KEY)
     this.records = Array.isArray(raw) ? raw.flatMap((item) => {
       const parsed = parseStoredRecord(item)
       return parsed ? [parsed] : []
     }) : []
+    let changed = false
+    for (const share of this.records) {
+      if (share.createdBy && share.revokedAt === undefined && !this.creatorAllowed(share.createdBy)) {
+        share.revokedAt = this.now()
+        changed = true
+      }
+    }
+    if (this.prune() || changed) this.save()
+  }
+
+  private prune(): boolean {
+    const cutoff = this.now() - 7 * 24 * 60 * 60_000
+    const before = this.records.length
+    this.records = this.records.filter((row) => !(row.exp <= cutoff || (row.revokedAt !== undefined && row.revokedAt <= cutoff)))
+    return before !== this.records.length
   }
 
   private save(): void {
@@ -135,6 +155,8 @@ export class ShareStore {
   create(input: CreateShareInput): { token: string; share: ShareSummary } {
     if (input.mode !== 'viewer' && input.mode !== 'operator') throw new Error('invalid_share_mode')
     if (input.pass !== undefined && input.pass.length === 0) throw new Error('invalid_pass')
+    this.prune()
+    if (this.records.filter((row) => row.revokedAt === undefined && row.exp > this.now()).length >= 20) throw new Error('share_quota')
     const token = base64UrlEncode(randomBytes(32))
     const tokenSalt = randomSalt()
     const passSalt = input.pass === undefined ? undefined : randomSalt()
@@ -156,6 +178,7 @@ export class ShareStore {
       } : {}),
       exp: now + shareTtlMs(input.expMinutes),
       createdAt: now,
+      ...(input.createdBy ? { createdBy: input.createdBy } : {}),
     }
     this.records = [...this.records, record]
     this.save()
@@ -189,7 +212,14 @@ export class ShareStore {
 
   isActive(id: string): boolean {
     const share = this.find(id)
+    if (share?.createdBy && share.revokedAt === undefined && !this.creatorAllowed(share.createdBy)) this.revoke(id)
     return !!share && share.revokedAt === undefined && share.exp > this.now()
+  }
+
+  revokeByCreator(id: string): string[] {
+    const ids = this.records.filter((row) => row.createdBy === id && row.revokedAt === undefined).map((row) => row.id)
+    for (const shareId of ids) this.revoke(shareId)
+    return ids
   }
 
   async verify(
@@ -213,6 +243,8 @@ export class ShareStore {
     if (!await sessionExists(share.sessionKey)) return { ok: false, code: 'share_invalid' }
     // A revoke or expiry may race the asynchronous session check; never finish auth on stale state.
     const current = this.find(id)
+    // Recheck creator after the asynchronous lookup as well as at connection registration.
+    if (current?.createdBy && current.revokedAt === undefined && !this.creatorAllowed(current.createdBy)) this.revoke(id)
     if (!current || current.revokedAt !== undefined) return { ok: false, code: 'share_revoked' }
     if (current.exp <= this.now()) return { ok: false, code: 'share_expired' }
     return { ok: true, share: structuredClone(current) }
