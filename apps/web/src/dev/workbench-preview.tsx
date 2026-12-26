@@ -136,12 +136,15 @@ const DEMO_TURNS = Array.from({ length: 100 }, (_, i) => makeDemoTurn(i))
 const OLDER_PAGE = Array.from({ length: 20 }, (_, i) => makeDemoTurn(-20 + i))
 const terminalListeners = new Set<(event: string, payload: unknown) => void>()
 
+// Synthetic guest links: one live on the older session so the rail mark is visible.
+let demoShares = [{ id: 'sh_demo_older01', sessionKey: 'D:/demo/project/.pi/agent/sessions/older-demo.jsonl', mode: 'viewer' as 'viewer' | 'operator', needPass: false, exp: Date.now() + 6 * 86_400_000 + 3_600_000, createdAt: Date.now(), guestCount: 1 }]
+
 const fakeConnection = {
   hostId,
   state: 'online',
   online: true,
   errorDetail: null,
-  hello: { hostId, hostName: 'Laptop (demo)', role: 'operator', ownerProtocol: 1 },
+  hello: { hostId, hostName: 'Laptop (demo)', role: 'operator', ownerProtocol: 1, features: ['shareCreate', 'sharePublic'] },
   bindEvents() {},
   hasSessionOpenListener: () => false,
   subscribeEvents(listener: (event: string, payload: unknown) => void) {
@@ -169,6 +172,13 @@ const fakeConnection = {
   stop() {},
   dispose() {},
   request: async (method: string, params: Record<string, unknown> = {}) => {
+    if (method === 'share.list') return { shares: demoShares }
+    if (method === 'share.revoke') { demoShares = demoShares.filter((share) => share.id !== params.shareId); return { ok: true } }
+    if (method === 'share.create') {
+      const share = { id: `sh_demo_${demoShares.length}_new1`, sessionKey: String(params.sessionKey), mode: params.mode as 'viewer' | 'operator', needPass: !!params.pass, exp: Date.now() + Number(params.expMinutes) * 60_000, createdAt: Date.now(), guestCount: 0 }
+      demoShares = [share, ...demoShares]
+      return { link: 'https://li.quoc.app/#s=eyJ2IjoxLCJob3N0SWQiOiJkZW1vIiwiaG9zdE5hbWUiOiJEZW1vIiwiZW5kcG9pbnRzIjpbIndzczovL2xpaS5xdW9jLmFwcC93cyJdLCJzaGFyZUlkIjoic2hfZGVtbyIsInNoYXJlVG9rZW4iOiJmaXh0dXJlLW9ubHktbm90LWEtcmVhbC10b2tlbiIsIm1vZGUiOiJ2aWV3ZXIifQ', share }
+    }
     if (method === 'session.watchList') return { sessions: [
       { sessionKey, projectId: 'D:/demo/project', title: 'Fix parser edge case', status: FIXTURE_RUNNING ? 'running' : 'idle', updatedAt: 1_763_000_000_000, preview: 'Add URL parsing coverage' },
       { sessionKey: 'D:/demo/project/.pi/agent/sessions/older-demo.jsonl', projectId: 'D:/demo/project', title: 'Review release checklist', status: 'idle', updatedAt: 1_762_900_000_000 },

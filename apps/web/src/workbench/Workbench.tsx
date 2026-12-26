@@ -13,9 +13,11 @@ import { Composer, type ComposerActions } from './Composer'
 import { Inspector, downloadExport, type InspectorTab } from './Inspector'
 import { ExtensionDialogs } from './ExtensionDialogs'
 import { SettingsPanel, loadSettings, type SettingsData } from './SettingsPanel'
+import { ShareDialog, isLiveShare } from './ShareDialog'
+import { SHARE_CREATE_FEATURE, type ShareSummary } from '@shared/remote'
+import { normalizeSessionFileKey } from '@shared/session-file-key'
 import type { PreparedAttachment } from '../features/upload'
 import { Menu, PanelRightClose, PanelRightOpen, SquarePen } from 'lucide-react'
-import { normalizeSessionFileKey } from '@shared/session-file-key'
 
 /**
  * Workbench shell (spec T4 UX contract): host rail → session rail → timeline/composer →
@@ -40,6 +42,10 @@ export type WorkbenchGuest = {
 
 /** Operator host-menu entry event: W5 owns navigation; the settings panel is implemented separately. */
 export const OPEN_INSPECTOR_SETTINGS_EVENT = 'li-web-open-inspector-settings'
+
+/** Guest links can be minted only by a paired operator on a host that advertises it. */
+const canMintShares = (conn: HostConnection): boolean =>
+  conn.hello?.role === 'operator' && !!conn.hello.features?.includes(SHARE_CREATE_FEATURE)
 
 /**
  * `clientCaps: ["tuiInject"]` is declared per request, read from the live hello at call
@@ -496,6 +502,9 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
     [guest?.onInvalid, guestMode, guestSessionKey, refreshSessionContext],
   )
 
+  const [hostShares, setHostShares] = useState<{ hostId: string; shares: ShareSummary[] } | null>(null)
+  const [shareTarget, setShareTarget] = useState<{ hostId: string; sessionKey: string; title: string; hadShare: boolean } | null>(null)
+
   // `strict` rethrows after the notice: the draft-send path must treat a failed refresh
   // BEFORE turn.send as a definite pre-admission failure (draft restored) instead of
   // sending into a session list that never landed. Legacy callers keep swallow+notice.
@@ -521,6 +530,12 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
         ])
         useWorkbench.getState().setProjects(conn.hostId, projectResult.projects)
         setSessions(conn.hostId, watched.sessions)
+        // Rail marks piggyback on the session refresh; no extra polling loop.
+        if (canMintShares(conn)) {
+          void conn.request('share.list', {})
+            .then((listed) => setHostShares({ hostId: conn.hostId, shares: listed.shares }))
+            .catch(() => undefined)
+        }
       } catch (e) {
         useWorkbench.getState().setNotice('error', e instanceof Error ? e.message : String(e))
         if (opts?.strict) throw e
@@ -629,6 +644,21 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
     },
     [active, bumpDraftGeneration],
   )
+
+  const mayShare = !guestMode && !!active && canMintShares(active.conn)
+  const sharedKeys = useMemo(() => {
+    if (!hostShares || hostShares.hostId !== activeHostId) return undefined
+    const at = Date.now()
+    return new Set(hostShares.shares.filter((share) => isLiveShare(share, at)).map((share) => normalizeSessionFileKey(share.sessionKey)))
+  }, [activeHostId, hostShares])
+  const onShares = useCallback((shares: ShareSummary[]) => {
+    if (activeHostId) setHostShares({ hostId: activeHostId, shares })
+  }, [activeHostId])
+  const closeShare = useCallback(() => {
+    setShareTarget(null)
+    // The row button that opened the sheet lives in the closed mobile drawer.
+    if (window.innerWidth <= MOBILE_BREAKPOINT) setTimeout(() => mobileToggleRef.current?.focus(), 0)
+  }, [])
 
   const railActions: SessionRailActions = useMemo(
     () => ({
@@ -1048,6 +1078,17 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
           {layout.inspectorOpen ? <PanelRightClose size={18} aria-hidden="true" /> : <PanelRightOpen size={18} aria-hidden="true" />}
         </button>}
       </div>
+      {!guestMode && shareTarget && active && shareTarget.hostId === active.hostId && (
+        <ShareDialog
+          key={`${shareTarget.hostId}:${shareTarget.sessionKey}`}
+          conn={active.conn}
+          sessionKey={shareTarget.sessionKey}
+          title={shareTarget.title}
+          hadShare={shareTarget.hadShare}
+          onClose={closeShare}
+          onShares={onShares}
+        />
+      )}
       {notice && <div className={`banner ${notice.level}`} role="status">{notice.text}</div>}
       {slice?.state === 'connecting' || slice?.state === 'handshaking' ? <div className="banner" role="status">Đang kết nối tới host…</div> : null}
       {slice?.state === 'reconnecting' && <div className="banner warning" role="status">Mất kết nối — đang thử lại…</div>}
@@ -1086,7 +1127,17 @@ export function Workbench({ connections, hostPicker, guest }: { connections: Wor
           onSelectProject={(projectId) => activeHostId && useWorkbench.getState().selectProject(activeHostId, projectId)}
           selectedSessionKey={sessionKey}
           className={`${layout.railOpen ? '' : 'rail-collapsed'} ${mobileSessionListOpen ? 'mobile-visible' : ''}`.trim()}
-          actions={{ ...railActions, onOpen: (key) => { railActions.onOpen(key); setMobileSessionListOpen(false) } }}
+          sharedKeys={sharedKeys}
+          actions={{
+            ...railActions,
+            onOpen: (key) => { railActions.onOpen(key); setMobileSessionListOpen(false) },
+            ...(mayShare ? {
+              onShare: (key: string, title: string) => {
+                setMobileSessionListOpen(false)
+                setShareTarget({ hostId: active.hostId, sessionKey: key, title, hadShare: !!sharedKeys?.has(normalizeSessionFileKey(key)) })
+              },
+            } : {}),
+          }}
         />}
         {!guestMode && layout.railOpen && (
           <ResizeSeparator

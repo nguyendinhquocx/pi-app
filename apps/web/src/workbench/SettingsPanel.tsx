@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ShareSummary } from '@shared/remote'
 import type { HostConnection } from '../transport/host-connection'
+import { ShareRowItem } from './ShareRowItem'
 
 /**
  * Settings panel (spec T4 parity v1): skills on/off per session, masked extensions inventory,
@@ -28,25 +29,6 @@ export async function loadSettings(conn: HostConnection, sessionKey: string): Pr
 }
 
 type ShareRow = ShareSummary & { sessionLabel: string }
-type ShareStatus = 'active' | 'expired' | 'revoked'
-
-function getShareStatus(share: ShareSummary, now: number): ShareStatus {
-  if (share.revokedAt !== undefined) return 'revoked'
-  if (share.exp <= now) return 'expired'
-  return 'active'
-}
-
-function formatShareCountdown(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000))
-  const days = Math.floor(seconds / 86_400)
-  const hours = Math.floor((seconds % 86_400) / 3600)
-  const minutes = Math.floor((seconds % 3600) / 60)
-  const remainder = seconds % 60
-  if (days > 0) return `${days} ngày ${hours} giờ`
-  if (hours > 0) return `${hours} giờ ${minutes} phút`
-  if (minutes > 0) return `${minutes} phút ${remainder} giây`
-  return `${remainder} giây`
-}
 
 function fallbackSessionLabel(sessionKey: string): string {
   const leaf = sessionKey.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || sessionKey
@@ -57,7 +39,6 @@ function fallbackSessionLabel(sessionKey: string): string {
 export function SharesPanel({ conn }: { conn: HostConnection | null }) {
   const [shares, setShares] = useState<ShareRow[] | null>(null)
   const [loading, setLoading] = useState(false)
-  const [confirmId, setConfirmId] = useState<string | null>(null)
   const [revokingId, setRevokingId] = useState<string | null>(null)
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
@@ -78,7 +59,6 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
     if (!conn) {
       setShares(null)
       setError(null)
-      setConfirmId(null)
       setRevokingId(null)
       setRowErrors({})
       return
@@ -86,7 +66,6 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
     // Connection identity changed: never show the previous host's rows/errors under the new conn.
     setShares(null)
     setError(null)
-    setConfirmId(null)
     setRevokingId(null)
     setRowErrors({})
     const refresh = async () => {
@@ -103,7 +82,7 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
         const labels = new Map(sessions.sessions.map((session) => [session.sessionKey, session.title]))
         setShares(listed.shares.map((share) => ({ ...share, sessionLabel: labels.get(share.sessionKey) ?? fallbackSessionLabel(share.sessionKey) })))
       } catch (e) {
-        if (!disposed) setError(e instanceof Error ? e.message : String(e))
+        if (!disposed) setError(`Không tải được link chia sẻ: ${e instanceof Error ? e.message : String(e)}`)
       } finally {
         inFlight = false
         firstLoad = false
@@ -128,11 +107,10 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
     setRowErrors((current) => { const next = { ...current }; delete next[shareId]; return next })
     try {
       const result = await targetConn.request('share.revoke', { shareId })
-      if (!result.ok) throw new Error('Share không tồn tại hoặc đã được thu hồi.')
+      if (!result.ok) throw new Error('Link không còn hoặc đã được thu hồi.')
       if (generationRef.current !== generation) return
       // Mutation succeeded server-side: reflect it immediately; report refresh problems separately.
       setShares((current) => current?.map((share) => share.id === shareId ? { ...share, revokedAt: share.revokedAt ?? Date.now() } : share) ?? current)
-      setConfirmId(null)
       try {
         const [listed, sessions] = await Promise.all([
           targetConn.request('share.list', {}),
@@ -143,7 +121,7 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
         setShares(listed.shares.map((share) => ({ ...share, sessionLabel: labels.get(share.sessionKey) ?? fallbackSessionLabel(share.sessionKey) })))
       } catch (refreshError) {
         if (generationRef.current === generation) {
-          setError(`Đã thu hồi share nhưng đồng bộ danh sách thất bại: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`)
+          setError(`Đã thu hồi link nhưng đồng bộ danh sách thất bại: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`)
         }
       }
     } catch (e) {
@@ -155,51 +133,30 @@ export function SharesPanel({ conn }: { conn: HostConnection | null }) {
     }
   }
 
+  const live = shares?.filter((share) => share.revokedAt === undefined && share.exp > now) ?? null
+
   return (
-    <section className="shares-panel" aria-label="Shares">
-      <h4>Shares</h4>
-      {error && <p className="notice error" role="alert">Không tải được shares: {error}</p>}
-      {!conn && <div className="empty">Kết nối host để quản lý shares.</div>}
-      {conn && shares === null && <div className="empty">{loading ? 'Đang tải shares…' : error ? 'Không tải được shares.' : 'Đang chờ host kết nối…'}</div>}
-      {shares && (
+    <section className="shares-panel" aria-label="Link chia sẻ">
+      <h4>Link chia sẻ</h4>
+      {error && <p className="notice error" role="alert">{error}</p>}
+      {!conn && <div className="empty">Kết nối host để quản lý link.</div>}
+      {conn && live === null && <div className="empty">{loading ? 'Đang tải…' : error ? 'Không tải được.' : 'Đang chờ host kết nối…'}</div>}
+      {live && (
         <ul className="share-list">
-          {shares.map((share) => {
-            const status = getShareStatus(share, now)
-            const statusLabel = status === 'active' ? 'Đang hoạt động' : status === 'expired' ? 'Hết hạn' : 'Đã thu hồi'
-            return (
-              <li key={share.id} className="share-row" data-status={status}>
-                <div className="share-row-main">
-                  <strong>{share.sessionLabel}</strong>
-                  <span className="muted">{share.mode} · {share.needPass ? 'có mật khẩu' : 'không mật khẩu'}</span>
-                  <span className={`share-status ${status}`}>{statusLabel}</span>
-                  <span className="muted">
-                    {status === 'active'
-                      ? `Hết hạn sau ${formatShareCountdown(share.exp - now)}`
-                      : status === 'expired'
-                        ? `Hết hạn ${new Date(share.exp).toLocaleString()}`
-                        : `Thu hồi ${new Date(share.revokedAt!).toLocaleString()}`}
-                  </span>
-                  <span className="muted">Khách đang kết nối: {share.guestCount}</span>
-                </div>
-                {status === 'active' && !confirmId?.startsWith(`${share.id}:`) && (
-                  <button type="button" disabled={!conn?.online} onClick={() => { setConfirmId(`${share.id}:confirm`); setRowErrors((current) => { const next = { ...current }; delete next[share.id]; return next }) }}>
-                    Thu hồi
-                  </button>
-                )}
-                {confirmId === `${share.id}:confirm` && (
-                  <div className="share-confirm" role="group" aria-label={`Xác nhận thu hồi ${share.sessionLabel}`}>
-                    <span>Thu hồi share này và ngắt khách đang kết nối?</span>
-                    <button type="button" onClick={() => setConfirmId(null)}>Huỷ</button>
-                    <button type="button" disabled={!conn?.online || revokingId !== null} onClick={() => void revoke(share.id)}>
-                      {revokingId === share.id ? 'Đang thu hồi…' : 'Xác nhận thu hồi'}
-                    </button>
-                  </div>
-                )}
-                {rowErrors[share.id] && <p className="notice error" role="alert">{rowErrors[share.id]}</p>}
-              </li>
-            )
-          })}
-          {shares.length === 0 && <li className="empty">Chưa có share nào trên host này.</li>}
+          {live.map((share) => (
+            <ShareRowItem
+              key={share.id}
+              share={share}
+              now={now}
+              title={share.sessionLabel}
+              online={!!conn?.online}
+              busy={revokingId !== null}
+              revoking={revokingId === share.id}
+              error={rowErrors[share.id]}
+              onRevoke={() => void revoke(share.id)}
+            />
+          ))}
+          {live.length === 0 && <li className="empty">Chưa có link nào đang mở.</li>}
         </ul>
       )}
     </section>

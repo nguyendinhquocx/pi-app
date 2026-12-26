@@ -1002,7 +1002,7 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     expect(screen.getByText(/không tự đồng bộ/i)).toBeTruthy()
   })
 
-  it('lists host shares with session labels, distinct statuses, countdown, and live guest counts', async () => {
+  it('lists only live links with session labels, mode, remaining time, and guest count', async () => {
     const now = Date.now()
     const shares = [
       { id: 'sh_active_0001', sessionKey: 'proj/active.jsonl', mode: 'viewer' as const, needPass: false, exp: now + 60_000, createdAt: now, guestCount: 2 },
@@ -1018,11 +1018,11 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     } as unknown as import('../transport/host-connection').HostConnection
     render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
     await waitFor(() => expect(screen.getByText('Active session')).toBeTruthy())
-    expect(screen.getByText(/Hết hạn sau/)).toBeTruthy()
-    expect(screen.getByText('Khách đang kết nối: 2')).toBeTruthy()
-    expect(screen.getByText('Đang hoạt động')).toBeTruthy()
-    expect(screen.getByText('Hết hạn')).toBeTruthy()
-    expect(screen.getByText('Đã thu hồi')).toBeTruthy()
+    expect(screen.getByText('còn 1 phút')).toBeTruthy()
+    expect(screen.getByText('2 khách đang xem')).toBeTruthy()
+    expect(screen.getByText('Chỉ xem')).toBeTruthy()
+    expect(screen.queryByText('Expired session')).toBeNull()
+    expect(screen.queryByText('Revoked session')).toBeNull()
   })
 
   it('requires inline revoke confirmation; cancel is inert and success refreshes the row', async () => {
@@ -1042,16 +1042,16 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     } as unknown as import('../transport/host-connection').HostConnection
     render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
     await waitFor(() => expect(screen.getByText('Current session')).toBeTruthy())
-    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
-    expect(screen.getByRole('group', { name: 'Xác nhận thu hồi Current session' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi link Chỉ xem' }))
+    expect(screen.getByRole('group', { name: 'Xác nhận thu hồi link Chỉ xem' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Huỷ' }))
     expect(calls).not.toContain('share.revoke')
 
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi link Chỉ xem' }))
     fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
-    await waitFor(() => expect(screen.getByText('Đã thu hồi')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('Chưa có link nào đang mở.')).toBeTruthy())
     expect(calls).toContain('share.revoke')
-    expect(screen.queryByRole('button', { name: 'Thu hồi' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Thu hồi link Chỉ xem' })).toBeNull()
   })
 
   it('shows revoke failures on the affected share row', async () => {
@@ -1068,8 +1068,8 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     } as unknown as import('../transport/host-connection').HostConnection
     render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
     await waitFor(() => expect(screen.getByText('Current session')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi link Chỉ xem' }))
     fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('revoke denied'))
   })
 
@@ -1113,10 +1113,10 @@ describe('SettingsPanel (spec T4: masked inventory + per-host differences, never
     } as unknown as import('../transport/host-connection').HostConnection
     render(<SettingsPanel hostId="laptop" conn={conn} sessionKey={sessionKey} data={null} hostVersions={[]} onDataRefresh={vi.fn()} />)
     await waitFor(() => expect(screen.getByText('Current session')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Thu hồi link Chỉ xem' }))
     fireEvent.click(screen.getByRole('button', { name: 'Thu hồi' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận thu hồi' }))
-    await waitFor(() => expect(screen.getByText('Đã thu hồi')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('Chưa có link nào đang mở.')).toBeTruthy())
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('đồng bộ danh sách thất bại'))
-    expect(screen.queryByRole('button', { name: 'Thu hồi' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Thu hồi link Chỉ xem' })).toBeNull()
   })
 })

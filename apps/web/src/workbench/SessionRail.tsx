@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { ProjectInfo, SessionSummary } from '@shared/remote'
-import { Ellipsis, SquarePen } from 'lucide-react'
+import { Ellipsis, Link2, SquarePen } from 'lucide-react'
+import { normalizeSessionFileKey } from '@shared/session-file-key'
 import { useWorkbench } from './workbench-store'
 
 /**
@@ -15,6 +16,8 @@ export type SessionRailActions = {
   onDelete(sessionKey: string): Promise<void>
   onClone(sessionKey: string): Promise<void>
   onCreate(projectId: string): Promise<void>
+  /** Present only when this device may mint guest links on the active host. */
+  onShare?(sessionKey: string, title: string): void
 }
 
 export function SessionRail({
@@ -28,6 +31,7 @@ export function SessionRail({
   className = '',
   footer,
   mobileOpen = false,
+  sharedKeys,
 }: {
   hostId: string
   sessions: SessionSummary[]
@@ -39,6 +43,8 @@ export function SessionRail({
   className?: string
   footer?: ReactNode
   mobileOpen?: boolean
+  /** Normalized session keys with at least one live guest link. */
+  sharedKeys?: ReadonlySet<string>
 }) {
   const [query, setQuery] = useState('')
   const [menuFor, setMenuFor] = useState<string | null>(null)
@@ -126,6 +132,7 @@ export function SessionRail({
                 {s.preview && <span className="session-preview">{s.preview}</span>}
                 <span className="session-meta">
                   <small>{formatSessionTime(s.updatedAt)}</small>
+                  {sharedKeys?.has(normalizeSessionFileKey(s.sessionKey)) && <span className="share-mark" role="img" aria-label="Đang chia sẻ"><Link2 size={12} aria-hidden="true" /></span>}
                   {s.status === 'running' && <span className="live-dot" role="img" aria-label="Đang chạy" />}
                 </span>
               </button>
@@ -142,6 +149,12 @@ export function SessionRail({
             </button>}
             {menuFor === s.sessionKey && (
               <div className="context-menu" role="menu" onClick={(event) => event.stopPropagation()}>
+                {actions.onShare && <button role="menuitem" onClick={(event) => {
+                  // Focus the row's menu button first so the dialog returns focus to it.
+                  event.currentTarget.closest('li')?.querySelector<HTMLButtonElement>('.session-menu')?.focus()
+                  setMenuFor(null)
+                  actions.onShare?.(s.sessionKey, s.title || s.sessionKey)
+                }}>Chia sẻ</button>}
                 <button role="menuitem" onClick={() => { setRenameFor(s.sessionKey); setRenameValue(s.title); setMenuFor(null) }}>Đổi tên</button>
                 <button role="menuitem" onClick={() => { void run(() => actions.onClone(s.sessionKey)); setMenuFor(null) }}>Nhân bản</button>
                 <button role="menuitem" className="danger-text" onClick={() => { setDeleteFor(s.sessionKey); setMenuFor(null) }}>Xoá</button>

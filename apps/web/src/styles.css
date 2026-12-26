@@ -725,3 +725,47 @@ button.tool-head:hover { background: transparent; }
 /* Optimistic user echo while turn.send is in flight (owner UAT 2026-12-07). */
 .pending-echo { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
 .pending-echo .turn-user { opacity: 0.85; }
+
+/* ── Guest share sheet (SPEC-2026-12-26) ────────────────────── */
+.share-mark { display: inline-flex; color: var(--text-secondary); margin-right: auto; }
+.share-title { padding-right: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-body { padding-top: 4px; }
+.share-form { display: flex; flex-direction: column; gap: 12px; margin: 0; }
+.share-form fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.share-field { display: flex; flex-direction: column; gap: 6px; }
+.share-field legend, .share-field-head label { font-size: 12px; color: var(--text-secondary); padding: 0; }
+.share-field legend { margin-bottom: 4px; }
+.share-field-head { display: flex; align-items: center; justify-content: space-between; }
+.share-choices { display: flex; flex-wrap: wrap; gap: 4px; }
+.share-choice { position: relative; display: inline-flex; }
+.share-choice input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.share-choice span { display: inline-flex; align-items: center; min-height: 44px; padding: 0 14px; border-radius: 9px; font-size: 13px; color: var(--text-secondary); pointer-events: none; }
+.share-choice input:checked + span { background: var(--bg-2); color: var(--text-primary); font-weight: 600; }
+.share-choice input:focus-visible + span { text-decoration: underline; text-underline-offset: 4px; }
+.share-input { min-height: 44px; width: 100%; box-sizing: border-box; border: 0; border-radius: 9px; background: var(--bg-1); padding: 0 12px; font: inherit; color: var(--text-primary); }
+.share-input:focus { outline: none; background: var(--bg-2); }
+.share-note { margin: 0; font-size: 12px; line-height: 18px; color: var(--text-secondary); }
+button.share-primary { min-height: 44px; border: 0; border-radius: 9px; padding: 0 18px; background: var(--bg-2); color: var(--text-primary); font-weight: 600; }
+button.share-primary:disabled { opacity: .5; }
+button.share-text-button { min-height: 44px; min-width: 44px; border: 0; border-radius: 9px; background: transparent; padding: 0 10px; color: var(--text-primary); font-size: 13px; }
+button.share-text-button:disabled { opacity: .5; }
+button.share-text-button.danger-text { color: var(--status-error); }
+button.share-text-button:focus-visible { text-decoration: underline; text-underline-offset: 4px; }
+@media (hover: hover) and (pointer: fine) {
+  button.share-text-button:not(:disabled):hover, .share-choice input:not(:checked):hover + span { background: var(--bg-hover); }
+}
+.share-link { margin: 0; max-height: 4.8em; overflow: auto; word-break: break-all; user-select: all; font: 12px/1.6 var(--font-mono); color: var(--text-primary); }
+.share-actions { display: flex; align-items: center; gap: 8px; }
+.share-footer { display: flex; justify-content: flex-end; }
+.share-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 13px; }
+.share-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.share-row { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.share-row-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-row-line { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.share-row-mode { flex: 1 1 auto; min-width: 0; font-size: 13px; }
+.share-row-meta { font-size: 12px; color: var(--text-secondary); }
+.share-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Text buttons align their labels, not their hit boxes, with the column edges. */
+.share-actions > button.share-text-button:first-child { margin-left: -10px; }
+.share-footer > button.share-text-button:last-child, .share-field-head > button.share-text-button, .share-row-line > button.share-text-button { margin-right: -10px; }
