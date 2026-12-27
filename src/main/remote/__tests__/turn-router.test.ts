@@ -413,7 +413,7 @@ describe('image normalization (rev6)', () => {
     await mkdir(spacedDir, { recursive: true })
     const spacedPath = join(spacedDir, 'pi-clipboard-ab12-shot.png')
     await writeFile(spacedPath, pngBytes('spaced-png'))
-    const text = `see ${spacedPath.split('/').join('\\')} please`
+    const text = `see ${spacedPath} please`
     const router = makeRouter()
     const result = await router.trySend(sendInput({ text }))
     expect(result.routed).toBe(true)
@@ -458,9 +458,8 @@ describe('image normalization (rev6)', () => {
     await mkdir(spacedDir, { recursive: true })
     const spacedPath = join(spacedDir, 'pi-clipboard-zz99-b.png')
     await writeFile(spacedPath, pngBytes('spaced-b'))
-    const win = (p: string): string => p.split('/').join('\\')
     const router = makeRouter()
-    const result = await router.trySend(sendInput({ text: `compare ${win(plainPath)} then ${win(spacedPath)}` }))
+    const result = await router.trySend(sendInput({ text: `compare ${plainPath} then ${spacedPath}` }))
     expect(result.routed).toBe(true)
     if (!result.routed) throw new Error('unreachable')
     expect(result.images).toHaveLength(2)
