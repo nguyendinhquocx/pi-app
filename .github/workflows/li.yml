@@ -1,0 +1,29 @@
+# Checks for the fork's product branch. quality.yml (upstream) covers `main` only, and several of
+# its jobs need the private SDK fork or still expect upstream strings; this runs what is
+# meaningful and green with the registry SDK: Li Web, the remote gateway and packaging.
+name: Li
+
+on:
+  push:
+    branches: [li/stable]
+  pull_request:
+    branches: [li/stable]
+  workflow_dispatch:
+
+jobs:
+  web-and-remote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      # postinstall links the SDK fork from a sibling checkout that CI does not have
+      - run: npm ci --ignore-scripts
+      - run: npm run web:typecheck
+      - run: npm run web:build
+      - run: npm run build
+      - run: npx vitest run apps/web src/main/remote packages/shared
+      - run: node --test scripts/tests/repack-lix-asar.test.mjs

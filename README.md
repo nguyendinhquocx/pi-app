@@ -110,6 +110,21 @@ Light and dark each take a preset — **Claude**, VS Code Light+, Codex Dark —
 
 **The LiX Android app** connects to the desktop app: turn on **Settings → Mobile**, scan the QR code, and every session is on the phone — read along while a turn runs, answer its questions, send prompts with images, pick the model and thinking level. Review a turn's changes or the working tree file by file, long-press lines to leave comments that go into your next message, switch the session's branch or fork from any message. The connection is end-to-end encrypted and stays on your network; away from home, put both devices in the same Tailscale / ZeroTier / WireGuard network (the app finds the overlay address, or add one by hand). Vietnamese, English and Chinese are built in — fresh installs start Vietnamese, with an in-app override.
 
+## pi in the browser (Li Web)
+
+**Li Web** (`apps/web`) is the same workbench in a browser: pair it with a LiX host over the same end-to-end encrypted gateway, then read timelines, send prompts and manage sessions without installing anything. The author's deployment is [li.quoc.app](https://li.quoc.app); it connects only to your own host, over Tailscale.
+
+**Share one session with someone else.** In the session's `…` menu choose **Chia sẻ** (share):
+
+- **View** — the guest reads that one session and can send nothing.
+- **Edit** — the guest can also prompt the agent; a password (6+ characters) is required.
+- Links expire after 1 hour, 24 hours or 7 days, and can be revoked at any time, which disconnects guests immediately.
+
+> [!WARNING]
+> A guest sees the **whole history** of the shared session, including tool output. An edit guest can make the agent read files and run commands on the host — treat the link and password like access to that machine.
+
+Guests outside your tailnet need a public `wss` endpoint in front of the host (`remote.publicEndpoint`, for example a Cloudflare Tunnel). Without one, links work only inside the tailnet.
+
 ## How it fits together
 
 <picture>
